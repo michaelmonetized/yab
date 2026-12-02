@@ -12,6 +12,7 @@ cef:
 
 ui:
 	@bun run ui/build.mjs
+	@if [ -d build/Release ]; then rm -rf build/Release/ui && cp -a ui/dist build/Release/ui; fi
 
 build: cef ui
 	$(CLEAN_ENV) cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

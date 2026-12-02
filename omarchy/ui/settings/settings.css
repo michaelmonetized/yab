@@ -204,6 +204,89 @@ h2 {
   background: var(--surface-pill);
   color: var(--fg-muted);
 }
+.badge.warn {
+  background: color-mix(in srgb, var(--orange) 16%, transparent);
+  color: var(--orange);
+}
+.badge.err {
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  color: var(--red);
+}
+
+.sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.sec-head h2 {
+  margin-bottom: 0;
+}
+.sec-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sub-heading {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+  margin: 22px 0 10px 2px;
+}
+
+.inline-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.seg-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-darker);
+  border: 1px solid var(--hairline-strong);
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.seg-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--fg-light);
+}
+.seg-btn:hover {
+  background: var(--surface-hover);
+  color: var(--fg-bright);
+}
+.seg-btn.active {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.missing-acps {
+  margin-top: 8px;
+}
+.missing-acps summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--fg-muted);
+  padding: 6px 2px;
+}
+.missing-acps summary:hover {
+  color: var(--fg-light);
+}
 
 .keys-table {
   width: 100%;

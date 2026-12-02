@@ -7,35 +7,63 @@
   <link rel="stylesheet" href="agent.css" />
 </head>
 <body>
-  <div class="agent">
+  <div class="agent" id="agent-root">
     <div class="agent-head">
       <div class="agent-title">
         <span id="ico-sparkle"></span>
         <span>Agent</span>
-        <span class="model-tag" id="model-tag"></span>
+        <span class="status-dot idle" id="status-dot" title="Idle"></span>
+        <span class="acp-pill" id="acp-badge">ACP</span>
       </div>
       <div class="agent-head-actions">
-        <button class="btn-mini" id="btn-clear">Clear</button>
+        <button class="btn-mini" id="btn-new" title="New ACP session">New</button>
+        <button class="icon-btn" id="btn-settings" title="AI Agent Settings"></button>
         <button class="icon-btn" id="btn-close" title="Close Agent (Ctrl+Shift+A)"></button>
       </div>
     </div>
+
+    <div class="acp-panel" id="acp-panel">
+      <div class="acp-harness-row">
+        <button class="acp-picker-btn" id="btn-harness" type="button" aria-expanded="false">
+          <span class="acp-picker-left">
+            <span class="acp-ico" id="ico-harness"></span>
+            <span class="acp-picker-name" id="harness-name">Select ACP</span>
+          </span>
+          <span class="acp-picker-right">
+            <span class="acp-count-pill" id="installed-count"></span>
+            <span class="acp-chev" id="chev-harness"></span>
+          </span>
+        </button>
+        <button class="icon-btn acp-refresh-btn" id="btn-refresh" type="button" title="Rescan installed ACPs"></button>
+      </div>
+
+      <div class="acp-opts-row" id="acp-opts-row"></div>
+      <div class="acp-banner hidden" id="acp-banner"></div>
+    </div>
+
     <div class="messages" id="messages"></div>
+
     <div class="prompts" id="prompts">
       <button class="prompt-chip" data-q="Summarize this page concisely in bullet points.">Summarize page</button>
       <button class="prompt-chip" data-q="Extract the key takeaways and action items from this page.">Key takeaways</button>
       <button class="prompt-chip" data-q="Explain the selected text clearly.">Explain selection</button>
     </div>
+
     <div class="composer">
-      <label class="ctx-toggle">
-        <input type="checkbox" id="read-page" checked />
-        <span>Include active tab</span>
-      </label>
+      <div class="composer-meta">
+        <label class="ctx-toggle">
+          <input type="checkbox" id="read-page" checked />
+          <span>Include active tab</span>
+        </label>
+        <span class="composer-active-tag" id="composer-tag"></span>
+      </div>
       <div class="input-box">
         <textarea id="prompt" rows="2" placeholder="Ask about this page..."></textarea>
         <button class="send-btn" id="btn-send" title="Send (Enter)"></button>
       </div>
     </div>
   </div>
+  <div id="popover-layer"></div>
   <script type="module" src="agent.js"></script>
 </body>
 </html>

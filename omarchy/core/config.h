@@ -16,6 +16,11 @@ struct Config {
   bool blocker_enabled = true;
   bool show_sidebar_extensions = true;
 
+  std::string agent_acp_harness;
+  std::string agent_acp_model;
+  std::string agent_acp_effort;
+  std::string agent_acp_custom_command;
+  std::string agent_acp_custom_args;
   std::string agent_endpoint = "https://api.openai.com/v1";
   std::string agent_model = "gpt-4o-mini";
   std::string agent_api_key_env = "QI_AGENT_API_KEY";

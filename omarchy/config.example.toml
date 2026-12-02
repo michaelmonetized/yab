@@ -30,8 +30,12 @@ blocker_enabled = true
 show_sidebar_extensions = true
 
 [agent]
-# Any OpenAI-compatible endpoint (OpenAI, OpenRouter, xAI, Ollama, llama.cpp).
-endpoint = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-api_key_env = "QI_AGENT_API_KEY"
+# Official Agent Client Protocol (ACP) harness, model, and reasoning effort defaults.
+# Leave acp_harness empty to auto-select the first official ACP installed on your system.
+acp_harness = ""
+acp_model = ""
+acp_effort = ""
+# Optional custom ACP stdio server:
+# acp_custom_command = "/usr/local/bin/my-acp"
+# acp_custom_args = "--acp"
 max_page_chars = 16000
