@@ -327,6 +327,7 @@ class QiWindow : public CefBaseRefCounted {
   CefRefPtr<CefBrowserView> find_view;
   CefRefPtr<CefOverlayController> find_overlay;
   bool find_open = false;
+  std::string find_query;
 
   CefRefPtr<CefBrowserView> agent_view;
   CefRefPtr<SizedBrowserViewDelegate> agent_del;
@@ -384,6 +385,12 @@ class QiWindow : public CefBaseRefCounted {
   void ClosePeek();
   void OpenFind();
   void CloseFind();
+  void FindStep(bool forward);
+  void CycleSpaceTab(int delta);
+  void SelectSpaceTabByNumber(int n);
+  void DuplicateFocusedTab();
+  void ToggleFavoriteFocusedTab();
+  void CopyFocusedUrl(bool as_markdown);
   void ToggleExtBar(int force_state = -1);  // -1 toggle, 0 off, 1 on
   void ToggleAgent(int force_state = -1);
   void SetSidebarMode(const std::string& mode, bool pinned);
@@ -532,6 +539,14 @@ class QiWindowDelegate : public CefWindowDelegate {
   }
   bool OnAccelerator(CefRefPtr<CefWindow>, int command_id) override {
     return shell_ && shell_->alive && shell_->OnAccel(command_id);
+  }
+  bool OnKeyEvent(CefRefPtr<CefWindow>, const CefKeyEvent& event) override {
+    if (!shell_ || !shell_->alive) return false;
+    if (event.type != KEYEVENT_RAWKEYDOWN) return false;
+    if (event.modifiers & EVENTFLAG_IS_REPEAT) return false;
+    int k = event.windows_key_code;
+    if (k >= 'a' && k <= 'z') k -= ('a' - 'A');
+    return shell_->HandleShortcut(nullptr, k, event.modifiers);
   }
   bool IsFrameless(CefRefPtr<CefWindow>) override { return true; }
   cef_runtime_style_t GetWindowRuntimeStyle() override { return CEF_RUNTIME_STYLE_CHROME; }
@@ -1173,6 +1188,11 @@ void QiWindow::SelectTab(const std::string& tab_id, bool focus_page) {
   SyncViews();
   BroadcastState();
   if (focus_page) {
+    if (auto it = alloy_views.find(tab_id); it != alloy_views.end() && it->second) {
+      it->second->RequestFocus();
+    } else if (tab_id == chrome_tab_id && chrome_view) {
+      chrome_view->RequestFocus();
+    }
     if (auto b = BrowserForTab(tab_id); b && b->GetHost()) b->GetHost()->SetFocus(true);
   }
 }
@@ -1225,7 +1245,13 @@ std::string QiWindow::OpenTab(const std::string& raw_url,
   SyncViews();
   BroadcastState();
   if (!background) {
-    if (auto b = BrowserForTab(tid); b && b->GetHost()) b->GetHost()->SetFocus(true);
+    if (auto b = BrowserForTab(tid); b && b->GetHost()) {
+      b->GetHost()->SetFocus(true);
+    } else if (auto it = alloy_views.find(tid); it != alloy_views.end() && it->second) {
+      it->second->RequestFocus();
+    } else if (tid == chrome_tab_id && chrome_view) {
+      chrome_view->RequestFocus();
+    }
   }
   return tid;
 }
@@ -1485,11 +1511,88 @@ void QiWindow::OpenFind() {
 void QiWindow::CloseFind() {
   if (!find_open) return;
   find_open = false;
+  find_query.clear();
   if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
     b->GetHost()->StopFinding(true);
     b->GetHost()->SetFocus(true);
   }
   SyncLayout();
+}
+
+void QiWindow::FindStep(bool forward) {
+  if (find_query.empty()) {
+    OpenFind();
+    return;
+  }
+  if (!find_open) {
+    find_open = true;
+    SyncLayout();
+  }
+  if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
+    b->GetHost()->Find(find_query, forward, false, true);
+  }
+}
+
+void QiWindow::CycleSpaceTab(int delta) {
+  // Match top-to-bottom visual sidebar order: pinned tabs first, then Today's tabs.
+  std::vector<std::string> sp_tabs;
+  for (const auto& t : ws.Tabs()) {
+    if (t.space_id == ws.ActiveSpaceId() && t.pinned) sp_tabs.push_back(t.id);
+  }
+  for (const auto& t : ws.Tabs()) {
+    if (t.space_id == ws.ActiveSpaceId() && !t.pinned) sp_tabs.push_back(t.id);
+  }
+  if (sp_tabs.size() <= 1) return;
+  size_t cur = 0;
+  for (size_t i = 0; i < sp_tabs.size(); ++i) {
+    if (sp_tabs[i] == ws.ActiveTabId()) cur = i;
+  }
+  size_t n = sp_tabs.size();
+  size_t next = (cur + n + static_cast<size_t>((delta % static_cast<int>(n)) + static_cast<int>(n))) % n;
+  SelectTab(sp_tabs[next], true);
+}
+
+void QiWindow::SelectSpaceTabByNumber(int num) {
+  if (num < 1 || num > 9) return;
+  std::vector<std::string> sp_tabs;
+  for (const auto& t : ws.Tabs()) {
+    if (t.space_id == ws.ActiveSpaceId() && t.pinned) sp_tabs.push_back(t.id);
+  }
+  for (const auto& t : ws.Tabs()) {
+    if (t.space_id == ws.ActiveSpaceId() && !t.pinned) sp_tabs.push_back(t.id);
+  }
+  if (sp_tabs.empty()) return;
+  size_t idx = (num == 9) ? sp_tabs.size() - 1 : static_cast<size_t>(num - 1);
+  if (idx < sp_tabs.size()) SelectTab(sp_tabs[idx], true);
+}
+
+void QiWindow::DuplicateFocusedTab() {
+  if (auto* t = FocusedTab()) OpenTab(t->url);
+}
+
+void QiWindow::ToggleFavoriteFocusedTab() {
+  auto* t = FocusedTab();
+  if (!t || t->url.empty() || t->url.rfind("qi://", 0) == 0) return;
+  for (const auto& f : ws.Favorites()) {
+    if (f.url == t->url) {
+      ws.RemoveFavorite(f.id);
+      BroadcastState();
+      return;
+    }
+  }
+  ws.AddFavorite(t->url, t->title.empty() ? t->url : t->title, t->favicon);
+  BroadcastState();
+}
+
+void QiWindow::CopyFocusedUrl(bool as_markdown) {
+  auto* t = FocusedTab();
+  if (!t || t->url.empty()) return;
+  if (as_markdown) {
+    std::string label = t->title.empty() ? t->url : t->title;
+    CopyToClipboard("[" + label + "](" + t->url + ")");
+  } else {
+    CopyToClipboard(t->url);
+  }
 }
 
 void QiWindow::ToggleExtBar(int force_state) {
@@ -1686,38 +1789,43 @@ std::string QiWindow::BuildPaletteResultsJson(const std::string& raw_query,
     const char* aliases;
   };
   static const ActionDef kActions[] = {
-      {"new-tab", "New Tab", "Ctrl+T", "open tab"},
-      {"toggle-sidebar", "Toggle Sidebar", "Ctrl+S", "sidebar hide pin"},
-      {"cycle-sidebar", "Cycle Sidebar (Full / Icons / Hidden)", "Ctrl+Shift+B", "compact rail"},
+      {"new-tab", "New Tab", "Super+T", "open tab"},
+      {"toggle-sidebar", "Toggle Sidebar", "Super+S", "sidebar hide pin"},
+      {"cycle-sidebar", "Cycle Sidebar (Full / Icons / Hidden)", "Super+Shift+B", "compact rail"},
       {"toggle-ext-bar", "Toggle Chrome Extensions Bar (LastPass)", "Ctrl+Shift+E", "extensions lastpass toolbar"},
       {"split-toggle", "Toggle Split View", "Ctrl+Alt+S", "side by side"},
       {"toggle-reader", "Toggle Reading Mode", "Ctrl+Alt+R", "reader article"},
       {"start-zap", "Hide Element on Page (Boost Zap)", "Ctrl+Shift+H", "zap block hide"},
       {"toggle-agent", "Toggle AI Agent Panel", "Ctrl+Shift+A", "ai chat assistant acp harness model"},
       {"open-agent-settings", "Configure AI Agent (ACP)", "", "ai agent acp harness model effort settings"},
-      {"pin-tab", "Pin / Unpin Current Tab", "Ctrl+D", "pin tab"},
-      {"mute-tab", "Mute / Unmute Current Tab", "Ctrl+M", "audio sound"},
-      {"duplicate-tab", "Duplicate Current Tab", "Ctrl+Shift+K", "clone tab"},
-      {"reopen-tab", "Reopen Closed Tab", "Ctrl+Shift+T", "undo close"},
+      {"pin-tab", "Pin / Unpin Current Tab", "Super+Shift+D", "pin tab"},
+      {"toggle-favorite", "Add / Remove Favorite", "Super+D", "bookmark star favorite"},
+      {"mute-tab", "Mute / Unmute Current Tab", "Super+M", "audio sound"},
+      {"duplicate-tab", "Duplicate Current Tab", "Ctrl+D", "clone tab"},
+      {"reopen-tab", "Reopen Closed Tab", "Super+Shift+T", "undo close"},
       {"clear-today", "Clear Today's Tabs to Archive", "", "archive clean"},
-      {"copy-url", "Copy Current URL", "Ctrl+Shift+C", "clipboard link"},
+      {"copy-url", "Copy Current URL", "Super+Shift+C", "clipboard link"},
+      {"copy-url-markdown", "Copy URL as Markdown", "Super+Alt+Shift+C", "clipboard markdown link"},
       {"open-extensions", "Manage Chrome Extensions", "Ctrl+Shift+X", "chrome://extensions"},
       {"open-webstore", "Open Chrome Web Store", "", "install extensions"},
       {"open-profiles", "Switch Chrome Profile", "Ctrl+Shift+M", "profiles account"},
       {"open-settings", "Open Settings", "Ctrl+,", "preferences config"},
-      {"open-history", "Open History", "Ctrl+H", "library"},
+      {"open-history", "Open History", "Super+H", "library"},
       {"open-bookmarks", "Open Bookmarks", "Ctrl+Alt+B", "library"},
-      {"open-downloads", "Open Downloads", "Ctrl+Shift+J", "library files"},
+      {"open-downloads", "Open Downloads", "Super+Shift+E", "library files"},
       {"open-archive", "Open Archived Tabs", "Ctrl+Alt+A", "library archive"},
-      {"find-in-page", "Find in Page", "Ctrl+F", "search text"},
-      {"devtools", "Toggle Developer Tools", "F12", "inspect console"},
-      {"new-window", "New Window", "Ctrl+N", "window"},
-      {"private-window", "New Private Window", "Ctrl+Shift+N", "incognito"},
-      {"reload", "Reload Page", "Ctrl+R", "refresh"},
-      {"reload-hard", "Hard Reload (Bypass Cache)", "Ctrl+Shift+R", "refresh"},
+      {"find-in-page", "Find in Page", "Super+F", "search text"},
+      {"find-next", "Find Next Match", "Super+J", "search next"},
+      {"find-prev", "Find Previous Match", "Super+K", "search previous"},
+      {"devtools", "Toggle Developer Tools", "Super+Shift+I", "inspect console"},
+      {"new-window", "New Window", "Super+N", "window"},
+      {"private-window", "New Private Window", "Super+Shift+N", "incognito"},
+      {"close-window", "Close Window", "Super+Shift+W", "window close"},
+      {"reload", "Reload Page", "Super+R", "refresh"},
+      {"reload-hard", "Hard Reload (Bypass Cache)", "Super+Shift+R", "refresh"},
       {"fullscreen", "Toggle Fullscreen", "F11", "screen"},
-      {"print", "Print Page", "Ctrl+P", "pdf"},
-      {"view-source", "View Page Source", "Ctrl+U", "html"},
+      {"print", "Print Page", "Super+P", "pdf"},
+      {"view-source", "View Page Source", "Super+Alt+J", "html"},
       {"quit", "Quit Qi", "Ctrl+Q", "exit close"},
   };
 
@@ -2180,6 +2288,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     else if (a == "toggle-agent") ToggleAgent();
     else if (a == "open-agent-settings") OpenTab("qi://ui/settings.html#agent");
     else if (a == "pin-tab") { ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); }
+    else if (a == "toggle-favorite") ToggleFavoriteFocusedTab();
     else if (a == "mute-tab") {
       if (auto* t = FocusedTab()) {
         t->muted = !t->muted;
@@ -2187,10 +2296,11 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
         BroadcastState();
       }
     }
-    else if (a == "duplicate-tab") { if (auto* t = FocusedTab()) OpenTab(t->url); }
+    else if (a == "duplicate-tab") DuplicateFocusedTab();
     else if (a == "reopen-tab") ReopenLastClosed();
     else if (a == "clear-today") { ws.ClearTodayTabs(ws.ActiveSpaceId()); SyncViews(); BroadcastState(); }
-    else if (a == "copy-url") { if (auto* t = FocusedTab()) CopyToClipboard(t->url); }
+    else if (a == "copy-url") CopyFocusedUrl(false);
+    else if (a == "copy-url-markdown") CopyFocusedUrl(true);
     else if (a == "open-extensions") OpenTab("chrome://extensions/");
     else if (a == "open-webstore") OpenTab("https://chromewebstore.google.com/");
     else if (a == "open-profiles") OpenTab("qi://ui/profiles.html");
@@ -2200,6 +2310,8 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     else if (a == "open-downloads") OpenTab("qi://ui/library.html#downloads");
     else if (a == "open-archive") OpenTab("qi://ui/library.html#archive");
     else if (a == "find-in-page") OpenFind();
+    else if (a == "find-next") FindStep(true);
+    else if (a == "find-prev") FindStep(false);
     else if (a == "devtools") {
       if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
         CefWindowInfo wi; CefBrowserSettings bs;
@@ -2208,6 +2320,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     }
     else if (a == "new-window") OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv);
     else if (a == "private-window") OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true);
+    else if (a == "close-window") { if (window) window->Close(); }
     else if (a == "reload") { if (auto b = FocusedPageBrowser()) b->Reload(); }
     else if (a == "reload-hard") { if (auto b = FocusedPageBrowser()) b->ReloadIgnoreCache(); }
     else if (a == "fullscreen") { if (window) window->SetFullscreen(!window->IsFullscreen()); }
@@ -2266,6 +2379,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     std::string text = p->GetString("text");
     bool fwd = !p->HasKey("forward") || p->GetBool("forward");
     bool next = p->GetBool("next");
+    find_query = text;
     if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
       if (text.empty()) b->GetHost()->StopFinding(true);
       else b->GetHost()->Find(text, fwd, false, next);
@@ -2582,21 +2696,22 @@ bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods) {
   const bool ctrl = (mods & EVENTFLAG_CONTROL_DOWN) != 0;
   const bool shift = (mods & EVENTFLAG_SHIFT_DOWN) != 0;
   const bool alt = (mods & EVENTFLAG_ALT_DOWN) != 0;
+  const bool super = (mods & EVENTFLAG_COMMAND_DOWN) != 0;
 
   // Escape closes top-most overlay cleanly
-  if (!ctrl && !shift && !alt && key == 0x1B) {
+  if (!super && !ctrl && !shift && !alt && key == 0x1B) {
     if (palette_open) { ClosePalette(); return true; }
     if (find_open) { CloseFind(); return true; }
     if (peek_open) { ClosePeek(); return true; }
     if (sidebar_peeking && !sidebar_pinned) { SetSidebarPeek(false); return true; }
     return false;
   }
-  if (!ctrl && !shift && !alt && key == 0x75) { OpenPalette("url"); return true; }   // F6
-  if (!ctrl && !shift && !alt && key == 0x7A) {                                       // F11
+  if (!super && !ctrl && !shift && !alt && key == 0x75) { OpenPalette("url"); return true; }   // F6
+  if (!super && !ctrl && !shift && !alt && key == 0x7A) {                                       // F11
     if (window) window->SetFullscreen(!window->IsFullscreen());
     return true;
   }
-  if (!ctrl && !shift && !alt && key == 0x7B) {                                       // F12
+  if (!super && !ctrl && !shift && !alt && key == 0x7B) {                                       // F12
     if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
       CefWindowInfo wi; CefBrowserSettings bs;
       b->GetHost()->ShowDevTools(wi, nullptr, bs, {});
@@ -2604,22 +2719,118 @@ bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods) {
     return true;
   }
 
+  // ---- Super (Cmd / macOS / Browser Keys) native chords ----
+  if (super && !ctrl) {
+    // Super+Alt+Shift chords
+    if (alt && shift) {
+      if (key == 'C') { CopyFocusedUrl(true); return true; }            // Copy URL as Markdown
+      if (key == '0' || key == ')') {                                   // Zoom reset
+        if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetZoomLevel(0.0);
+        return true;
+      }
+      return false;
+    }
+    // Super+Alt chords
+    if (alt && !shift) {
+      if (key == 0x26) { CycleSpaceTab(-1); return true; }              // Super+Alt+Up: Previous tab
+      if (key == 0x28) { CycleSpaceTab(1); return true; }               // Super+Alt+Down: Next tab
+      if (key == 'H') { OpenTab("qi://ui/library.html#history"); return true; }
+      if (key == 'J') {                                                 // View source
+        if (auto* t = FocusedTab()) OpenTab("view-source:" + t->url);
+        return true;
+      }
+      return false;
+    }
+    // Super+Shift chords
+    if (shift && !alt) {
+      if (key == 'T') { ReopenLastClosed(); return true; }
+      if (key == 'R') { if (auto b = FocusedPageBrowser()) b->ReloadIgnoreCache(); return true; }
+      if (key == 'N') { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true); return true; }
+      if (key == 'W') { if (window) window->Close(); return true; }
+      if (key == 'D') { ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); return true; }
+      if (key == 'C') { CopyFocusedUrl(false); return true; }
+      if (key == 'E') { OpenTab("qi://ui/library.html#downloads"); return true; }
+      if (key == 'B') { CycleSidebar(); return true; }
+      if (key == 'I') {
+        if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
+          CefWindowInfo wi; CefBrowserSettings bs;
+          b->GetHost()->ShowDevTools(wi, nullptr, bs, {});
+        }
+        return true;
+      }
+      return false;
+    }
+    // Plain Super chords
+    switch (key) {
+      case 'L': OpenPalette("url"); return true;
+      case 'T': OpenPalette("newtab"); return true;
+      case 'W':
+        if (peek_open) ClosePeek();
+        else CloseTab(FocusedTab() ? FocusedTab()->id : ws.ActiveTabId());
+        return true;
+      case 'R': if (auto b = FocusedPageBrowser()) b->Reload(); return true;
+      case 'N': OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv); return true;
+      case 'M':
+        if (auto* t = FocusedTab()) {
+          t->muted = !t->muted;
+          if (auto b = BrowserForTab(t->id); b && b->GetHost()) b->GetHost()->SetAudioMuted(t->muted);
+          BroadcastState();
+        }
+        return true;
+      case 'H': OpenTab("qi://ui/library.html#history"); return true;
+      case 'F': OpenFind(); return true;
+      case 'J': FindStep(true); return true;
+      case 'K': FindStep(false); return true;
+      case 'D': ToggleFavoriteFocusedTab(); return true;
+      case 'P': if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->Print(); return true;
+      case 'S': ToggleSidebarPin(); return true;
+      case 0xDB:  // Super+[
+      case '[':
+        if (auto b = FocusedPageBrowser(); b && b->CanGoBack()) b->GoBack();
+        return true;
+      case 0xDD:  // Super+]
+      case ']':
+        if (auto b = FocusedPageBrowser(); b && b->CanGoForward()) b->GoForward();
+        return true;
+      case 0xBB:  // Super+=
+      case '=':
+      case '+':
+        if (auto b = FocusedPageBrowser(); b && b->GetHost())
+          b->GetHost()->SetZoomLevel(std::min(5.0, b->GetHost()->GetZoomLevel() + 0.5));
+        return true;
+      case 0xBD:  // Super+-
+      case '-':
+        if (auto b = FocusedPageBrowser(); b && b->GetHost())
+          b->GetHost()->SetZoomLevel(std::max(-5.0, b->GetHost()->GetZoomLevel() - 0.5));
+        return true;
+      case '0':
+        if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetZoomLevel(0.0);
+        return true;
+      default:
+        if (key >= '1' && key <= '9') {
+          SelectSpaceTabByNumber(key - '0');
+          return true;
+        }
+        return false;
+    }
+  }
+  if (super) return false;
+
   // Alt chords
   if (alt && !ctrl && !shift) {
     if (key == 'D') { OpenPalette("url"); return true; }
     if (key == 0x25) { if (auto b = FocusedPageBrowser(); b && b->CanGoBack()) b->GoBack(); return true; }
     if (key == 0x27) { if (auto b = FocusedPageBrowser(); b && b->CanGoForward()) b->GoForward(); return true; }
     if (key >= '1' && key <= '9') {
-      // Switch to Nth tab in active space
-      std::vector<std::string> sp_tabs;
-      for (const auto& t : ws.Tabs())
-        if (t.space_id == ws.ActiveSpaceId()) sp_tabs.push_back(t.id);
-      if (!sp_tabs.empty()) {
-        size_t idx = (key == '9') ? sp_tabs.size() - 1 : static_cast<size_t>(key - '1');
-        if (idx < sp_tabs.size()) SelectTab(sp_tabs[idx], true);
-      }
+      SelectSpaceTabByNumber(key - '0');
       return true;
     }
+  }
+
+  // Ctrl+Alt+Shift chords
+  if (ctrl && alt && shift) {
+    if (key == 'C') { CopyFocusedUrl(true); return true; }
+    return false;
   }
 
   // Ctrl+Alt chords (Spaces, Split View, Reading Mode, Library)
@@ -2659,12 +2870,15 @@ bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods) {
     if (key == 'E' || key == 'U') { ToggleExtBar(); return true; }
     if (key == 'T') { ReopenLastClosed(); return true; }
     if (key == 'N') { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true); return true; }
+    if (key == 'W') { if (window) window->Close(); return true; }
+    if (key == 'D') { ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); return true; }
+    if (key == 'G') { FindStep(false); return true; }
     if (key == 'A') { ToggleAgent(); return true; }
     if (key == 'H') { if (auto b = FocusedPageBrowser()) SendPageCmd(b, "startZap", "{}"); return true; }
     if (key == 'M') { OpenTab("qi://ui/profiles.html"); return true; }
     if (key == 'X') { OpenTab("chrome://extensions/"); return true; }
     if (key == 'J') { OpenTab("qi://ui/library.html#downloads"); return true; }
-    if (key == 'C') { if (auto* t = FocusedTab()) CopyToClipboard(t->url); return true; }
+    if (key == 'C') { CopyFocusedUrl(false); return true; }
     if (key == 'R') { if (auto b = FocusedPageBrowser()) b->ReloadIgnoreCache(); return true; }
     if (key == 'I') {
       if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
@@ -2674,15 +2888,7 @@ bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods) {
       return true;
     }
     if (key == 0x09) {  // Ctrl+Shift+Tab
-      std::vector<std::string> sp_tabs;
-      for (const auto& t : ws.Tabs())
-        if (t.space_id == ws.ActiveSpaceId()) sp_tabs.push_back(t.id);
-      if (sp_tabs.size() > 1) {
-        size_t cur = 0;
-        for (size_t i = 0; i < sp_tabs.size(); ++i)
-          if (sp_tabs[i] == ws.ActiveTabId()) cur = i;
-        SelectTab(sp_tabs[(cur + sp_tabs.size() - 1) % sp_tabs.size()], true);
-      }
+      CycleSpaceTab(-1);
       return true;
     }
     return false;
@@ -2699,7 +2905,8 @@ bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods) {
       else CloseTab(FocusedTab() ? FocusedTab()->id : ws.ActiveTabId());
       return true;
     case 'N': OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv); return true;
-    case 'D': ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); return true;
+    case 'D': DuplicateFocusedTab(); return true;
+    case 'G': FindStep(true); return true;
     case 'M':
       if (auto* t = FocusedTab()) {
         t->muted = !t->muted;
@@ -2732,27 +2939,16 @@ bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods) {
     case '0':
       if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetZoomLevel(0.0);
       return true;
-    case 0x09: {  // Ctrl+Tab
-      std::vector<std::string> sp_tabs;
-      for (const auto& t : ws.Tabs())
-        if (t.space_id == ws.ActiveSpaceId()) sp_tabs.push_back(t.id);
-      if (sp_tabs.size() > 1) {
-        size_t cur = 0;
-        for (size_t i = 0; i < sp_tabs.size(); ++i)
-          if (sp_tabs[i] == ws.ActiveTabId()) cur = i;
-        SelectTab(sp_tabs[(cur + 1) % sp_tabs.size()], true);
-      }
+    case 0x09:  // Ctrl+Tab
+    case 0x22:  // Ctrl+PageDown
+      CycleSpaceTab(1);
       return true;
-    }
+    case 0x21:  // Ctrl+PageUp
+      CycleSpaceTab(-1);
+      return true;
     default:
       if (key >= '1' && key <= '9') {
-        std::vector<std::string> sp_tabs;
-        for (const auto& t : ws.Tabs())
-          if (t.space_id == ws.ActiveSpaceId()) sp_tabs.push_back(t.id);
-        if (!sp_tabs.empty()) {
-          size_t idx = (key == '9') ? sp_tabs.size() - 1 : static_cast<size_t>(key - '1');
-          if (idx < sp_tabs.size()) SelectTab(sp_tabs[idx], true);
-        }
+        SelectSpaceTabByNumber(key - '0');
         return true;
       }
       return false;
@@ -2811,6 +3007,15 @@ static const AccelBinding kWindowAccels[] = {
     {4044, 0xBD, false, true, false, true},  // Ctrl+- (VKEY_OEM_MINUS)
     {4045, '0', false, true, false, true},   // Ctrl+0
     {4046, 0x75, false, false, false, true}, // F6
+    {4047, 'G', false, true, false, false},  // Ctrl+G (Find Next)
+    {4048, 'G', true, true, false, false},   // Ctrl+Shift+G (Find Previous)
+    {4049, 'D', true, true, false, true},    // Ctrl+Shift+D (Pin Tab)
+    {4050, 'W', true, true, false, true},    // Ctrl+Shift+W (Close Window)
+    {4051, 'C', true, true, true, true},     // Ctrl+Alt+Shift+C (Copy URL as Markdown)
+    {4052, 'P', false, true, false, false},  // Ctrl+P (Print)
+    {4053, 'U', false, true, false, false},  // Ctrl+U (View Source)
+    {4054, 0x21, false, true, false, true},  // Ctrl+PageUp (Previous Tab)
+    {4055, 0x22, false, true, false, true},  // Ctrl+PageDown (Next Tab)
 };
 
 void QiWindow::RegisterAccelerators() {
@@ -3131,7 +3336,15 @@ bool HandlePagePopup(CefRefPtr<CefBrowser> opener,
   return true;
 }
 
-void OnPageCreated(CefRefPtr<CefBrowser>) {}
+void OnPageCreated(CefRefPtr<CefBrowser> browser) {
+  auto w = WindowForBrowser(browser);
+  if (!w || !w->alive || !browser) return;
+  std::string tid = w->TabIdForBrowser(browser);
+  if (!tid.empty() && tid == w->ws.ActiveTabId() && !w->palette_open && !w->peek_open && !w->find_open) {
+    if (auto bv = CefBrowserView::GetForBrowser(browser)) bv->RequestFocus();
+    if (auto host = browser->GetHost()) host->SetFocus(true);
+  }
+}
 void OnPageClosed(CefRefPtr<CefBrowser>) {}
 
 void OnPageTitle(CefRefPtr<CefBrowser> browser, const std::string& title) {

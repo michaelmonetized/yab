@@ -245,6 +245,8 @@ class UiClientImpl : public CefClient,
 #endif
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
 
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override { OnPageCreated(browser); }
+
   bool OnPreKeyEvent(CefRefPtr<CefBrowser> browser,
                      const CefKeyEvent& event,
                      CefEventHandle,

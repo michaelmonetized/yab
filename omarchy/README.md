@@ -36,15 +36,15 @@ Qi is a derived work of [Yab](https://github.com/yetanotherbrowser/yab) by Seraf
 
 ## Keyboard Shortcuts
 
-Super stays reserved for Hyprland. Every Qi shortcut uses Ctrl or Alt.
+Qi supports macOS-style `Super` chords natively alongside standard Linux `Ctrl` / `Alt` chords, with no external browser extension or native messaging bridge required.
 
 | Action | Shortcut |
 | --- | --- |
-| Command Bar (URL / Search) | `Ctrl+L`, `Alt+D`, `F6` |
-| New Tab / Switch Tab | `Ctrl+T` |
+| Command Bar (URL / Search) | `Super+L`, `Ctrl+L`, `Alt+D`, `F6` |
+| New Tab / Switch Tab | `Super+T`, `Ctrl+T` |
 | Command Bar (Actions) | `Ctrl+K` |
-| Pin / Unpin Sidebar | `Ctrl+S` |
-| Cycle Sidebar (Full / Icons / Hidden) | `Ctrl+Shift+B` |
+| Pin / Unpin Sidebar | `Super+S`, `Ctrl+S` |
+| Cycle Sidebar (Full / Icons / Hidden) | `Super+Shift+B`, `Ctrl+Shift+B` |
 | Toggle Chrome Extensions Bar (LastPass) | `Ctrl+Shift+E` |
 | Link Peek | `Shift+Click` link, or `Shift+Enter` in Command Bar |
 | Link Preview Card | `Shift+Hover` link |
@@ -52,26 +52,35 @@ Super stays reserved for Hyprland. Every Qi shortcut uses Ctrl or Alt.
 | Toggle Reading Mode | `Ctrl+Alt+R` |
 | Hide Element on Page (Zap) | `Ctrl+Shift+H` |
 | Toggle AI Agent Panel | `Ctrl+Shift+A` |
-| Close Tab or Peek | `Ctrl+W` |
-| Reopen Closed Tab | `Ctrl+Shift+T` |
-| Pin / Unpin Tab | `Ctrl+D` |
-| Mute / Unmute Tab | `Ctrl+M` |
-| Copy Page URL | `Ctrl+Shift+C` |
+| Close Tab or Peek | `Super+W`, `Ctrl+W` |
+| Close Window | `Super+Shift+W`, `Ctrl+Shift+W` |
+| Reopen Closed Tab | `Super+Shift+T`, `Ctrl+Shift+T` |
+| Duplicate Tab | `Ctrl+D` |
+| Pin / Unpin Tab | `Super+Shift+D`, `Ctrl+Shift+D` |
+| Add / Remove Favorite | `Super+D` |
+| Mute / Unmute Tab | `Super+M`, `Ctrl+M` |
+| Copy Page URL | `Super+Shift+C`, `Ctrl+Shift+C` |
+| Copy Page URL as Markdown | `Super+Alt+Shift+C`, `Ctrl+Alt+Shift+C` |
+| Previous / Next Tab | `Super+Alt+Up` / `Down`, `Ctrl+Shift+Tab` / `Ctrl+Tab`, `Ctrl+PageUp` / `PageDown` |
+| Tab 1..9 (9 = Last Tab) | `Super+1..9`, `Ctrl+1..9`, `Alt+1..9` |
 | Switch Space 1..9 | `Ctrl+Alt+1` .. `9` |
 | Next / Previous Space | `Ctrl+Alt+Right` / `Left` |
 | New Space | `Ctrl+Alt+N` |
-| Next / Previous Tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
-| Tab 1..9 | `Ctrl+1` .. `9` or `Alt+1` .. `9` |
-| Back / Forward | `Alt+Left` / `Alt+Right` |
-| Reload / Hard Reload | `Ctrl+R` / `Ctrl+Shift+R` |
-| Find in Page | `Ctrl+F` |
-| History / Bookmarks / Downloads / Archive | `Ctrl+H` / `Ctrl+Alt+B` / `Ctrl+Shift+J` / `Ctrl+Alt+A` |
+| Back / Forward | `Super+[` / `Super+]`, `Alt+Left` / `Alt+Right` |
+| Reload / Hard Reload | `Super+R` / `Super+Shift+R`, `Ctrl+R` / `Ctrl+Shift+R` |
+| Find in Page | `Super+F`, `Ctrl+F` |
+| Find Next / Previous | `Super+J` / `Super+K`, `Ctrl+G` / `Ctrl+Shift+G` |
+| History | `Super+H`, `Super+Alt+H`, `Ctrl+H` |
+| Downloads | `Super+Shift+E`, `Ctrl+Shift+J`, `Ctrl+J` |
+| Bookmarks / Archive | `Ctrl+Alt+B` / `Ctrl+Alt+A` |
 | Chrome Profiles | `Ctrl+Shift+M` |
 | Chrome Extensions (`chrome://extensions`) | `Ctrl+Shift+X` |
 | Settings | `Ctrl+,` |
-| DevTools | `F12` / `Ctrl+Shift+I` |
-| New Window / Private Window | `Ctrl+N` / `Ctrl+Shift+N` |
-| Zoom In / Out / Reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| View Page Source | `Super+Alt+J`, `Ctrl+U` |
+| Print Page | `Super+P`, `Ctrl+P` |
+| DevTools | `Super+Shift+I`, `Ctrl+Shift+I`, `F12` |
+| New Window / Private Window | `Super+N` / `Super+Shift+N`, `Ctrl+N` / `Ctrl+Shift+N` |
+| Zoom In / Out / Reset | `Super+=` / `Super+-` / `Super+Alt+Shift+0`, `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
 | Fullscreen | `F11` |
 | Quit Qi | `Ctrl+Q` |
 
