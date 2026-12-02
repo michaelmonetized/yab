@@ -1,0 +1,182 @@
+/* Qi Design System: live Omarchy theme tokens + Arc/Yab quiet geometry */
+:root {
+  --bg: #1e1e2e;
+  --bg-dark: #161622;
+  --bg-darker: #101019;
+  --bg-light: #313244;
+  --fg: #cdd6f4;
+  --fg-muted: #6c7086;
+  --fg-light: #bac2de;
+  --fg-bright: #cdd6f4;
+  --accent: #89b4fa;
+  --on-accent: #1e1e2e;
+  --selection: #45475a;
+  --muted: #585b70;
+  --red: #f38ba8;
+  --yellow: #f9e2af;
+  --orange: #fab387;
+  --green: #a6e3a1;
+  --cyan: #94e2d5;
+  --blue: #89b4fa;
+  --magenta: #cba6f7;
+  --space-color: var(--accent);
+
+  --font-mono: "JetBrainsMono Nerd Font", ui-monospace, SFMono-Regular, monospace;
+  --font-ui: "Inter", "Cantarell", "Noto Sans", system-ui, -apple-system, sans-serif;
+
+  --hairline: color-mix(in srgb, var(--fg) 9%, transparent);
+  --hairline-strong: color-mix(in srgb, var(--fg) 16%, transparent);
+  --surface-hover: color-mix(in srgb, var(--fg) 7%, transparent);
+  --surface-active: color-mix(in srgb, var(--space-color) 18%, var(--bg-light));
+  --surface-pill: color-mix(in srgb, var(--fg) 6%, var(--bg-darker));
+  --radius-sm: 6px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  height: 100%;
+  width: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  overflow: hidden;
+}
+
+input, textarea, select, button {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 110ms var(--ease), color 110ms var(--ease), opacity 110ms var(--ease), border-color 110ms var(--ease);
+}
+
+button:disabled {
+  opacity: 0.32;
+  cursor: default;
+  pointer-events: none;
+}
+
+/* Crisp thin Omarchy scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--fg) 16%, transparent);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--fg) 30%, transparent);
+}
+
+kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--fg) 9%, transparent);
+  border: 1px solid var(--hairline);
+  color: var(--fg-light);
+  white-space: nowrap;
+}
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  color: var(--fg-light);
+  flex-shrink: 0;
+}
+.icon-btn:hover {
+  background: var(--surface-hover);
+  color: var(--fg-bright);
+}
+.icon-btn.active {
+  background: color-mix(in srgb, var(--space-color) 20%, transparent);
+  color: var(--space-color);
+}
+
+.spinner {
+  width: 13px;
+  height: 13px;
+  border: 1.75px solid color-mix(in srgb, var(--space-color) 28%, transparent);
+  border-top-color: var(--space-color);
+  border-radius: 50%;
+  animation: qiSpin 650ms linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes qiSpin {
+  to { transform: rotate(360deg); }
+}
+
+/* Shared context menu */
+.ctx-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 196px;
+  max-width: 250px;
+  padding: 5px;
+  background: var(--bg-darker);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ctx-item {
+  width: 100%;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--fg);
+  text-align: left;
+}
+.ctx-item:hover {
+  background: var(--selection);
+  color: var(--fg-bright);
+}
+.ctx-item.danger {
+  color: var(--red);
+}
+.ctx-item.danger:hover {
+  background: color-mix(in srgb, var(--red) 18%, transparent);
+}
+.ctx-sep {
+  height: 1px;
+  background: var(--hairline);
+  margin: 4px 6px;
+}
+.ctx-label {
+  padding: 4px 9px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}

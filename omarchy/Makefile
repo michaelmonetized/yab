@@ -1,24 +1,31 @@
+# Qi for Omarchy / Hyprland
 PREFIX ?= $(HOME)/.local
+NPROC  ?= $(shell nproc)
+CLEAN_ENV := env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u OWD
 
-.PHONY: build run test install uninstall default-browser
+.PHONY: all cef ui build test install default-browser clean
 
-build:
-	cargo build --release
+all: build
 
-run:
-	cargo run --release --
+cef:
+	@if [ ! -f third_party/cef/cmake/FindCEF.cmake ]; then ./fetch-cef.sh; fi
 
-test:
-	cargo test
+ui:
+	@bun run ui/build.mjs
+
+build: cef ui
+	$(CLEAN_ENV) cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+	$(CLEAN_ENV) cmake --build build -j$(NPROC)
+
+test: build
+	./build/Release/qi-tests
 
 install: build
-	install -Dm755 target/release/omaweb $(PREFIX)/bin/omaweb
-	install -Dm644 data/omaweb.desktop $(PREFIX)/share/applications/omaweb.desktop
-	install -Dm644 data/omaweb.svg $(PREFIX)/share/icons/hicolor/scalable/apps/omaweb.svg
-	-update-desktop-database $(PREFIX)/share/applications
+	PREFIX="$(PREFIX)" ./install.sh
 
-uninstall:
-	rm -f $(PREFIX)/bin/omaweb $(PREFIX)/share/applications/omaweb.desktop $(PREFIX)/share/icons/hicolor/scalable/apps/omaweb.svg
+default-browser: install
+	xdg-settings set default-web-browser qi.desktop
+	xdg-mime default qi.desktop x-scheme-handler/http x-scheme-handler/https text/html
 
-default-browser:
-	xdg-settings set default-web-browser omaweb.desktop
+clean:
+	rm -rf build ui/dist

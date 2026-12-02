@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Qi Peek</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="peek.css" />
+</head>
+<body>
+  <div class="peek-bar">
+    <div class="peek-left">
+      <button class="icon-btn" id="btn-back" title="Back"></button>
+      <button class="icon-btn" id="btn-fwd" title="Forward"></button>
+      <button class="icon-btn" id="btn-reload" title="Reload"></button>
+      <span class="peek-badge">Peek</span>
+      <span class="peek-title" id="title"></span>
+      <span class="peek-host" id="host"></span>
+    </div>
+    <div class="peek-right">
+      <button class="peek-btn" id="btn-copy" title="Copy URL"></button>
+      <button class="peek-btn" id="btn-split" title="Open in Split View"></button>
+      <button class="peek-btn primary" id="btn-expand" title="Expand to full tab"></button>
+      <button class="icon-btn" id="btn-close" title="Close Peek (Esc)"></button>
+    </div>
+  </div>
+  <script type="module" src="peek.js"></script>
+</body>
+</html>

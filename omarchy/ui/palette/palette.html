@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Qi Command Bar</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="palette.css" />
+</head>
+<body>
+  <div class="palette" id="palette">
+    <div class="input-row">
+      <span class="search-ico" id="mode-ico"></span>
+      <span class="mode-pill hidden" id="mode-pill">Actions</span>
+      <input id="input" type="text" autocomplete="off" spellcheck="false" placeholder="Search or enter URL..." />
+      <button class="ext-pill" id="btn-ext" title="Chrome Extensions Bar (Ctrl+Shift+E)"></button>
+    </div>
+    <div class="results" id="results"></div>
+    <div class="foot">
+      <div class="foot-left">
+        <button class="foot-mode" id="toggle-actions"><kbd>Tab</kbd> Actions</button>
+        <span class="foot-hint"><kbd>Shift+Enter</kbd> Peek</span>
+      </div>
+      <div class="foot-right">
+        <span class="foot-hint"><kbd>↑↓</kbd> Select</span>
+        <span class="foot-hint"><kbd>Enter</kbd> Open</span>
+        <span class="foot-hint"><kbd>Esc</kbd> Close</span>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="palette.js"></script>
+</body>
+</html>

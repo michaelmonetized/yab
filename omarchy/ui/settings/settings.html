@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Settings</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <div class="settings">
+    <aside class="set-nav">
+      <h1>Settings</h1>
+      <button class="nav-btn active" data-sec="general">General</button>
+      <button class="nav-btn" data-sec="peek">Peek & Browsing</button>
+      <button class="nav-btn" data-sec="theme">Omarchy Theme</button>
+      <button class="nav-btn" data-sec="extensions">Chrome Extensions</button>
+      <button class="nav-btn" data-sec="blocking">Blocking & Hidden</button>
+      <button class="nav-btn" data-sec="agent">AI Agent</button>
+      <button class="nav-btn" data-sec="keys">Keyboard</button>
+    </aside>
+    <main class="set-main" id="content"></main>
+  </div>
+  <script type="module" src="settings.js"></script>
+</body>
+</html>
