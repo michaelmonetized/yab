@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Find</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <style>
+    html, body { background: var(--bg-darker); }
+    .find {
+      height: 100%; width: 100%; display: flex; align-items: center; gap: 6px;
+      padding: 0 8px 0 12px; background: var(--bg-darker);
+      border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--hairline-strong));
+    }
+    input {
+      flex: 1; min-width: 0; background: transparent; border: none; outline: none;
+      font-size: 13px; color: var(--fg-bright); caret-color: var(--accent);
+    }
+    .count {
+      font-size: 11px; font-family: var(--font-mono); color: var(--fg-muted); flex-shrink: 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="find">
+    <input id="q" type="text" placeholder="Find in page..." autocomplete="off" spellcheck="false" />
+    <span class="count" id="count"></span>
+    <button class="icon-btn" id="prev" title="Previous (Shift+Enter)"></button>
+    <button class="icon-btn" id="next" title="Next (Enter)"></button>
+    <button class="icon-btn" id="close" title="Close (Esc)"></button>
+  </div>
+  <script type="module" src="find.js"></script>
+</body>
+</html>

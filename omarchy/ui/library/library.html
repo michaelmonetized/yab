@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Library</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="library.css" />
+</head>
+<body>
+  <div class="lib">
+    <aside class="lib-nav">
+      <h1>Library</h1>
+      <button class="nav-item" data-tab="history" id="nav-history"></button>
+      <button class="nav-item" data-tab="bookmarks" id="nav-bookmarks"></button>
+      <button class="nav-item" data-tab="downloads" id="nav-downloads"></button>
+      <button class="nav-item" data-tab="archive" id="nav-archive"></button>
+    </aside>
+    <main class="lib-main">
+      <div class="lib-head">
+        <input id="filter" type="text" placeholder="Filter..." autocomplete="off" spellcheck="false" />
+        <div id="head-actions"></div>
+      </div>
+      <div class="lib-list" id="list"></div>
+    </main>
+  </div>
+  <script type="module" src="library.js"></script>
+</body>
+</html>

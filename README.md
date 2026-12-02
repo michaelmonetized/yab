@@ -1,30 +1,19 @@
 # Yab → Qi, for Omarchy
 
-This fork rewrites Yab's desktop browser for Linux and [Omarchy](https://omarchy.org):
-**[Qi](omarchy/)**, a keyboard-first, Hyprland-native browser with a Rust
-core, Qt Quick chrome and Qt WebEngine pages, coloured live by the active
-Omarchy theme. It has Yab's sidebar (favorites, Spaces with theme
-colours, folders, pinned and today's tabs, auto-archive), Chrome-style
-profiles with a Chrome/Chromium importer, an agent panel for any
-OpenAI-compatible model, split view, Peek, reading mode, built-in ad and
-tracker blocking, bookmarks, a settings screen and Chrome Web Store
-installs. Qt WebEngine only runs a small part of the Chrome extension API,
-so most real extensions install but don't work on that build. **Qi (CEF)**
-(`omarchy/cef/`, launcher `qi-cef`) runs real Chrome extensions, LastPass
-included, and opens your actual Chrome profiles. The
-[README](omarchy/README.md#extensions) has the tested list and the
-[roadmap](omarchy/docs/cef-roadmap.md).
+This fork builds **[Qi](omarchy/)**, a unified, keyboard-first, Arc and Yab inspired browser natively for Linux, [Omarchy](https://omarchy.org), and Hyprland on Wayland.
 
-![Qi: frameless, the sidebar pinned with favorites, a folder and two spaces, the agent panel on the right](omarchy/docs/page.png)
+Qi runs on **CEF (Chrome Runtime)** with proprietary **H.264/AAC** media codecs, hardware video decoding, optional Widevine CDM linking, and an Omarchy-themed WebUI chrome layer, giving you real Chromium/Chrome/Brave/Vivaldi user profiles and real Chrome extensions (including LastPass and Chrome Web Store installs) out of the box. It includes live Omarchy theme integration (`colors.toml` watched with `inotify`), a frameless Wayland window, Spaces bound to real Chrome profiles, Folders, Favorites, Pinned and Today's tabs with auto-archive, the Arc Command Bar (`Ctrl+L`, `Ctrl+T`, `Ctrl+K`), Yab Peek (Link Peek via `Shift+Click`, Link Preview Cards via `Shift+Hover`, and floating Sidebar Peek), Split View (`Ctrl+Alt+S`), Reading Mode (`Ctrl+Alt+R`), built-in ad and tracker blocking with visual element hiding (`Ctrl+Shift+H`), and a streaming OpenAI-compatible AI Agent side panel (`Ctrl+Shift+A`).
 
-- Build, keys, Omarchy integration and why this stack: [omarchy/README.md](omarchy/README.md)
-- Quick start on Omarchy (Qt is already installed; do not reinstall `qt6-webengine`, pacman downgrades it): `cd omarchy && make install && qi`
-- Chrome extensions and real Chrome profiles: `cd omarchy/cef && ./fetch-cef.sh`, then the cmake build in [omarchy/README.md](omarchy/README.md#qi-cef), then `make install-cef && qi-cef`
+- Architecture, shortcuts, Omarchy integration, and flags: [omarchy/README.md](omarchy/README.md)
+- Quick start on Omarchy:
+  ```bash
+  cd omarchy
+  ./fetch-cef.sh   # once, downloads proprietary-codecs CEF (H.264/AAC)
+  make test && make install
+  qi
+  ```
 
-Qi is a derived work of Yab by Serafim Korablev (Apache-2.0). It has
-its own name and icon, as Yab's [trademark policy](TRADEMARKS.md) asks of
-forks. The original macOS app, iPhone and Android companions below are
-upstream's and are left as they are.
+Qi is a derived work of Yab by Serafim Korablev (Apache-2.0). It has its own name and icon, as Yab's [trademark policy](TRADEMARKS.md) asks of forks. The original macOS app, iPhone, and Android companions below are upstream's and are left as they are.
 
 ---
 

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>New Tab</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="newtab.css" />
+</head>
+<body>
+  <main class="wrap">
+    <div class="hero">
+      <div class="clock" id="clock"></div>
+      <div class="meta">
+        <span id="theme-name"></span>
+        <span>·</span>
+        <span id="profile-name"></span>
+      </div>
+    </div>
+
+    <form class="search-box" id="search-form">
+      <span class="search-ico" id="search-ico"></span>
+      <input id="q" type="text" placeholder="Search or enter address..." autocomplete="off" spellcheck="false" autofocus />
+      <kbd>Ctrl+L</kbd>
+    </form>
+
+    <section class="grid" id="cards"></section>
+
+    <footer class="hints">
+      <span><kbd>Ctrl+L</kbd> Address</span>
+      <span><kbd>Ctrl+K</kbd> Commands</span>
+      <span><kbd>Shift+Click</kbd> Peek</span>
+      <span><kbd>Ctrl+Shift+E</kbd> Extensions</span>
+      <span><kbd>Ctrl+Alt+S</kbd> Split</span>
+      <span><kbd>Ctrl+S</kbd> Sidebar</span>
+    </footer>
+  </main>
+  <script type="module" src="newtab.js"></script>
+</body>
+</html>

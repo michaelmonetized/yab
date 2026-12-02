@@ -111,8 +111,13 @@ Login Data-journal
 Local State
 *.crx
 
-# Qi (CEF engine, omarchy/cef/): CEF binaries are fetched by fetch-cef.sh,
-# never committed; build output, snapshots and Chrome profile copies too.
+# Qi (CEF engine, omarchy/): CEF binaries are fetched by fetch-cef.sh,
+# never committed; build output, UI bundle dist, snapshots and Chrome profile copies too.
+/omarchy/third_party/
+/omarchy/build/
+/omarchy/shots/
+/omarchy/ui/dist/
+/omarchy/ui/node_modules/
 /omarchy/cef/third_party/
 /omarchy/cef/build/
 /omarchy/cef/shots/

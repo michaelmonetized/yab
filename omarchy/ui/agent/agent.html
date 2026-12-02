@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Qi Agent</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="agent.css" />
+</head>
+<body>
+  <div class="agent">
+    <div class="agent-head">
+      <div class="agent-title">
+        <span id="ico-sparkle"></span>
+        <span>Agent</span>
+        <span class="model-tag" id="model-tag"></span>
+      </div>
+      <div class="agent-head-actions">
+        <button class="btn-mini" id="btn-clear">Clear</button>
+        <button class="icon-btn" id="btn-close" title="Close Agent (Ctrl+Shift+A)"></button>
+      </div>
+    </div>
+    <div class="messages" id="messages"></div>
+    <div class="prompts" id="prompts">
+      <button class="prompt-chip" data-q="Summarize this page concisely in bullet points.">Summarize page</button>
+      <button class="prompt-chip" data-q="Extract the key takeaways and action items from this page.">Key takeaways</button>
+      <button class="prompt-chip" data-q="Explain the selected text clearly.">Explain selection</button>
+    </div>
+    <div class="composer">
+      <label class="ctx-toggle">
+        <input type="checkbox" id="read-page" checked />
+        <span>Include active tab</span>
+      </label>
+      <div class="input-box">
+        <textarea id="prompt" rows="2" placeholder="Ask about this page..."></textarea>
+        <button class="send-btn" id="btn-send" title="Send (Enter)"></button>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="agent.js"></script>
+</body>
+</html>
