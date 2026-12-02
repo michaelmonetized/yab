@@ -35,9 +35,12 @@
 #include "include/cef_parser.h"
 #include "include/cef_task.h"
 #include "include/views/cef_box_layout.h"
-#include "include/views/cef_fill_layout.h"
 #include "include/views/cef_browser_view.h"
 #include "include/views/cef_browser_view_delegate.h"
+#include "include/views/cef_button.h"
+#include "include/views/cef_button_delegate.h"
+#include "include/views/cef_fill_layout.h"
+#include "include/views/cef_label_button.h"
 #include "include/views/cef_overlay_controller.h"
 #include "include/views/cef_panel.h"
 #include "include/views/cef_panel_delegate.h"
@@ -268,7 +271,8 @@ class QiWindow : public CefBaseRefCounted {
   // WebUI views + overlays
   CefRefPtr<CefBrowserView> sidebar_view;
   CefRefPtr<CefOverlayController> side_overlay;
-  CefRefPtr<CefBrowserView> edge_view;
+  CefRefPtr<CefLabelButton> edge_btn;
+  CefRefPtr<CefButtonDelegate> edge_del;
   CefRefPtr<CefOverlayController> edge_overlay;
 
   CefRefPtr<CefBrowserView> palette_view;
@@ -374,6 +378,31 @@ class QiWindow : public CefBaseRefCounted {
 
  private:
   IMPLEMENT_REFCOUNTING(QiWindow);
+};
+
+// ---- Invisible Edge Hover Trigger (for Sidebar Peek) ------------------------
+class EdgeTriggerDelegate : public CefButtonDelegate {
+ public:
+  explicit EdgeTriggerDelegate(QiWindow* owner) : owner_(owner) {}
+  void ClearOwner() { owner_ = nullptr; }
+
+  void OnButtonPressed(CefRefPtr<CefButton>) override {
+    if (owner_ && owner_->alive && !owner_->sidebar_pinned) {
+      owner_->SetSidebarPeek(true);
+    }
+  }
+  void OnButtonStateChanged(CefRefPtr<CefButton> button) override {
+    if (!owner_ || !owner_->alive || owner_->sidebar_pinned || !button) return;
+    if (button->GetState() == CEF_BUTTON_STATE_HOVERED) {
+      owner_->SetSidebarPeek(true);
+    }
+  }
+  CefSize GetPreferredSize(CefRefPtr<CefView>) override { return {6, 100}; }
+  CefSize GetMinimumSize(CefRefPtr<CefView>) override { return {6, 1}; }
+
+ private:
+  QiWindow* owner_;
+  IMPLEMENT_REFCOUNTING(EdgeTriggerDelegate);
 };
 
 // ---- Chrome BrowserView Delegate --------------------------------------------
@@ -579,7 +608,7 @@ bool QiWindow::OwnsBrowser(CefRefPtr<CefBrowser> b) {
   auto match = [&](CefRefPtr<CefBrowserView> v) {
     return v && v->GetBrowser() && v->GetBrowser()->IsSame(b);
   };
-  if (match(chrome_view) || match(sidebar_view) || match(edge_view) || match(palette_view) ||
+  if (match(chrome_view) || match(sidebar_view) || match(palette_view) ||
       match(peek_bar_view) || match(peek_page_view) || match(find_view) || match(agent_view)) {
     return true;
   }
@@ -724,10 +753,14 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
   content_layout->SetFlexForView(agent_view, 0);
 
   // 4) Overlays (z-order from bottom to top: edge -> sidebar -> peek -> find -> palette)
-  edge_view = CefBrowserView::CreateBrowserView(
-      UiClient(), "qi://ui/edge.html", ui_bs, UiExtraInfo(), ActiveContext(),
-      new SizedBrowserViewDelegate({6, 400}, {6, 100}));
-  edge_overlay = window->AddOverlayView(edge_view, CEF_DOCKING_MODE_CUSTOM, true);
+  // Completely transparent native Views hit strip for Sidebar Peek (zero painted pixels).
+  auto edge_del_raw = new EdgeTriggerDelegate(this);
+  edge_del = edge_del_raw;
+  edge_btn = CefLabelButton::CreateLabelButton(edge_del, "");
+  edge_btn->SetInkDropEnabled(false);
+  edge_btn->SetBackgroundColor(0x00000000);
+  edge_btn->SetFocusable(false);
+  edge_overlay = window->AddOverlayView(edge_btn, CEF_DOCKING_MODE_CUSTOM, false);
 
   sidebar_view = CefBrowserView::CreateBrowserView(
       UiClient(), "qi://ui/sidebar.html", ui_bs, UiExtraInfo(), ActiveContext(),
@@ -1039,7 +1072,7 @@ void QiWindow::BroadcastTheme() {
   if (peek_panel) peek_panel->SetBackgroundColor(t.Argb("accent", 0xFF89B4FAu));
 
   std::string json = t.ToJson();
-  for (auto& v : {sidebar_view, edge_view, palette_view, peek_bar_view, find_view, agent_view}) {
+  for (auto& v : {sidebar_view, palette_view, peek_bar_view, find_view, agent_view}) {
     SendUiEvent(v, "theme", json);
   }
   auto apply_page_or_qi = [&](CefRefPtr<CefBrowserView> view) {
@@ -2694,7 +2727,7 @@ void QiWindow::BeginClose() {
       v->GetBrowser()->GetHost()->CloseBrowser(true);
     }
   }
-  for (auto& v : {sidebar_view, edge_view, palette_view, peek_bar_view, peek_page_view, find_view, agent_view}) {
+  for (auto& v : {sidebar_view, palette_view, peek_bar_view, peek_page_view, find_view, agent_view}) {
     if (v && v->GetBrowser() && v->GetBrowser()->GetHost()) {
       v->GetBrowser()->GetHost()->CloseBrowser(true);
     }
@@ -2707,13 +2740,17 @@ void QiWindow::OnDestroyed() {
     static_cast<ChromeHostDelegate*>(chrome_del.get())->ClearOwner();
     chrome_del = nullptr;
   }
+  if (edge_del) {
+    static_cast<EdgeTriggerDelegate*>(edge_del.get())->ClearOwner();
+    edge_del = nullptr;
+  }
   side_overlay = nullptr;
   edge_overlay = nullptr;
   palette_overlay = nullptr;
   peek_overlay = nullptr;
   find_overlay = nullptr;
   sidebar_view = nullptr;
-  edge_view = nullptr;
+  edge_btn = nullptr;
   palette_view = nullptr;
   peek_bar_view = nullptr;
   peek_page_view = nullptr;

@@ -10,7 +10,6 @@ mkdirSync(distDir, { recursive: true });
 
 const pages = [
   "sidebar",
-  "edge",
   "palette",
   "peek",
   "find",

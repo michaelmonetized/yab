@@ -277,3 +277,30 @@ export function timeAgo(unixSec: number): string {
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
   return `${Math.floor(diff / 86400)}d ago`;
 }
+
+// Allow full-page Qi tabs (New Tab, Settings, Library, Profiles) to trigger
+// floating Sidebar Peek when the pointer touches the left edge of the window.
+(() => {
+  const path = typeof location !== "undefined" ? location.pathname : "";
+  if (
+    path.endsWith("/newtab.html") ||
+    path.endsWith("/settings.html") ||
+    path.endsWith("/library.html") ||
+    path.endsWith("/profiles.html")
+  ) {
+    let lastPing = 0;
+    window.addEventListener(
+      "mousemove",
+      (e) => {
+        if (e.clientX <= 8 && e.buttons === 0) {
+          const now = Date.now();
+          if (now - lastPing > 350) {
+            lastPing = now;
+            invoke("sidebar.peek", { open: true });
+          }
+        }
+      },
+      { passive: true }
+    );
+  }
+})();
