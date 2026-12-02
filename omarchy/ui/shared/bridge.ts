@@ -8,6 +8,48 @@ export interface OmarchyTheme {
   colors: Record<string, string>;
 }
 
+export interface AcpOption {
+  value: string;
+  name: string;
+  description: string;
+  group: string;
+}
+
+export interface AcpHarnessInfo {
+  id: string;
+  name: string;
+  registry_id: string;
+  installed: boolean;
+  transport: string;
+  command_display: string;
+  source_path: string;
+  auth_hint: string;
+}
+
+export interface AcpSessionState {
+  harness_id: string;
+  harness_name: string;
+  status: "idle" | "connecting" | "ready" | "auth_required" | "error";
+  error: string;
+  auth_hint: string;
+  agent_name: string;
+  agent_version: string;
+  session_id: string;
+  model_config_id: string;
+  current_model: string;
+  models: AcpOption[];
+  effort_config_id: string;
+  effort_label: string;
+  current_effort: string;
+  efforts: AcpOption[];
+  busy: boolean;
+}
+
+export interface AcpSnapshot {
+  harnesses: AcpHarnessInfo[];
+  session: AcpSessionState;
+}
+
 export interface QiConfig {
   search: string;
   sidebar_pinned: boolean;
@@ -19,6 +61,11 @@ export interface QiConfig {
   archive_after_hours: number;
   blocker_enabled: boolean;
   show_sidebar_extensions: boolean;
+  agent_acp_harness: string;
+  agent_acp_model: string;
+  agent_acp_effort: string;
+  agent_acp_custom_command: string;
+  agent_acp_custom_args: string;
   agent_endpoint: string;
   agent_model: string;
   agent_api_key_env: string;
@@ -153,6 +200,7 @@ export interface BootstrapState {
   downloads: DownloadInfo[];
   site: { host: string; blocked: number; allowed: boolean; hidden_count: number };
   hidden_all: Record<string, string[]>;
+  acp?: AcpSnapshot;
 }
 
 declare global {

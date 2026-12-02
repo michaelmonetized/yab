@@ -117,6 +117,16 @@ Config LoadConfig(const std::string& custom_path) {
       cfg.blocker_enabled = ParseBool(val, cfg.blocker_enabled);
     } else if (full == "show_sidebar_extensions") {
       cfg.show_sidebar_extensions = ParseBool(val, cfg.show_sidebar_extensions);
+    } else if (full == "agent.acp_harness") {
+      cfg.agent_acp_harness = Unquote(val);
+    } else if (full == "agent.acp_model") {
+      cfg.agent_acp_model = Unquote(val);
+    } else if (full == "agent.acp_effort") {
+      cfg.agent_acp_effort = Unquote(val);
+    } else if (full == "agent.acp_custom_command") {
+      cfg.agent_acp_custom_command = Unquote(val);
+    } else if (full == "agent.acp_custom_args") {
+      cfg.agent_acp_custom_args = Unquote(val);
     } else if (full == "agent.endpoint") {
       std::string u = Unquote(val);
       if (!u.empty()) cfg.agent_endpoint = u;
@@ -152,11 +162,26 @@ bool SaveConfig(const Config& cfg, const std::string& custom_path) {
       {"show_sidebar_extensions", cfg.show_sidebar_extensions ? "true" : "false"},
   };
   std::map<std::string, std::string> agent_vals = {
-      {"endpoint", QuoteToml(cfg.agent_endpoint)},
-      {"model", QuoteToml(cfg.agent_model)},
-      {"api_key_env", QuoteToml(cfg.agent_api_key_env)},
+      {"acp_harness", QuoteToml(cfg.agent_acp_harness)},
+      {"acp_model", QuoteToml(cfg.agent_acp_model)},
+      {"acp_effort", QuoteToml(cfg.agent_acp_effort)},
       {"max_page_chars", std::to_string(cfg.agent_max_page_chars)},
   };
+  if (!cfg.agent_acp_custom_command.empty()) {
+    agent_vals["acp_custom_command"] = QuoteToml(cfg.agent_acp_custom_command);
+  }
+  if (!cfg.agent_acp_custom_args.empty()) {
+    agent_vals["acp_custom_args"] = QuoteToml(cfg.agent_acp_custom_args);
+  }
+  if (!cfg.agent_endpoint.empty()) {
+    agent_vals["endpoint"] = QuoteToml(cfg.agent_endpoint);
+  }
+  if (!cfg.agent_model.empty()) {
+    agent_vals["model"] = QuoteToml(cfg.agent_model);
+  }
+  if (!cfg.agent_api_key_env.empty()) {
+    agent_vals["api_key_env"] = QuoteToml(cfg.agent_api_key_env);
+  }
   if (!cfg.agent_api_key_command.empty()) {
     agent_vals["api_key_command"] = QuoteToml(cfg.agent_api_key_command);
   }
@@ -197,6 +222,10 @@ bool SaveConfig(const Config& cfg, const std::string& custom_path) {
           if (section == "agent" && agent_vals.count(key)) {
             lines.push_back(key + " = " + agent_vals[key]);
             wrote_agent[key] = true;
+            continue;
+          }
+          if (section == "agent" &&
+              (key == "acp_custom_command" || key == "acp_custom_args")) {
             continue;
           }
         }
@@ -257,6 +286,11 @@ std::string Config::ToJson() const {
     << "\"archive_after_hours\":" << archive_after_hours << ","
     << "\"blocker_enabled\":" << (blocker_enabled ? "true" : "false") << ","
     << "\"show_sidebar_extensions\":" << (show_sidebar_extensions ? "true" : "false") << ","
+    << "\"agent_acp_harness\":\"" << JsonEscape(agent_acp_harness) << "\","
+    << "\"agent_acp_model\":\"" << JsonEscape(agent_acp_model) << "\","
+    << "\"agent_acp_effort\":\"" << JsonEscape(agent_acp_effort) << "\","
+    << "\"agent_acp_custom_command\":\"" << JsonEscape(agent_acp_custom_command) << "\","
+    << "\"agent_acp_custom_args\":\"" << JsonEscape(agent_acp_custom_args) << "\","
     << "\"agent_endpoint\":\"" << JsonEscape(agent_endpoint) << "\","
     << "\"agent_model\":\"" << JsonEscape(agent_model) << "\","
     << "\"agent_api_key_env\":\"" << JsonEscape(agent_api_key_env) << "\","

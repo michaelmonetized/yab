@@ -30,7 +30,7 @@ Qi is a derived work of [Yab](https://github.com/yetanotherbrowser/yab) by Seraf
 - **Split View (`Ctrl+Alt+S`).** Side-by-side 50/50 split panes with a hairline divider and per-pane focus.
 - **Reading Mode (`Ctrl+Alt+R`).** Shadow-DOM reader view styled with your active Omarchy palette and adjustable font size.
 - **Ad & Tracker Blocker + Element Hider (`Ctrl+Shift+H`).** Network-level request blocking before requests leave the engine, per-site allowlist, and persistent per-site visual element hiding.
-- **AI Agent Panel (`Ctrl+Shift+A`).** Streaming OpenAI-compatible side panel with optional active-tab text context. API keys are resolved in C++ from environment variables or a command (`api_key_cmd`) and are never exposed to JavaScript.
+- **AI Agent Panel (`Ctrl+Shift+A`).** Official Agent Client Protocol (ACP) side panel with an installed-ACP selector, live per-harness default model and reasoning effort pickers, streaming responses, thought and tool activity, interactive permission prompts, and optional active-tab context.
 - **Library (`Ctrl+H`, `Ctrl+Alt+B`, `Ctrl+Shift+J`, `Ctrl+Alt+A`).** Real Chrome History (excluding internal `qi://` surfaces), Chrome Bookmarks, Downloads with Mako (`notify-send`) alerts, and Auto-Archived tabs.
 - **Chrome Profiles (`Ctrl+Shift+M`) & Settings (`Ctrl+,`).** Manage real browser profiles, search engine, Peek toggles, live theme inspection, extensions, blocker rules, AI Agent endpoint, and shortcuts. Writes to `~/.config/qi/config.toml` preserve your comments.
 
@@ -108,6 +108,9 @@ qi                          # Open live profile (or automatic snapshot if Chromi
 qi --version                # Print Qi and CEF versions
 qi --theme                  # Print resolved Omarchy theme, colors, and font
 qi --list-profiles          # List detected Chromium/Chrome/Brave/Vivaldi profiles
+qi --list-acps              # List official ACP harnesses detected on this system
+qi --agent                  # Open Qi with the AI Agent panel visible
+qi --agent-settings         # Open Settings directly on the AI Agent (ACP) tab
 qi --browser=chromium       # Select browser root (chromium, chrome, brave, vivaldi)
 qi --profile=Default        # Select Chrome profile directory or display name
 qi --snapshot               # Force running on a copy of the profile

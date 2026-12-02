@@ -1,6 +1,7 @@
 // Qi: Arc-inspired browser for Omarchy / Hyprland on CEF 158 Chrome Runtime.
 // Opens real Chrome/Chromium profiles safely (auto-backup when live, seamless
 // automatic snapshot fallback when Chromium is currently open).
+#include "acp.h"
 #include "config.h"
 #include "qi.h"
 #include "theme.h"
@@ -104,7 +105,7 @@ static int RunBrowser(int argc, char* argv[], const CefMainArgs& main_args,
   cl->InitFromArgv(argc, argv);
 
   if (cl->HasSwitch("version")) {
-    std::cout << "qi 2.0 (CEF " << CEF_VERSION << ")\n";
+    std::cout << "qi 2.1.0 (CEF " << CEF_VERSION << ")\n";
     return 0;
   }
   if (cl->HasSwitch("theme")) {
@@ -119,6 +120,35 @@ static int RunBrowser(int argc, char* argv[], const CefMainArgs& main_args,
   }
   if (cl->HasSwitch("apply-startup-prefs")) {
     return ApplyStartupPrefFile(cl->GetSwitchValue("apply-startup-prefs")) ? 0 : 1;
+  }
+  if (cl->HasSwitch("list-acps")) {
+    for (const auto& h : DiscoverAcpHarnesses(CurrentConfig())) {
+      std::cout << (h.installed ? "installed" : "missing  ") << "\t" << h.id << "\t" << h.name
+                << "\t" << h.command_display
+                << (h.source_path.empty() ? "" : "\t" + h.source_path) << "\n";
+    }
+    return 0;
+  }
+  if (cl->HasSwitch("probe-acp")) {
+    std::string id = cl->GetSwitchValue("probe-acp").ToString();
+    auto list = DiscoverAcpHarnesses(CurrentConfig());
+    AcpHarness target;
+    for (const auto& h : list) {
+      if (h.id == id || (id.empty() && h.installed)) {
+        target = h;
+        break;
+      }
+    }
+    if (target.id.empty()) {
+      std::cerr << "qi: unknown ACP harness: " << id << "\n";
+      return 2;
+    }
+    AcpManager mgr("", HomeDir());
+    std::string err;
+    mgr.ConnectSync(target, "", "", &err);
+    std::cout << AcpSessionStateToJson(mgr.SessionSnapshot()) << "\n";
+    mgr.Shutdown();
+    return 0;
   }
   if (cl->HasSwitch("list-profiles")) {
     for (auto& r : KnownRoots()) {

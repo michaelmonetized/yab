@@ -32,6 +32,8 @@ add_subdirectory(${CEF_LIBCEF_DLL_WRAPPER_PATH} libcef_dll_wrapper)
 set(QI_CORE_SRCS
   core/main.cc
   core/app.cc
+  core/mini_json.cc
+  core/acp.cc
   core/theme_parse.cc
   core/theme.cc
   core/config.cc
@@ -80,6 +82,8 @@ add_custom_command(TARGET ${CEF_TARGET} POST_BUILD
 # Standalone unit test runner (does not require a display)
 add_executable(qi-tests
   core/tests/unit_tests.cc
+  core/mini_json.cc
+  core/acp.cc
   core/qi_features.cc
   core/blocker.cc
   core/theme_parse.cc

@@ -3,6 +3,7 @@
 // Arc Command Bar (Ctrl+L/T/K), Yab Link Peek + Link Preview Cards,
 // Split View, Native Chrome Extensions bar (LastPass!), Find Bar, and AI Agent panel.
 #include "shell.h"
+#include "acp.h"
 #include "blocker.h"
 #include "chrome_data.h"
 #include "config.h"
@@ -121,6 +122,40 @@ void SendPageCmd(CefRefPtr<CefBrowser> browser,
   args->SetString(1, payload_json);
   browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
 }
+
+// ---- Shared Official ACP Runtime & UI thread dispatcher ---------------------
+class LambdaCefTask : public CefTask {
+ public:
+  explicit LambdaCefTask(std::function<void()> fn) : fn_(std::move(fn)) {}
+  void Execute() override {
+    if (fn_) fn_();
+  }
+
+ private:
+  std::function<void()> fn_;
+  IMPLEMENT_REFCOUNTING(LambdaCefTask);
+};
+
+void PostToUi(std::function<void()> fn) {
+  CefPostTask(TID_UI, new LambdaCefTask(std::move(fn)));
+}
+
+std::unique_ptr<AcpManager>& AcpInstancePtr() {
+  static std::unique_ptr<AcpManager> inst;
+  return inst;
+}
+
+AcpManager& Acp() {
+  auto& ptr = AcpInstancePtr();
+  if (!ptr) {
+    ptr = std::make_unique<AcpManager>(StateDir() + "/acp-prefs.json", HomeDir());
+    ptr->RefreshHarnesses(CurrentConfig());
+  }
+  return *ptr;
+}
+
+void BroadcastAcpEvent(const std::string& event_name, const std::string& payload_json);
+void BroadcastAcpStateAndSyncConfig(const std::string& snapshot_json);
 
 // ---- Download tracking (shared across windows) ------------------------------
 struct DownloadRecord {
@@ -745,7 +780,7 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
   // 3) Add collapsible right-hand AI Agent side panel (Alloy WebUI)
   CefBrowserSettings ui_bs;
   ui_bs.background_color = bg_dark;
-  agent_del = new SizedBrowserViewDelegate({360, 400}, {240, 100});
+  agent_del = new SizedBrowserViewDelegate({396, 400}, {280, 100});
   agent_view = CefBrowserView::CreateBrowserView(
       UiClient(), "qi://ui/agent.html", ui_bs, UiExtraInfo(), ActiveContext(), agent_del);
   agent_view->SetVisible(false);
@@ -1474,7 +1509,9 @@ void QiWindow::ToggleAgent(int force_state) {
   SyncLayout();
   BroadcastState();
   if (agent_open && agent_view && agent_view->GetBrowser() && agent_view->GetBrowser()->GetHost()) {
+    Acp().EnsureConnected(CurrentConfig());
     SendUiEvent(agent_view, "opened", BuildBootstrapJson());
+    SendUiEvent(agent_view, "agent.acp.state", Acp().SnapshotJson());
     agent_view->GetBrowser()->GetHost()->SetFocus(true);
   }
 }
@@ -1614,7 +1651,8 @@ std::string QiWindow::BuildBootstrapJson() {
     << "\",\"blocked\":" << blocked
     << ",\"allowed\":" << (site_allowed ? "true" : "false")
     << ",\"hidden_count\":" << hidden.size() << "},"
-    << "\"hidden_all\":" << Blocker::Instance().HiddenAllJson()
+    << "\"hidden_all\":" << Blocker::Instance().HiddenAllJson() << ","
+    << "\"acp\":" << Acp().SnapshotJson()
     << "}";
   return o.str();
 }
@@ -1655,7 +1693,8 @@ std::string QiWindow::BuildPaletteResultsJson(const std::string& raw_query,
       {"split-toggle", "Toggle Split View", "Ctrl+Alt+S", "side by side"},
       {"toggle-reader", "Toggle Reading Mode", "Ctrl+Alt+R", "reader article"},
       {"start-zap", "Hide Element on Page (Boost Zap)", "Ctrl+Shift+H", "zap block hide"},
-      {"toggle-agent", "Toggle AI Agent Panel", "Ctrl+Shift+A", "ai chat assistant"},
+      {"toggle-agent", "Toggle AI Agent Panel", "Ctrl+Shift+A", "ai chat assistant acp harness model"},
+      {"open-agent-settings", "Configure AI Agent (ACP)", "", "ai agent acp harness model effort settings"},
       {"pin-tab", "Pin / Unpin Current Tab", "Ctrl+D", "pin tab"},
       {"mute-tab", "Mute / Unmute Current Tab", "Ctrl+M", "audio sound"},
       {"duplicate-tab", "Duplicate Current Tab", "Ctrl+Shift+K", "clone tab"},
@@ -2139,6 +2178,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     else if (a == "toggle-reader") { if (auto b = FocusedPageBrowser()) SendPageCmd(b, "toggleReader", "{}"); }
     else if (a == "start-zap") { if (auto b = FocusedPageBrowser()) SendPageCmd(b, "startZap", "{}"); }
     else if (a == "toggle-agent") ToggleAgent();
+    else if (a == "open-agent-settings") OpenTab("qi://ui/settings.html#agent");
     else if (a == "pin-tab") { ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); }
     else if (a == "mute-tab") {
       if (auto* t = FocusedTab()) {
@@ -2296,11 +2336,27 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     if (p->HasKey("archive_after_hours")) cfg.archive_after_hours = std::clamp(p->GetInt("archive_after_hours"), 0, 720);
     if (p->HasKey("blocker_enabled")) cfg.blocker_enabled = p->GetBool("blocker_enabled");
     if (p->HasKey("show_sidebar_extensions")) cfg.show_sidebar_extensions = p->GetBool("show_sidebar_extensions");
+    bool acp_custom_changed = false;
+    if (p->HasKey("agent_acp_harness")) cfg.agent_acp_harness = p->GetString("agent_acp_harness");
+    if (p->HasKey("agent_acp_model")) cfg.agent_acp_model = p->GetString("agent_acp_model");
+    if (p->HasKey("agent_acp_effort")) cfg.agent_acp_effort = p->GetString("agent_acp_effort");
+    if (p->HasKey("agent_acp_custom_command")) {
+      cfg.agent_acp_custom_command = p->GetString("agent_acp_custom_command");
+      acp_custom_changed = true;
+    }
+    if (p->HasKey("agent_acp_custom_args")) {
+      cfg.agent_acp_custom_args = p->GetString("agent_acp_custom_args");
+      acp_custom_changed = true;
+    }
     if (p->HasKey("agent_endpoint")) cfg.agent_endpoint = p->GetString("agent_endpoint");
     if (p->HasKey("agent_model")) cfg.agent_model = p->GetString("agent_model");
     if (p->HasKey("agent_api_key_env")) cfg.agent_api_key_env = p->GetString("agent_api_key_env");
     if (p->HasKey("agent_max_page_chars")) cfg.agent_max_page_chars = std::clamp(p->GetInt("agent_max_page_chars"), 1000, 100000);
     UpdateConfig(cfg);
+    if (acp_custom_changed) {
+      Acp().RefreshHarnesses(cfg);
+      BroadcastAcpEvent("agent.acp.state", Acp().SnapshotJson());
+    }
     sidebar_pinned = cfg.sidebar_pinned;
     sidebar_mode = cfg.sidebar_mode;
     sidebar_width = cfg.sidebar_width;
@@ -2323,10 +2379,89 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
 
-  // ---- AI Agent ----
+  // ---- AI Agent (Official ACP) ----
   if (method == "agent.toggle") {
     int state = p->HasKey("open") ? (p->GetBool("open") ? 1 : 0) : -1;
     ToggleAgent(state);
+    ok();
+    return;
+  }
+  if (method == "agent.openSettings") {
+    OpenTab("qi://ui/settings.html#agent", false);
+    ok();
+    return;
+  }
+  if (method == "agent.acp.list" || method == "agent.acp.status") {
+    if (p->GetBool("refresh")) {
+      Acp().RefreshHarnesses(CurrentConfig());
+    }
+    if (p->GetBool("autoConnect")) {
+      Acp().EnsureConnected(CurrentConfig());
+    }
+    std::string snap = Acp().SnapshotJson();
+    if (p->GetBool("refresh")) {
+      BroadcastAcpEvent("agent.acp.state", snap);
+    }
+    ok(snap);
+    return;
+  }
+  if (method == "agent.acp.selectHarness") {
+    std::string hid = p->GetString("id");
+    bool force = p->GetBool("force");
+    Config cfg = CurrentConfig();
+    if (!hid.empty() && cfg.agent_acp_harness != hid) {
+      cfg.agent_acp_harness = hid;
+      UpdateConfig(cfg);
+    }
+    Acp().SelectHarness(hid, CurrentConfig(), force);
+    std::string snap = Acp().SnapshotJson();
+    BroadcastAcpEvent("agent.acp.state", snap);
+    ok(snap);
+    return;
+  }
+  if (method == "agent.acp.setModel") {
+    std::string model = p->GetString("model");
+    if (!model.empty()) {
+      Config cfg = CurrentConfig();
+      cfg.agent_acp_model = model;
+      UpdateConfig(cfg);
+      Acp().SetModel(model);
+    }
+    ok(Acp().SnapshotJson());
+    return;
+  }
+  if (method == "agent.acp.setEffort") {
+    std::string effort = p->GetString("effort");
+    if (!effort.empty()) {
+      Config cfg = CurrentConfig();
+      cfg.agent_acp_effort = effort;
+      UpdateConfig(cfg);
+      Acp().SetEffort(effort);
+    }
+    ok(Acp().SnapshotJson());
+    return;
+  }
+  if (method == "agent.acp.newSession") {
+    Acp().NewSession(CurrentConfig());
+    ok(Acp().SnapshotJson());
+    return;
+  }
+  if (method == "agent.acp.prompt") {
+    std::string req_id = p->GetString("reqId");
+    std::string text = p->GetString("text");
+    std::string page_ctx = p->GetString("pageContext");
+    Acp().SendPrompt(req_id, text, page_ctx, CurrentConfig());
+    ok();
+    return;
+  }
+  if (method == "agent.acp.cancel") {
+    Acp().CancelPrompt();
+    ok();
+    return;
+  }
+  if (method == "agent.acp.respondPermission") {
+    Acp().RespondPermission(p->GetString("requestId"), p->GetString("optionId"),
+                            p->GetBool("cancelled"));
     ok();
     return;
   }
@@ -2773,13 +2908,92 @@ void QiWindow::OnDestroyed() {
   if (all.empty()) CefQuitMessageLoop();
 }
 
+void BroadcastAcpEvent(const std::string& event_name, const std::string& payload_json) {
+  CEF_REQUIRE_UI_THREAD();
+  for (auto& w : AllWindows()) {
+    if (!w || !w->alive) continue;
+    SendUiEvent(w->agent_view, event_name, payload_json);
+    if (event_name == "agent.acp.state") {
+      auto notify_settings = [&](CefRefPtr<CefBrowserView> view) {
+        if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) return;
+        std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
+        if (u.rfind("qi://ui/settings.html", 0) == 0) SendUiEvent(view, event_name, payload_json);
+      };
+      notify_settings(w->chrome_view);
+      for (auto& [tid, view] : w->alloy_views) notify_settings(view);
+    }
+  }
+}
+
+void BroadcastAcpStateAndSyncConfig(const std::string& snapshot_json) {
+  CEF_REQUIRE_UI_THREAD();
+  auto sess = Acp().SessionSnapshot();
+  if (sess.status == "ready" && !sess.harness_id.empty()) {
+    Config cfg = CurrentConfig();
+    bool changed = false;
+    if (cfg.agent_acp_harness != sess.harness_id) {
+      cfg.agent_acp_harness = sess.harness_id;
+      changed = true;
+    }
+    if (!sess.current_model.empty() && cfg.agent_acp_model != sess.current_model) {
+      cfg.agent_acp_model = sess.current_model;
+      changed = true;
+    }
+    if (cfg.agent_acp_effort != sess.current_effort) {
+      cfg.agent_acp_effort = sess.current_effort;
+      changed = true;
+    }
+    if (changed) {
+      UpdateConfig(cfg);
+    }
+  }
+  BroadcastAcpEvent("agent.acp.state", snapshot_json);
+}
+
 }  // namespace
 
 // ---- Global Shell API -------------------------------------------------------
 
-void InitShellSystem() {}
+void InitShellSystem() {
+  AcpCallbacks cbs;
+  cbs.on_state = [](const std::string& snap) {
+    PostToUi([snap]() { BroadcastAcpStateAndSyncConfig(snap); });
+  };
+  cbs.on_delta = [](const std::string& req_id, const std::string& delta) {
+    std::string payload = "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"delta\":\"" +
+                          JsonEscape(delta) + "\"}";
+    PostToUi([payload]() { BroadcastAcpEvent("agent.delta", payload); });
+  };
+  cbs.on_thought = [](const std::string& req_id, const std::string& delta) {
+    std::string payload = "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"delta\":\"" +
+                          JsonEscape(delta) + "\"}";
+    PostToUi([payload]() { BroadcastAcpEvent("agent.thought", payload); });
+  };
+  cbs.on_tool = [](const std::string& req_id, const std::string& tool_json) {
+    std::string payload = "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"tool\":" + tool_json + "}";
+    PostToUi([payload]() { BroadcastAcpEvent("agent.tool", payload); });
+  };
+  cbs.on_permission = [](const std::string& req_id, const std::string& perm_json) {
+    std::string payload =
+        "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"permission\":" + perm_json + "}";
+    PostToUi([payload]() { BroadcastAcpEvent("agent.permission", payload); });
+  };
+  cbs.on_done = [](const std::string& req_id, bool ok, const std::string& stop_reason,
+                   const std::string& err) {
+    std::string payload = "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"ok\":" +
+                          (ok ? "true" : "false") + ",\"stopReason\":\"" + JsonEscape(stop_reason) +
+                          "\",\"error\":\"" + JsonEscape(err) + "\"}";
+    PostToUi([payload]() { BroadcastAcpEvent("agent.done", payload); });
+  };
+  Acp().SetCallbacks(std::move(cbs));
+  Acp().RefreshHarnesses(CurrentConfig());
+}
 
 void ShutdownShellSystem() {
+  if (auto& ptr = AcpInstancePtr()) {
+    ptr->Shutdown();
+    ptr.reset();
+  }
   AllWindows().clear();
   g_focused_window = nullptr;
 }
@@ -2842,32 +3056,42 @@ void HandleCommandLine(CefRefPtr<CefCommandLine> cl) {
   std::vector<CefString> args;
   cl->GetArguments(args);
   if (cl->HasSwitch("picker")) args.push_back("qi://ui/profiles.html");
+  if (cl->HasSwitch("settings")) args.push_back("qi://ui/settings.html");
+  if (cl->HasSwitch("agent-settings")) args.push_back("qi://ui/settings.html#agent");
   if (cl->HasSwitch("extensions")) args.push_back("chrome://extensions/");
   if (cl->HasSwitch("install-extension")) {
     args.push_back("https://chromewebstore.google.com/detail/" +
                    cl->GetSwitchValue("install-extension").ToString());
   }
+  const bool open_agent = cl->HasSwitch("agent");
 
   // If a window already exists and this is a relaunch with URLs, open tabs in it!
-  if (!AllWindows().empty() && !priv && !args.empty()) {
+  if (!AllWindows().empty() && !priv && (!args.empty() || open_agent)) {
     auto w = g_focused_window && g_focused_window->alive ? g_focused_window : AllWindows().back();
     for (auto& a : args) {
       w->OpenTab(NormalizeInputToUrl(a.ToString(), CurrentConfig()), false);
     }
+    if (open_agent) w->ToggleAgent(1);
     if (w->window) w->window->Activate();
     return;
   }
 
   if (args.empty()) {
     OpenNewWindow(dir, "", priv);
-    return;
-  }
-  OpenNewWindow(dir, NormalizeInputToUrl(args[0].ToString(), CurrentConfig()), priv);
-  if (args.size() > 1 && !AllWindows().empty()) {
-    auto w = AllWindows().back();
-    for (size_t i = 1; i < args.size(); ++i) {
-      w->OpenTab(NormalizeInputToUrl(args[i].ToString(), CurrentConfig()), true);
+  } else {
+    OpenNewWindow(dir, NormalizeInputToUrl(args[0].ToString(), CurrentConfig()), priv);
+    if (args.size() > 1 && !AllWindows().empty()) {
+      auto w = AllWindows().back();
+      for (size_t i = 1; i < args.size(); ++i) {
+        w->OpenTab(NormalizeInputToUrl(args[i].ToString(), CurrentConfig()), true);
+      }
     }
+  }
+  if (open_agent && !AllWindows().empty()) {
+    auto w = AllWindows().back();
+    PostToUi([w]() {
+      if (w && w->alive) w->ToggleAgent(1);
+    });
   }
 }
 
