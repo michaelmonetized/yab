@@ -72,8 +72,14 @@ credentials*.json
 secrets*.toml
 .netrc
 
-# QEMU core dumps from a CEF build. Never commit these.
+# QEMU core dumps from a CEF build, and any other crash dump. Never commit these.
+# A bare "core" name would also hide omarchy/core, so only the repo root and
+# numbered crash dumps are ignored.
 /qemu_*.core
+/core
+core.[0-9]*
+vgcore.*
+*.core
 
 # Scratch browser profiles from a local QA run. Never commit these.
 /.qa-*

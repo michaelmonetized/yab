@@ -5,6 +5,7 @@
 #include "config.h"
 #include "qi.h"
 #include "theme.h"
+#include "workspace.h"
 
 #include <unistd.h>
 
@@ -323,6 +324,11 @@ static int RunBrowser(int argc, char* argv[], const CefMainArgs& main_args,
     }
     return CefGetExitCode();
   }
+
+  // Reclaim SIGTERM before Chrome's shutdown path can force-close a Chrome
+  // view and abort. A caught signal keeps the session file and skips the
+  // clean-exit marker so the next launch can restore every window.
+  Workspace::InstallCrashHandlers();
 
   CefRunMessageLoop();
 

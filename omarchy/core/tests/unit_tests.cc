@@ -4,6 +4,7 @@
 #include "mini_json.h"
 #include "qi_features.h"
 #include "theme.h"
+#include "workspace.h"
 
 #include <sys/stat.h>
 
@@ -301,6 +302,202 @@ for line in sys.stdin:
     CHECK(streamed_thought == "thinking...");
     CHECK(streamed_text == "reply:model-b:xhigh");
     mgr.Shutdown();
+  }
+
+  // 9. Multi-window workspace round-trip, merge, and the clean-exit marker.
+  {
+    auto read_file = [](const fs::path& p) {
+      std::ifstream in(p);
+      return std::string((std::istreambuf_iterator<char>(in)), {});
+    };
+    auto has_url = [](const qi::Workspace& w, const std::string& url) {
+      for (const auto& t : w.Tabs())
+        if (t.url == url) return true;
+      return false;
+    };
+    auto fav_urls = [](const qi::Workspace& w) {
+      std::vector<std::string> urls;
+      for (const auto& f : w.Favorites()) urls.push_back(f.url);
+      return urls;
+    };
+
+    fs::path round = tmp / "ws-round";
+    fs::create_directories(round);
+    qi::Workspace::ResetStore();
+    {
+      qi::Workspace a;
+      a.Load(round.string(), "Default", "win-a");
+      auto& ta = a.AddTab(a.ActiveSpaceId(), "https://a.example/", "A");
+      a.SetActiveTab(ta.id);
+      a.PushClosedTab("https://closed.example/", "Closed", a.ActiveSpaceId());
+      qi::Workspace b;
+      b.Load(round.string(), "Default", "win-b");
+      auto& tb = b.AddTab(b.ActiveSpaceId(), "https://b.example/", "B");
+      b.SetActiveTab(tb.id);
+      b.SetSplitRatio(0.35);
+      a.Save();
+    }
+    qi::Workspace::ResetStore();
+    {
+      qi::Workspace a;
+      a.Load(round.string(), "Default", "win-a");
+      CHECK(a.WindowId() == "win-a");
+      CHECK(a.Tabs().size() == 1);
+      CHECK(has_url(a, "https://a.example/"));
+      CHECK(a.ActiveTabId() == a.Tabs().front().id);
+      qi::ClosedTab closed;
+      CHECK(a.PopClosedTab(&closed));
+      CHECK(closed.url == "https://closed.example/");
+      qi::Workspace b;
+      b.Load(round.string(), "Default", "win-b");
+      CHECK(b.WindowId() == "win-b");
+      CHECK(b.Tabs().size() == 1);
+      CHECK(has_url(b, "https://b.example/"));
+      CHECK(b.SplitRatio() > 0.34 && b.SplitRatio() < 0.36);
+      CHECK(a.FindTab(b.Tabs().front().id) == nullptr);
+      CHECK(qi::Workspace::SessionWindowIds().size() == 2);
+    }
+
+    fs::path merge = tmp / "ws-merge";
+    fs::create_directories(merge);
+    qi::Workspace::ResetStore();
+    std::string kept_fav;
+    {
+      qi::Workspace a;
+      a.Load(merge.string(), "Default", "win-a");
+      a.AddTab(a.ActiveSpaceId(), "https://a.example/", "A");
+      auto& fav = a.AddFavorite("https://fav.example/", "Fav");
+      kept_fav = fav.id;
+      qi::Workspace b;
+      b.Load(merge.string(), "Default", "win-b");
+      b.AddTab(b.ActiveSpaceId(), "https://b.example/", "B");
+      a.Save();
+    }
+    qi::Workspace::ResetStore();
+    {
+      qi::Workspace a;
+      a.Load(merge.string(), "Default", "win-a");
+      qi::JsonValue root;
+      std::string err;
+      CHECK(qi::ParseJson(read_file(merge / "workspace.json"), &root, &err));
+      qi::JsonValue fav = qi::JsonValue::Object();
+      fav.obj_val["id"] = qi::JsonValue::String("fav-ext");
+      fav.obj_val["url"] = qi::JsonValue::String("https://ext.example/");
+      fav.obj_val["title"] = qi::JsonValue::String("Ext");
+      fav.obj_val["favicon"] = qi::JsonValue::String("");
+      root.obj_val["favorites"].arr_val.push_back(fav);
+      qi::JsonValue win = qi::JsonValue::Object();
+      win.obj_val["id"] = qi::JsonValue::String("win-c");
+      win.obj_val["active_space_id"] = qi::JsonValue::String(a.ActiveSpaceId());
+      win.obj_val["active_tab_id"] = qi::JsonValue::String("tab-c");
+      win.obj_val["split_tab_id"] = qi::JsonValue::String("");
+      win.obj_val["split_ratio"] = qi::JsonValue::Number(0.5);
+      qi::JsonValue ids = qi::JsonValue::Array();
+      ids.arr_val.push_back(qi::JsonValue::String("tab-c"));
+      win.obj_val["tab_ids"] = ids;
+      root.obj_val["windows"].arr_val.push_back(win);
+      qi::JsonValue tab = qi::JsonValue::Object();
+      tab.obj_val["id"] = qi::JsonValue::String("tab-c");
+      tab.obj_val["space_id"] = qi::JsonValue::String(a.ActiveSpaceId());
+      tab.obj_val["url"] = qi::JsonValue::String("https://c.example/");
+      tab.obj_val["title"] = qi::JsonValue::String("C");
+      tab.obj_val["pinned"] = qi::JsonValue::Bool(false);
+      root.obj_val["tabs"].arr_val.push_back(tab);
+      {
+        std::ofstream out(merge / "workspace.json", std::ios::trunc);
+        out << root.Dump() << "\n";
+      }
+      a.AddTab(a.ActiveSpaceId(), "https://a2.example/", "A2");
+      CHECK(a.RemoveFavorite(kept_fav));
+    }
+    qi::Workspace::ResetStore();
+    {
+      qi::Workspace a;
+      a.Load(merge.string(), "Default", "win-a");
+      CHECK(a.Tabs().size() == 2);
+      CHECK(has_url(a, "https://a.example/"));
+      CHECK(has_url(a, "https://a2.example/"));
+      qi::Workspace b;
+      b.Load(merge.string(), "Default", "win-b");
+      CHECK(has_url(b, "https://b.example/"));
+      qi::Workspace c;
+      c.Load(merge.string(), "Default", "win-c");
+      CHECK(has_url(c, "https://c.example/"));
+      auto urls = fav_urls(a);
+      bool saw_ext = false;
+      bool saw_old = false;
+      for (const auto& u : urls) {
+        if (u == "https://ext.example/") saw_ext = true;
+        if (u == "https://fav.example/") saw_old = true;
+      }
+      CHECK(saw_ext);
+      CHECK(!saw_old);
+      auto ids = qi::Workspace::SessionWindowIds();
+      CHECK(ids.size() == 3);
+      b.DropWindow();
+      b.Save();
+    }
+    qi::Workspace::ResetStore();
+    {
+      auto ids = qi::Workspace::SessionWindowIds();
+      CHECK(ids.empty());  // store was reset and not loaded
+      qi::Workspace::PrepareSession(merge.string(), "Default");
+      ids = qi::Workspace::SessionWindowIds();
+      bool saw_b = false;
+      bool saw_a = false;
+      bool saw_c = false;
+      for (const auto& id : ids) {
+        if (id == "win-a") saw_a = true;
+        if (id == "win-b") saw_b = true;
+        if (id == "win-c") saw_c = true;
+      }
+      CHECK(saw_a);
+      CHECK(saw_c);
+      CHECK(!saw_b);
+    }
+
+    fs::path legacy = tmp / "ws-legacy";
+    fs::create_directories(legacy);
+    {
+      std::ofstream out(legacy / "workspace.json");
+      out << R"({"active_space_id":"space-personal","active_tab_id":"tab-old","spaces":[{"id":"space-personal","name":"Personal","icon":"P","color_key":"accent","profile":"Default"}],"favorites":[],"folders":[],"tabs":[{"id":"tab-old","space_id":"space-personal","url":"https://old.example/","title":"Old","pinned":false,"last_active":10},{"id":"tab-old-2","space_id":"space-personal","url":"https://old2.example/","title":"Old 2","pinned":false,"last_active":11}],"archive":[]})";
+    }
+    qi::Workspace::ResetStore();
+    CHECK(qi::Workspace::PrepareSession(legacy.string(), "Default"));
+    auto legacy_ids = qi::Workspace::SessionWindowIds();
+    CHECK(legacy_ids.size() == 1);
+    CHECK(legacy_ids[0] == "win-1");
+    {
+      qi::Workspace w;
+      w.Load(legacy.string(), "Default", "win-1");
+      CHECK(w.Tabs().size() == 2);
+      CHECK(has_url(w, "https://old.example/"));
+      CHECK(w.ActiveTabId() == "tab-old");
+      w.Save();
+    }
+    qi::Workspace::ResetStore();
+    qi::Workspace::PrepareSession(legacy.string(), "Default");
+    CHECK(qi::Workspace::SessionWindowIds().size() == 1);
+    CHECK(qi::Workspace::SessionWindowIds()[0] == "win-1");
+
+    fs::path clean = tmp / "ws-clean";
+    fs::create_directories(clean);
+    {
+      std::ofstream out(clean / "workspace.json");
+      out << "{\"clean_exit\":true,\"windows\":[]}\n";
+      std::ofstream marker(clean / "clean-exit");
+      marker << "1\n";
+    }
+    qi::Workspace::ResetStore();
+    CHECK(!qi::Workspace::PrepareSession(clean.string(), "Default"));
+    CHECK(!fs::exists(clean / "clean-exit"));
+
+    fs::path fresh = tmp / "ws-fresh";
+    fs::create_directories(fresh);
+    qi::Workspace::ResetStore();
+    CHECK(!qi::Workspace::PrepareSession(fresh.string(), "Default"));
+    CHECK(qi::Workspace::SessionWindowIds().empty());
+    qi::Workspace::ResetStore();
   }
 
   fs::remove_all(tmp);

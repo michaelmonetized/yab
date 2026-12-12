@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -56,23 +57,57 @@ struct ArchivedTab {
   int64_t archived_at = 0;
 };
 
+struct ClosedTab {
+  std::string url;
+  std::string title;
+  std::string space_id;
+};
+
 class Workspace {
  public:
-  void Load(const std::string& state_dir, const std::string& default_profile);
-  void Save() const;
+  struct Store;
 
+  Workspace();
+  ~Workspace();
+  Workspace(const Workspace&);
+  Workspace& operator=(const Workspace&);
+
+  // Process-wide session file. PrepareSession loads it once and reports whether
+  // the previous run left no clean-exit marker. SessionWindowIds is the stable
+  // id of every saved window, in file order.
+  static void ResetStore();
+  static bool PrepareSession(const std::string& state_dir, const std::string& default_profile);
+  static std::vector<std::string> SessionWindowIds();
+  static void MarkCleanExit();
+  static void SaveKeepingSession();
+  static void InstallCrashHandlers();
+
+  // Bind this object to one window in the shared store. An empty window_id
+  // creates a new window. LoadPrivate is an in-memory session that is not written.
+  void Load(const std::string& state_dir,
+            const std::string& default_profile,
+            const std::string& window_id = "");
+  void LoadPrivate(const std::string& default_profile);
+  void Save() const;
+  // Remove this window from the session. Its tabs leave with it. Call Save after.
+  void DropWindow();
+
+  const std::string& WindowId() const { return window_id_; }
   std::string NextId(const std::string& prefix);
 
-  // Accessors
-  const std::vector<SpaceItem>& Spaces() const { return spaces_; }
-  const std::vector<FavoriteItem>& Favorites() const { return favorites_; }
-  const std::vector<FolderItem>& Folders() const { return folders_; }
-  const std::vector<TabModel>& Tabs() const { return tabs_; }
-  const std::vector<ArchivedTab>& Archive() const { return archive_; }
-  const std::string& ActiveSpaceId() const { return active_space_id_; }
-  const std::string& ActiveTabId() const { return active_tab_id_; }
-  const std::string& SplitTabId() const { return split_tab_id_; }
-  double SplitRatio() const { return split_ratio_; }
+  void PushClosedTab(const std::string& url, const std::string& title, const std::string& space_id);
+  bool PopClosedTab(ClosedTab* out);
+
+  const std::vector<SpaceItem>& Spaces() const;
+  const std::vector<FavoriteItem>& Favorites() const;
+  const std::vector<FolderItem>& Folders() const;
+  const std::vector<TabModel>& Tabs() const;
+  const std::vector<ArchivedTab>& Archive() const;
+  const std::vector<ClosedTab>& ClosedStack() const;
+  const std::string& ActiveSpaceId() const;
+  const std::string& ActiveTabId() const;
+  const std::string& SplitTabId() const;
+  double SplitRatio() const;
 
   SpaceItem* FindSpace(const std::string& id);
   const SpaceItem* FindSpace(const std::string& id) const;
@@ -82,7 +117,6 @@ class Workspace {
   FavoriteItem* FindFavorite(const std::string& id);
   std::string ActiveProfileDir() const;
 
-  // Space ops
   SpaceItem& CreateSpace(const std::string& name,
                          const std::string& icon,
                          const std::string& color_key,
@@ -95,7 +129,6 @@ class Workspace {
   bool DeleteSpace(const std::string& id);
   bool SetActiveSpace(const std::string& id);
 
-  // Folder ops
   FolderItem& CreateFolder(const std::string& space_id,
                            const std::string& name,
                            const std::string& parent_id = "");
@@ -103,7 +136,6 @@ class Workspace {
   bool ToggleFolder(const std::string& id);
   bool DeleteFolder(const std::string& id);
 
-  // Tab ops
   TabModel& AddTab(const std::string& space_id,
                    const std::string& url,
                    const std::string& title = "New Tab",
@@ -124,28 +156,24 @@ class Workspace {
   TabModel* RestoreArchived(const std::string& archive_id);
   void ClearArchive();
 
-  // Favorite ops
   FavoriteItem& AddFavorite(const std::string& url,
                             const std::string& title,
                             const std::string& favicon = "");
   bool RemoveFavorite(const std::string& id);
   bool ReorderFavorite(const std::string& id, int new_index);
 
-  // Serialization for WebUI state sync
+  // Per-window snapshot for the sidebar. The on-disk file is the merged
+  // multi-window document written by Save.
   std::string ToJson() const;
 
  private:
-  std::string path_;
-  uint64_t seq_ = 1;
-  std::vector<SpaceItem> spaces_;
-  std::vector<FavoriteItem> favorites_;
-  std::vector<FolderItem> folders_;
-  std::vector<TabModel> tabs_;
-  std::vector<ArchivedTab> archive_;
-  std::string active_space_id_;
-  std::string active_tab_id_;
-  std::string split_tab_id_;
-  double split_ratio_ = 0.5;
+  struct WindowState;
+
+  std::shared_ptr<Store> store_;
+  std::string window_id_;
+
+  WindowState* Mine();
+  const WindowState* Mine() const;
 };
 
 }  // namespace qi

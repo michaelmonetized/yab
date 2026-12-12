@@ -8,6 +8,7 @@
 
 #include "include/cef_client.h"
 #include "include/cef_command_handler.h"
+#include "include/cef_id_mappers.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_find_handler.h"
 #if __has_include("include/cef_input_handler.h")
@@ -25,11 +26,33 @@ namespace fs = std::filesystem;
 namespace qi {
 namespace {
 
+bool HandleChromeCommand(CefRefPtr<CefBrowser> browser, int command_id) {
+  const int close_tab = cef_id_for_command_id_name("IDC_CLOSE_TAB");
+  const int close_window = cef_id_for_command_id_name("IDC_CLOSE_WINDOW");
+  const int exit_cmd = cef_id_for_command_id_name("IDC_EXIT");
+  if (command_id == close_tab) {
+    CloseTabForBrowser(browser);
+    return true;
+  }
+  if (command_id == close_window) {
+    CloseOwningWindow(browser);
+    return true;
+  }
+  if (command_id == exit_cmd) {
+    CloseAllWindows();
+    return true;
+  }
+  return false;
+}
+
 bool DispatchShortcut(CefRefPtr<CefBrowser> browser, int type, int key, uint32_t mods) {
   if (type != KEYEVENT_RAWKEYDOWN) return false;
-  if (mods & EVENTFLAG_IS_REPEAT) return false;
   if (key >= 'a' && key <= 'z') key -= ('a' - 'A');
-  return OnGlobalShortcut(browser, key, mods);
+  const bool repeat = (mods & EVENTFLAG_IS_REPEAT) != 0;
+  const uint32_t clean = mods & ~static_cast<uint32_t>(EVENTFLAG_IS_REPEAT);
+  // A repeat of a chord Qi owns is swallowed and not run again. Anything else
+  // still repeats, so text fields keep working.
+  return OnGlobalShortcut(browser, key, clean, !repeat);
 }
 
 class BlockerResourceHandler : public CefResourceRequestHandler {
@@ -80,6 +103,12 @@ class PageClientImpl : public CefClient,
   CefRefPtr<CefInputHandler> GetInputHandler() override { return this; }
 #endif
   CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
+
+  bool OnChromeCommand(CefRefPtr<CefBrowser> browser,
+                       int command_id,
+                       cef_window_open_disposition_t) override {
+    return HandleChromeCommand(browser, command_id);
+  }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override { OnPageCreated(browser); }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override { OnPageClosed(browser); }
@@ -237,13 +266,21 @@ class UiClientImpl : public CefClient,
 #if QI_HAS_INPUT_HANDLER
                      public CefInputHandler,
 #endif
-                     public CefLifeSpanHandler {
+                     public CefLifeSpanHandler,
+                     public CefCommandHandler {
  public:
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
 #if QI_HAS_INPUT_HANDLER
   CefRefPtr<CefInputHandler> GetInputHandler() override { return this; }
 #endif
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
+
+  bool OnChromeCommand(CefRefPtr<CefBrowser> browser,
+                       int command_id,
+                       cef_window_open_disposition_t) override {
+    return HandleChromeCommand(browser, command_id);
+  }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override { OnPageCreated(browser); }
 

@@ -88,6 +88,7 @@ add_executable(qi-tests
   core/blocker.cc
   core/theme_parse.cc
   core/config.cc
+  core/workspace.cc
 )
 target_compile_features(qi-tests PRIVATE cxx_std_20)
 target_compile_definitions(qi-tests PRIVATE QI_UNIT_TESTS=1)

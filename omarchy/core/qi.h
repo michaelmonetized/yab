@@ -106,7 +106,8 @@ void ShutdownShellSystem();
 void HandleCommandLine(CefRefPtr<CefCommandLine> cl);
 void OpenNewWindow(const std::string& profile_dir,
                    const std::string& url,
-                   bool priv = false);
+                   bool priv = false,
+                   const std::string& window_id = "");
 void SpawnForRoot(const std::string& root_id, const std::string& profile_dir);
 void BroadcastThemeChange();
 void CloseAllWindows();
@@ -137,7 +138,9 @@ bool OnUiBridgeMessage(CefRefPtr<CefBrowser> browser,
 bool OnPageHelperMessage(CefRefPtr<CefBrowser> browser,
                          const std::string& name,
                          CefRefPtr<CefListValue> args);
-bool OnGlobalShortcut(CefRefPtr<CefBrowser> browser, int key, uint32_t mods);
+bool OnGlobalShortcut(CefRefPtr<CefBrowser> browser, int key, uint32_t mods, bool execute = true);
+void CloseTabForBrowser(CefRefPtr<CefBrowser> browser);
+void CloseOwningWindow(CefRefPtr<CefBrowser> browser);
 
 // ---- client (client.cc) ----------------------------------------------------
 CefRefPtr<CefClient> PageClient();
