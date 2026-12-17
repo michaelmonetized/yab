@@ -1,9 +1,11 @@
 # Qi for Omarchy / Hyprland
 PREFIX ?= $(HOME)/.local
-NPROC  ?= $(shell nproc)
+# Cap default parallelism on <= 8 GiB hosts so GCC C++20 builds never OOM.
+# Override explicitly with NPROC=<n>.
+NPROC  ?= $(shell awk '/^MemTotal:/ { if ($$2 <= 8388608) print 2; else exit 1 }' /proc/meminfo 2>/dev/null | xargs -I{} sh -c 'n=$$(nproc); [ $$n -lt {} ] && echo $$n || echo {}' || nproc)
 CLEAN_ENV := env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u OWD
 
-.PHONY: all cef ui build test install default-browser clean
+.PHONY: all cef ui build unit-tests test install default-browser clean
 
 all: build
 
@@ -18,8 +20,15 @@ build: cef ui
 	$(CLEAN_ENV) cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 	$(CLEAN_ENV) cmake --build build -j$(NPROC)
 
+unit-tests: cef
+	$(CLEAN_ENV) cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+	$(CLEAN_ENV) cmake --build build --target qi-tests -j$(NPROC)
+	$(CLEAN_ENV) ./build/Release/qi-tests
+
 test: build
-	./build/Release/qi-tests
+	$(CLEAN_ENV) ./build/Release/qi-tests
+	./core/tests/test_elf_binding.sh ./build/Release
+	./core/tests/test_qi_sh.sh ./build/Release/qi
 
 install: build
 	PREFIX="$(PREFIX)" ./install.sh

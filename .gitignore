@@ -95,6 +95,8 @@ session.json
 QtWebEngine/
 Cookies
 Cookies-journal
+Cookies-wal
+Cookies-shm
 /omarchy/config.toml
 /omarchy/*.log
 /omarchy/nohup.out
@@ -114,6 +116,8 @@ blocklist.txt
 /omarchy/lists/
 Login Data
 Login Data-journal
+Login Data-wal
+Login Data-shm
 Local State
 *.crx
 

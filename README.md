@@ -4,12 +4,13 @@ This fork builds **[Qi](omarchy/)**, a unified, keyboard-first, Arc and Yab insp
 
 Qi runs on **CEF (Chrome Runtime)** with proprietary **H.264/AAC** media codecs, hardware video decoding, optional Widevine CDM linking, and an Omarchy-themed WebUI chrome layer, giving you real Chromium/Chrome/Brave/Vivaldi user profiles and real Chrome extensions (including LastPass and Chrome Web Store installs) out of the box. It includes live Omarchy theme integration (`colors.toml` watched with `inotify`), a frameless Wayland window, Spaces bound to real Chrome profiles, Folders, Favorites, Pinned and Today's tabs with auto-archive, the Arc Command Bar (`Ctrl+L`, `Ctrl+T`, `Ctrl+K`), Yab Peek (Link Peek via `Shift+Click`, Link Preview Cards via `Shift+Hover`, and floating Sidebar Peek), Split View (`Ctrl+Alt+S`), Reading Mode (`Ctrl+Alt+R`), built-in ad and tracker blocking with visual element hiding (`Ctrl+Shift+H`), and a streaming OpenAI-compatible AI Agent side panel (`Ctrl+Shift+A`).
 
-- Architecture, shortcuts, Omarchy integration, and flags: [omarchy/README.md](omarchy/README.md)
+- Architecture, shortcuts, Omarchy integration, local x86_64/ARM64 build, and Chrome/Brave profile troubleshooting: [omarchy/README.md](omarchy/README.md)
 - Quick start on Omarchy:
   ```bash
   cd omarchy
-  ./fetch-cef.sh   # once, downloads proprietary-codecs CEF (H.264/AAC)
-  make test && make install
+  ./fetch-cef.sh                     # once, downloads proprietary-codecs CEF (H.264/AAC)
+  nice -n 10 make test NPROC=2       # low-RAM safe build + unit, ELF, and recovery tests
+  make install
   qi
   ```
 

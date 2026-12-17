@@ -2,9 +2,10 @@
 // Handles custom qi:// scheme registration, Wayland & Chrome flags forwarding,
 // live Omarchy theme watcher startup, and the trusted window.qi V8 IPC bridge.
 #include "blocker.h"
-#include "qi_features.h"
 #include "page_helper.h"
+#include "profile_compat.h"
 #include "qi.h"
+#include "qi_features.h"
 #include "scheme.h"
 
 #include <fstream>
@@ -23,42 +24,23 @@
 namespace qi {
 namespace {
 
-bool AllowedFlag(const std::string& key) {
-  static const char* kAllowed[] = {
-      "password-store",   "enable-features",      "disable-features",
-      "load-extension",   "gtk-version",          "oauth2-client-id",
-      "oauth2-client-secret",
-  };
-  for (const char* k : kAllowed)
-    if (key == k) return true;
-  return false;
-}
-
 void ForwardFlagsFile(const std::string& path,
                       CefRefPtr<CefCommandLine> cl,
                       std::map<std::string, std::string>* lists) {
   if (path.empty()) return;
   std::ifstream f(path);
-  std::string line;
-  while (std::getline(f, line)) {
-    auto a = line.find_first_not_of(" \t");
-    if (a == std::string::npos) continue;
-    auto b = line.find_last_not_of(" \t\r");
-    line = line.substr(a, b - a + 1);
-    if (line.rfind("--", 0) != 0) continue;
-    std::string kv = line.substr(2);
-    auto eq = kv.find('=');
-    std::string key = kv.substr(0, eq);
-    std::string value = eq == std::string::npos ? "" : kv.substr(eq + 1);
-    if (!AllowedFlag(key)) continue;
-    if (lists->count(key)) {
-      std::string& v = (*lists)[key];
-      v += (v.empty() ? "" : ",") + value;
+  if (!f) return;
+  std::stringstream ss;
+  ss << f.rdbuf();
+  for (const auto& pf : ParseFlagsFileText(ss.str())) {
+    if (!IsAllowedBrowserFlag(pf.key)) continue;
+    if (lists->count(pf.key)) {
+      (*lists)[pf.key] = MergeCommaFeatureList((*lists)[pf.key], pf.value);
       continue;
     }
-    if (cl->HasSwitch(key)) continue;
-    if (eq == std::string::npos) cl->AppendSwitch(key);
-    else cl->AppendSwitchWithValue(key, value);
+    if (cl->HasSwitch(pf.key)) continue;
+    if (!pf.has_value) cl->AppendSwitch(pf.key);
+    else cl->AppendSwitchWithValue(pf.key, pf.value);
   }
 }
 
@@ -184,9 +166,10 @@ class QiApp : public CefApp,
         !cl->HasSwitch("ozone-platform")) {
       cl->AppendSwitchWithValue("ozone-platform", "wayland");
     }
-    if (!cl->HasSwitch("profile-directory")) {
-      cl->AppendSwitchWithValue("profile-directory", StartupProfile());
-    }
+    // Always normalize --profile-directory to the resolved StartupProfile()
+    // folder so it matches CefSettings.cache_path even if a display name was passed.
+    cl->RemoveSwitch("profile-directory");
+    cl->AppendSwitchWithValue("profile-directory", StartupProfile());
     if (!cl->HasSwitch("no-startup-window")) cl->AppendSwitch("no-startup-window");
 
     // Merge comma-separated flags ONCE (duplicating --disable-features crashes Chromium).
@@ -195,6 +178,17 @@ class QiApp : public CefApp,
       lists[key] = cl->HasSwitch(key) ? cl->GetSwitchValue(key).ToString() : "";
     }
     ForwardFlagsFile(ActiveRoot().flags_file, cl, &lists);
+
+    const LaunchDecision& decision = CurrentLaunchDecision();
+    if (!decision.effective_password_store.empty()) {
+      cl->RemoveSwitch("password-store");
+      cl->AppendSwitchWithValue("password-store", decision.effective_password_store);
+    }
+    if (decision.disable_secret_portal_encryption) {
+      lists["disable-features"] = MergeCommaFeatureList(
+          lists["disable-features"], "DbusSecretPortal,SecretPortalKeyProviderUseForEncryption");
+    }
+
     lists["enable-features"] = WithOverlayScrollbars(lists["enable-features"]);
     SetUnpackedExtensionDirs(SplitComma(lists["load-extension"]));
 

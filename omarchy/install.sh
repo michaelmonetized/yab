@@ -7,8 +7,8 @@ here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 src="$here/build/Release"
 dest="$PREFIX/lib/qi"
 
-if [ ! -x "$src/qi" ]; then
-  echo "install: $src/qi is missing. Build it first with: make build" >&2
+if [ ! -x "$src/qi" ] || [ ! -f "$src/libqi_keyring.so" ]; then
+  echo "install: $src/qi or $src/libqi_keyring.so is missing. Build it first with: make build" >&2
   exit 1
 fi
 
@@ -17,6 +17,7 @@ mkdir -p "$dest" "$PREFIX/bin" "$PREFIX/share/applications" "$PREFIX/share/icons
 # Sync runtime safely even while Qi is running (--remove-destination unlinks first
 # so any running process keeps its mapped inodes intact until restart).
 cp -a --remove-destination "$src/." "$dest/"
+rm -f "$dest/qi-tests"
 if [ -f "$dest/libcef.so" ]; then
   size=$(stat -c%s "$dest/libcef.so" 2>/dev/null || echo 0)
   if [ "$size" -gt 500000000 ]; then

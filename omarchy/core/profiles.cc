@@ -39,72 +39,6 @@
 
 namespace qi {
 
-std::string HomeDir() {
-  const char* h = getenv("HOME");
-  return h && *h ? h : "/tmp";
-}
-
-static std::string Xdg(const char* var, const char* fallback) {
-  const char* v = getenv(var);
-  return v && *v ? std::string(v) : HomeDir() + "/" + fallback;
-}
-
-std::string DataDir() { return Xdg("XDG_DATA_HOME", ".local/share") + "/qi"; }
-std::string StateDir() { return Xdg("XDG_STATE_HOME", ".local/state") + "/qi"; }
-
-std::string ExeDir() {
-  static std::string cached;
-  if (!cached.empty()) return cached;
-  char buf[4096];
-  ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-  if (n > 0) {
-    buf[n] = '\0';
-    std::string p(buf);
-    auto slash = p.find_last_of('/');
-    if (slash != std::string::npos) cached = p.substr(0, slash);
-  }
-  if (cached.empty()) cached = ".";
-  return cached;
-}
-
-bool Exists(const std::string& path) {
-  struct stat st;
-  return stat(path.c_str(), &st) == 0;
-}
-
-bool IsDirectory(const std::string& path) {
-  struct stat st;
-  return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-static std::vector<std::string>& BlockedDirs() {
-  static std::vector<std::string> v;
-  return v;
-}
-
-static bool CreationBlocked(const std::string& path) {
-  for (auto& b : BlockedDirs()) {
-    if (path == b || path.rfind(b + "/", 0) == 0) return true;
-  }
-  return false;
-}
-
-bool MakeDirs(const std::string& path) {
-  if (CreationBlocked(path)) return false;
-  std::string cur;
-  std::stringstream ss(path);
-  std::string part;
-  if (!path.empty() && path[0] == '/') cur = "/";
-  while (std::getline(ss, part, '/')) {
-    if (part.empty()) continue;
-    cur += part + "/";
-    if (CreationBlocked(cur.substr(0, cur.size() - 1))) return false;
-    mkdir(cur.c_str(), 0700);
-  }
-  struct stat st;
-  return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
 static bool OmawebRunning() {
   DIR* d = opendir("/proc");
   if (!d) return false;
@@ -181,7 +115,7 @@ static bool Relocate(const std::string& from, const std::string& to) {
   auto slash = to.find_last_of('/');
   if (slash != std::string::npos) {
     std::string parent = to.substr(0, slash);
-    if (!CreationBlocked(parent)) MakeDirs(parent);
+    if (!DirCreationBlocked(parent)) MakeDirs(parent);
   }
   if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) return true;
   if (errno == ENOENT) return true;
@@ -190,7 +124,7 @@ static bool Relocate(const std::string& from, const std::string& to) {
   }
   std::cerr << "qi-cef: couldn't move " << from << " to " << to << ": " << strerror(errno)
             << "\n";
-  if (Exists(from) && !Exists(to)) BlockedDirs().push_back(to);
+  if (Exists(from) && !Exists(to)) BlockDirCreation(to);
   return false;
 }
 
@@ -314,10 +248,10 @@ void MigrateLegacyDirs() {
       return;
     }
   }
-  const std::string cfg = Xdg("XDG_CONFIG_HOME", ".config");
-  const std::string data = Xdg("XDG_DATA_HOME", ".local/share");
-  const std::string state = Xdg("XDG_STATE_HOME", ".local/state");
-  const std::string cache = Xdg("XDG_CACHE_HOME", ".cache");
+  const std::string cfg = XdgDir("XDG_CONFIG_HOME", ".config");
+  const std::string data = XdgDir("XDG_DATA_HOME", ".local/share");
+  const std::string state = XdgDir("XDG_STATE_HOME", ".local/state");
+  const std::string cache = XdgDir("XDG_CACHE_HOME", ".cache");
   if (OmawebRunning()) {
     std::cerr << "qi-cef: Omaweb is still open, so its folders were left where they are\n";
     const std::pair<std::string, std::string> pairs[] = {
@@ -328,7 +262,7 @@ void MigrateLegacyDirs() {
         {cache + "/omaweb-cef", cache + "/qi-cef"},
     };
     for (auto& [from, to] : pairs) {
-      if (Exists(from) && !Exists(to)) BlockedDirs().push_back(to);
+      if (Exists(from) && !Exists(to)) BlockDirCreation(to);
     }
     if (lock >= 0) ::close(lock);
     return;
@@ -355,15 +289,24 @@ static std::string ReadFile(const std::string& path) {
 // ---- roots ------------------------------------------------------------------
 
 static std::vector<ChromeRoot> AllRoots() {
-  const std::string cfg = Xdg("XDG_CONFIG_HOME", ".config");
+  const std::string cfg = XdgDir("XDG_CONFIG_HOME", ".config");
+  const std::string home = HomeDir();
   return {
-      {"chromium", "Chromium", cfg + "/chromium", cfg + "/chromium-flags.conf"},
+      {"chromium", "Chromium", cfg + "/chromium", ResolveFlagsFilePath("chromium", cfg)},
       {"google-chrome", "Google Chrome", cfg + "/google-chrome",
-       cfg + "/chrome-flags.conf"},
+       ResolveFlagsFilePath("google-chrome", cfg)},
       {"google-chrome-beta", "Chrome Beta", cfg + "/google-chrome-beta",
-       cfg + "/chrome-beta-flags.conf"},
-      {"brave", "Brave", cfg + "/BraveSoftware/Brave-Browser",
-       cfg + "/brave-flags.conf"},
+       ResolveFlagsFilePath("google-chrome-beta", cfg)},
+      {"brave", "Brave", cfg + "/BraveSoftware/Brave-Browser", ResolveFlagsFilePath("brave", cfg)},
+      {"vivaldi", "Vivaldi", cfg + "/vivaldi", ResolveFlagsFilePath("vivaldi", cfg)},
+      // Sandboxed Flatpak / Snap installs (listed when present, marked portal-isolated).
+      {"google-chrome-flatpak", "Google Chrome (Flatpak)",
+       home + "/.var/app/com.google.Chrome/config/google-chrome", ""},
+      {"brave-flatpak", "Brave (Flatpak)",
+       home + "/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser", ""},
+      {"vivaldi-flatpak", "Vivaldi (Flatpak)",
+       home + "/.var/app/com.vivaldi.Vivaldi/config/vivaldi", ""},
+      {"chromium-snap", "Chromium (Snap)", home + "/snap/chromium/common/chromium", ""},
       // Qi's own, for machines with no Chromium browser.
       {"qi", "Qi", DataDir() + "/cef", ""},
   };
@@ -379,14 +322,18 @@ std::vector<ChromeRoot> KnownRoots() {
 }
 
 ChromeRoot RootById(const std::string& id) {
+  std::string canon = CanonicalBrowserRootId(id);
+  const std::string want = canon.empty() ? id : canon;
   for (auto& r : AllRoots()) {
-    if (r.id == id) return r;
+    if (r.id == want) return r;
   }
   return {};
 }
 
 static ChromeRoot g_root;
 static std::string g_data_dir;
+static std::string g_workspace_state_dir;
+static LaunchDecision g_launch_decision;
 static std::string g_startup_profile = "Default";
 static bool g_snapshot_mode = false;
 static std::string g_snapshot_reason;
@@ -398,6 +345,12 @@ void SetActiveRoot(const ChromeRoot& root, const std::string& data_dir) {
   g_root = root;
   g_data_dir = data_dir;
 }
+std::string WorkspaceStateDir() {
+  return g_workspace_state_dir.empty() ? StateDir() : g_workspace_state_dir;
+}
+void SetWorkspaceStateDir(const std::string& dir) { g_workspace_state_dir = dir; }
+void SetLaunchDecision(const LaunchDecision& d) { g_launch_decision = d; }
+const LaunchDecision& CurrentLaunchDecision() { return g_launch_decision; }
 bool IsSnapshotMode() { return g_snapshot_mode; }
 void SetSnapshotMode(bool snap, const std::string& reason) {
   g_snapshot_mode = snap;
@@ -495,7 +448,7 @@ std::string ProfileLabel(const std::string& dir) {
 
 std::vector<Space> Spaces() {
   std::vector<Space> out;
-  auto v = CefParseJSON(ReadFile(StateDir() + "/workspace.json"),
+  auto v = CefParseJSON(ReadFile(WorkspaceStateDir() + "/workspace.json"),
                         JSON_PARSER_RFC);
   if (v && v->GetType() == VTYPE_DICTIONARY) {
     auto list = v->GetDictionary()->GetList("spaces");
@@ -582,6 +535,14 @@ std::map<std::string, CefRefPtr<CefRequestContext>>& Contexts() {
 
 CefRefPtr<CefRequestContext> ContextFor(const std::string& raw) {
   std::string dir = raw.empty() ? g_startup_profile : raw;
+  // Require a known profile folder in ActiveRoot() (single path component,
+  // real profile directory listed in Local State / Default) so non-profile
+  // folders like Crashpad or ../x traversal can never open as a profile.
+  if (dir != g_startup_profile) {
+    if (!ValidateProfileFolderName(dir) || !KnownProfileFolder(g_root, dir)) {
+      dir = g_startup_profile;
+    }
+  }
   auto& m = Contexts();
   auto it = m.find(dir);
   if (it != m.end()) return it->second;

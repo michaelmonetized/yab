@@ -149,6 +149,10 @@ export interface ChromeRootInfo {
   dir: string;
   active: boolean;
   lock_holder: string;
+  keyring_status?: string;
+  portal_isolated?: boolean;
+  force_snapshot?: boolean;
+  force_snapshot_reason?: string;
   profiles: ChromeProfileInfo[];
 }
 

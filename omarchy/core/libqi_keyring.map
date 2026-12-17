@@ -1,0 +1,15 @@
+QI_KEYRING {
+  global:
+    qi_keyring_configure;
+    qi_keyring_is_active;
+    qi_keyring_set_thread_bypass;
+};
+
+LIBDBUS_1_3 {
+  global:
+    dbus_connection_send;
+    dbus_connection_send_with_reply;
+    dbus_connection_send_with_reply_and_block;
+  local:
+    *;
+};

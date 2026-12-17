@@ -46,14 +46,23 @@ if [ -f "$manifest" ]; then
   if [ -n "$busy_root" ]; then
     echo "qi: leaving session files aside because another browser has $busy_root" >&2
   else
+    restore_ok=1
     while IFS= read -r line || [ -n "$line" ]; do
       dest=${line%%"$tab"*}
       src=${line#*"$tab"}
       [ -n "$dest" ] && [ -n "$src" ] && [ -e "$src" ] || continue
       rm -rf "$dest"
-      mv "$src" "$dest" || echo "qi: couldn't put back $dest" >&2
+      if mv "$src" "$dest"; then
+        hold_dir=$(dirname "$src")
+        rmdir "$hold_dir" 2>/dev/null || true
+      else
+        restore_ok=0
+        echo "qi: couldn't put back $dest" >&2
+      fi
     done < "$manifest"
-    rm -f "$manifest"
+    if [ "$restore_ok" -eq 1 ]; then
+      rm -f "$manifest"
+    fi
   fi
 fi
 

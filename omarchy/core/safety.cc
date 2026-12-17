@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -35,9 +36,9 @@
 #include <sstream>
 #include <vector>
 
-#include "include/cef_parser.h"
-#include "include/cef_version.h"
-#include "qi.h"
+#include "mini_json.h"
+#include "paths.h"
+#include "safety.h"
 
 namespace fs = std::filesystem;
 
@@ -386,40 +387,71 @@ static bool Skip(const fs::path& rel) {
          f.find("BrowserMetrics") != std::string::npos;
 }
 
+static bool IsCriticalProfileFile(const fs::path& rel) {
+  const std::string f = rel.filename().string();
+  return f == "Local State" || f == "Preferences" || f == "Cookies" || f == "Login Data";
+}
+
 bool CopyNode(const fs::path& src,
               const fs::path& dest,
               const fs::path& logical,
-              std::set<std::string>* seen,
+              const std::string& src_root_canon,
+              bool tolerate_vanished,
+              std::set<std::string>* seen_dirs,
               std::string* error) {
   if (Skip(logical)) return true;
   std::error_code ec;
-  const fs::path canon = fs::weakly_canonical(src, ec);
-  if (!ec && !canon.empty() && !seen->insert(canon.string()).second) return true;
   const auto st = fs::symlink_status(src, ec);
   if (ec) {
+    if (tolerate_vanished && ec == std::errc::no_such_file_or_directory &&
+        !IsCriticalProfileFile(logical)) {
+      return true;
+    }
     *error = "stat " + src.string() + ": " + ec.message();
     return false;
   }
   if (fs::is_symlink(st)) {
-    const fs::path target = fs::weakly_canonical(src, ec);
-    if (ec || target.empty()) {
-      *error = "symlink " + src.string() + " has no target";
-      return false;
+    std::error_code rec;
+    const fs::path target = fs::canonical(src, rec);
+    if (rec || target.empty()) {
+      if (!tolerate_vanished) {
+        *error = "dangling symlink in profile: " + src.string();
+        return false;
+      }
+      std::cerr << "qi: skipping dangling symlink " << src.string() << "\n";
+      return true;
     }
-    return CopyNode(target, dest, logical, seen, error);
+    if (!Inside(src_root_canon, target.string())) {
+      if (!tolerate_vanished) {
+        *error = "symlink points outside profile root: " + src.string();
+        return false;
+      }
+      std::cerr << "qi: skipping symlink outside profile root: " << src.string() << "\n";
+      return true;
+    }
+    return CopyNode(target, dest, logical, src_root_canon, tolerate_vanished, seen_dirs, error);
   }
   if (fs::is_directory(st)) {
+    const fs::path canon = fs::weakly_canonical(src, ec);
+    if (!ec && !canon.empty() && !seen_dirs->insert(canon.string()).second) return true;
     if (!MakeDirs(dest.string())) {
       *error = "can't create " + dest.string();
       return false;
     }
-    for (fs::directory_iterator it(src, ec); !ec && it != fs::directory_iterator();
-         it.increment(ec)) {
+    ec.clear();
+    fs::directory_iterator it(src, ec);
+    if (ec) {
+      if (tolerate_vanished && ec == std::errc::no_such_file_or_directory) return true;
+      *error = "walk " + src.string() + ": " + ec.message();
+      return false;
+    }
+    for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
       if (!CopyNode(it->path(), dest / it->path().filename(), logical / it->path().filename(),
-                    seen, error))
+                    src_root_canon, tolerate_vanished, seen_dirs, error))
         return false;
     }
     if (ec) {
+      if (tolerate_vanished && ec == std::errc::no_such_file_or_directory) return true;
       *error = "walk " + src.string() + ": " + ec.message();
       return false;
     }
@@ -430,33 +462,73 @@ bool CopyNode(const fs::path& src,
     *error = "can't create " + dest.parent_path().string();
     return false;
   }
-  // Fast zero-copy btrfs/XFS reflink when supported, transparent fallback to copy_file.
-  bool copied = false;
-  int src_fd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC);
-  if (src_fd >= 0) {
-    struct stat sb {};
-    mode_t mode = (::fstat(src_fd, &sb) == 0) ? (sb.st_mode & 0777) : 0600;
-    int dst_fd = ::open(dest.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
-    if (dst_fd >= 0) {
-      if (::ioctl(dst_fd, FICLONE, src_fd) == 0) copied = true;
-      ::close(dst_fd);
-      if (!copied) ::unlink(dest.c_str());
-    }
+  // Fast zero-copy btrfs/XFS reflink when supported, with safe fd-to-fd copy fallback
+  // (never re-opens src by path, avoiding symlink swap races).
+  int src_fd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (src_fd < 0) {
+    if (errno == ENOENT && tolerate_vanished && !IsCriticalProfileFile(logical)) return true;
+    *error = "open " + src.string() + ": " + std::strerror(errno);
+    return false;
+  }
+  struct stat sb {};
+  if (::fstat(src_fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
     ::close(src_fd);
+    if (tolerate_vanished && !IsCriticalProfileFile(logical)) return true;
+    *error = "not a regular file: " + src.string();
+    return false;
+  }
+  const mode_t mode = sb.st_mode & 0777;
+  int dst_fd = ::open(dest.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+  if (dst_fd < 0) {
+    ::close(src_fd);
+    *error = "create " + dest.string() + ": " + std::strerror(errno);
+    return false;
+  }
+  bool copied = (::ioctl(dst_fd, FICLONE, src_fd) == 0);
+  if (!copied) {
+    char buf[65536];
+    bool ok = true;
+    while (ok) {
+      ssize_t n = ::read(src_fd, buf, sizeof(buf));
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        *error = "read " + src.string() + ": " + std::strerror(errno);
+        ok = false;
+        break;
+      }
+      if (n == 0) break;
+      const char* p = buf;
+      ssize_t left = n;
+      while (left > 0) {
+        ssize_t w = ::write(dst_fd, p, static_cast<size_t>(left));
+        if (w < 0) {
+          if (errno == EINTR) continue;
+          *error = "write " + dest.string() + ": " + std::strerror(errno);
+          ok = false;
+          break;
+        }
+        p += w;
+        left -= w;
+      }
+    }
+    copied = ok;
+  }
+  ::close(src_fd);
+  if (::close(dst_fd) != 0) {
+    if (copied) *error = "close " + dest.string() + ": " + std::strerror(errno);
+    copied = false;
   }
   if (!copied) {
-    fs::copy_file(src, dest, fs::copy_options::overwrite_existing, ec);
-    if (ec) {
-      *error = "copy " + dest.string() + ": " + ec.message();
-      return false;
-    }
+    ::unlink(dest.c_str());
+    return false;
   }
   return true;
 }
 
 bool CopyUserDataDir(const std::string& src,
                      const std::string& dest,
-                     std::string* error) {
+                     std::string* error,
+                     bool tolerate_vanished) {
   if (Inside(src, dest) || Inside(dest, src)) {
     *error = "the copy would sit inside itself";
     return false;
@@ -466,8 +538,11 @@ bool CopyUserDataDir(const std::string& src,
     return false;
   }
   chmod(dest.c_str(), 0700);
-  std::set<std::string> seen;
-  if (!CopyNode(src, dest, fs::path(), &seen, error)) return false;
+  std::set<std::string> seen_dirs;
+  const std::string src_root_canon = Canon(src);
+  if (!CopyNode(src, dest, fs::path(), src_root_canon, tolerate_vanished, &seen_dirs, error)) {
+    return false;
+  }
   chmod(dest.c_str(), 0700);
   return true;
 }
@@ -538,14 +613,16 @@ std::string AbsolutePath(const std::string& path) {
   return abs.lexically_normal().string();
 }
 
-std::string BackupUserDataDir(const ChromeRoot& root, std::string* error) {
+std::string BackupUserDataDir(const ChromeRoot& root,
+                              std::string* error,
+                              const std::string& cef_version) {
   const std::string base = DataDir() + "/chrome-backups";
   const std::string canon = Canon(root.dir);
   const std::string owner = BackupOwner(root);
   char day[16];
   time_t now = time(nullptr);
   strftime(day, sizeof(day), "%Y%m%d", localtime(&now));
-  const std::string version = CEF_VERSION;
+  const std::string version = cef_version.empty() ? "unknown" : cef_version;
   const std::string short_version = version.substr(0, version.find('+'));
   const std::string dest = base + "/" + owner + "-" + day + "-cef" + short_version;
   if (Inside(canon, dest) || Inside(dest, canon)) {
@@ -559,7 +636,7 @@ std::string BackupUserDataDir(const ChromeRoot& root, std::string* error) {
   MakeDirs(base);
   std::error_code ec;
   fs::remove_all(dest, ec);
-  if (!CopyUserDataDir(root.dir, dest, error)) {
+  if (!CopyUserDataDir(root.dir, dest, error, false)) {
     fs::remove_all(dest, ec);
     return "";
   }
@@ -647,7 +724,11 @@ bool PatchStartupPref(const std::string& path, bool had, int value) {
     if (s == std::string::npos) return false;
     auto brace = edited.find('{', s);
     if (brace == std::string::npos) return false;
-    edited.insert(brace + 1, "\"restore_on_startup\":" + std::to_string(value) + ",");
+    size_t next = brace + 1;
+    while (next < edited.size() && std::isspace(static_cast<unsigned char>(edited[next]))) ++next;
+    const bool empty_obj = (next < edited.size() && edited[next] == '}');
+    edited.insert(brace + 1,
+                  "\"restore_on_startup\":" + std::to_string(value) + (empty_obj ? "" : ","));
   } else {
     auto colon = edited.find(':', pos + key.size());
     if (colon == std::string::npos) return false;
@@ -659,12 +740,12 @@ bool PatchStartupPref(const std::string& path, bool had, int value) {
     edited.replace(num, end - num, std::to_string(value));
   }
   if (edited == text) return true;
-  auto check = CefParseJSON(edited, JSON_PARSER_RFC);
-  if (!check || check->GetType() != VTYPE_DICTIONARY) return false;
+  JsonValue check;
+  if (!ParseJson(edited, &check) || !check.IsObject()) return false;
   if (had) {
-    auto session = check->GetDictionary()->GetDictionary("session");
-    if (!session || !session->HasKey("restore_on_startup") ||
-        session->GetInt("restore_on_startup") != value)
+    const JsonValue* session = check.Find("session");
+    if (!session || !session->IsObject() || !session->Has("restore_on_startup") ||
+        static_cast<int>(session->GetInt("restore_on_startup", -999999)) != value)
       return false;
   }
   return WritePrivate(path, edited);
@@ -820,12 +901,12 @@ bool RememberStartupPrefs(const std::string& data_dir) {
     p.folder = e.path().filename().string();
     p.path = e.path().string() + "/Preferences";
     if (!Exists(p.path)) continue;
-    auto v = CefParseJSON(ReadAll(p.path), JSON_PARSER_RFC);
-    if (v && v->GetType() == VTYPE_DICTIONARY) {
-      if (auto session = v->GetDictionary()->GetDictionary("session")) {
-        if (session->HasKey("restore_on_startup")) {
+    JsonValue v;
+    if (ParseJson(ReadAll(p.path), &v) && v.IsObject()) {
+      if (const JsonValue* session = v.Find("session"); session && session->IsObject()) {
+        if (session->Has("restore_on_startup")) {
           p.had = true;
-          p.value = session->GetInt("restore_on_startup");
+          p.value = static_cast<int>(session->GetInt("restore_on_startup"));
         }
       }
     }
@@ -934,6 +1015,47 @@ void ReleaseBrowserSessions(const std::string& data_dir) {
     fs::remove(ManifestPath(), ec);
   }
   if (HeldRoot() == data_dir) HeldRoot().clear();
+}
+
+namespace {
+std::string& SavedLastVersionDir() {
+  static std::string d;
+  return d;
+}
+std::string& SavedLastVersionValue() {
+  static std::string v;
+  return v;
+}
+}  // namespace
+
+void RememberLastVersion(const std::string& data_dir, bool snapshot_mode) {
+  SavedLastVersionDir().clear();
+  SavedLastVersionValue().clear();
+  if (snapshot_mode || data_dir.empty()) return;
+  const std::string val = ReadAll(data_dir + "/Last Version");
+  if (!val.empty()) {
+    SavedLastVersionDir() = data_dir;
+    SavedLastVersionValue() = val;
+  }
+}
+
+void RestoreLastVersion() {
+  const std::string& dir = SavedLastVersionDir();
+  const std::string& val = SavedLastVersionValue();
+  if (dir.empty() || val.empty()) return;
+  if (!LiveLockHolder(dir).empty()) return;
+  const std::string path = dir + "/Last Version";
+  if (ReadAll(path) != val) {
+    WritePrivate(path, val);
+  }
+}
+
+void ResetSafetyStateForTest() {
+  ReleaseProfileClaim();
+  StartupPrefs().clear();
+  HeldRoot().clear();
+  SavedLastVersionDir().clear();
+  SavedLastVersionValue().clear();
 }
 
 }  // namespace qi

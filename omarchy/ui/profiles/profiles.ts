@@ -1,31 +1,45 @@
-import { applyTheme, avatarSrc, BootstrapState, escapeHtml, invoke, onEvent } from "../shared/bridge";
+import { applyTheme, avatarSrc, BootstrapState, escapeHtml, invoke, onEvent, ProfilesPayload } from "../shared/bridge";
 
 const appEl = document.getElementById("app")!;
 let boot: BootstrapState | null = null;
+let liveProfiles: ProfilesPayload | null = null;
 
 function render() {
   if (!boot) return;
   applyTheme(boot.theme);
-  const ps = boot.profiles;
+  const ps = liveProfiles || boot.profiles;
   const activeSpace = boot.workspace.spaces.find((s) => s.id === boot!.workspace.active_space_id);
 
   appEl.innerHTML = `<h1>Chrome Profiles</h1>`;
   if (ps.snapshot) {
     const note = document.createElement("div");
     note.className = "snap-note";
-    note.textContent = ps.snapshot_reason || "Running on a safe profile snapshot.";
+    const baseReason = ps.snapshot_reason || "Running on a safe profile snapshot.";
+    note.textContent = `${baseReason} Snapshot window tabs are not restored on exit.`;
     appEl.appendChild(note);
   }
 
   for (const root of ps.roots) {
     const sec = document.createElement("section");
     sec.className = "root-section";
+    const ks = root.keyring_status || "";
+    const statusParts: string[] = [];
+    if (root.lock_holder) statusParts.push(`In use by ${root.lock_holder}`);
+    if (ks === "portal-isolated") {
+      statusParts.push("Portal-isolated: cookies unreadable outside sandbox");
+    } else if (ks === "sandboxed (snapshot only)") {
+      statusParts.push("Sandboxed Flatpak/Snap: opens as snapshot");
+    } else if (ks === "locked") {
+      statusParts.push("Keyring locked: unlock keyring for sign-ins");
+    } else if (ks && ks !== "unlocked" && ks !== "v10/basic" && ks !== "basic" && ks !== "kwallet" && ks !== "qi-default") {
+      statusParts.push(`Keyring: ${ks}`);
+    }
     sec.innerHTML = `
       <div class="root-head">
         <span class="root-title">${escapeHtml(root.label)}${root.active ? (ps.snapshot ? " (snapshot)" : " (live)") : ""}</span>
         <span class="root-path">${escapeHtml(root.dir)}</span>
       </div>
-      ${root.lock_holder ? `<div class="lock-warn">In use by ${escapeHtml(root.lock_holder)}</div>` : ""}
+      ${statusParts.length ? `<div class="lock-warn">${escapeHtml(statusParts.join(" · "))}</div>` : ""}
     `;
 
     for (const p of root.profiles) {
@@ -62,8 +76,10 @@ function render() {
       }
       const openBtn = document.createElement("button");
       openBtn.className = "btn primary";
-      openBtn.textContent = "Open Window";
-      openBtn.onclick = () => invoke("profile.openWindow", { root: root.id, dir: p.dir });
+      const opensSnapshot = Boolean(root.lock_holder || root.force_snapshot);
+      openBtn.textContent = !root.active && opensSnapshot ? "Open Snapshot" : "Open Window";
+      openBtn.onclick = () =>
+        invoke("profile.openWindow", { root: root.id, dir: p.dir, root_dir: root.dir });
       actions.appendChild(openBtn);
       sec.appendChild(card);
     }
@@ -74,6 +90,11 @@ function render() {
 async function init() {
   boot = await invoke<BootstrapState>("app.bootstrap");
   if (boot) render();
+  const refreshed = await invoke<ProfilesPayload>("profile.list");
+  if (refreshed) {
+    liveProfiles = refreshed;
+    render();
+  }
   onEvent<BootstrapState>("state", (next) => { boot = next; render(); });
   onEvent("theme", (t) => { if (boot) { boot.theme = t; render(); } });
 }

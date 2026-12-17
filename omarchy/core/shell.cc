@@ -37,6 +37,7 @@
 #include "include/cef_command_ids.h"
 #include "include/cef_parser.h"
 #include "include/cef_task.h"
+#include "include/cef_version.h"
 #include "include/views/cef_box_layout.h"
 #include "include/views/cef_browser_view.h"
 #include "include/views/cef_browser_view_delegate.h"
@@ -267,6 +268,7 @@ void ExitQiProcess() {
   RestoreOpenStartupPrefs();
   RestoreStartupPrefsOnDisk();
   if (!ActiveDataDir().empty()) ReleaseBrowserSessions(ActiveDataDir());
+  RestoreLastVersion();
   ReleaseProfileClaim();
   _exit(0);
 }
@@ -280,6 +282,7 @@ class QiWindow : public CefBaseRefCounted {
   std::string initial_profile;
   std::string initial_url;
   std::string restore_window_id;
+  std::string preferred_space_id;
   std::chrono::steady_clock::time_point last_tab_close_{};
   int last_accel_id_ = 0;
   std::chrono::steady_clock::time_point last_accel_at_{};
@@ -430,7 +433,7 @@ class QiWindow : public CefBaseRefCounted {
 
   std::string BuildBootstrapJson();
   std::string BuildPaletteResultsJson(const std::string& query, const std::string& mode);
-  std::string BuildProfilesJson();
+  std::string BuildProfilesJson(bool refresh_inactive = false);
   std::string BuildPeekStateJson();
 
   void RegisterAccelerators();
@@ -722,7 +725,8 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
 
   // Load workspace (private windows start with a clean in-memory workspace)
   if (!priv) {
-    ws.Load(StateDir(), initial_profile, restore_window_id);
+    ws.Load(WorkspaceStateDir(), initial_profile, restore_window_id, preferred_space_id,
+            ProfileLabel(initial_profile), IsSnapshotMode());
   } else {
     ws.LoadPrivate(initial_profile);
     ws.CreateSpace("Private", "P", "magenta", initial_profile);
@@ -1723,7 +1727,21 @@ std::string QiWindow::BuildPeekStateJson() {
   return o.str();
 }
 
-std::string QiWindow::BuildProfilesJson() {
+struct CachedRootStatus {
+  std::string keyring_status;
+  bool portal_isolated = false;
+  bool force_snapshot = false;
+  std::string force_snapshot_reason;
+  std::chrono::steady_clock::time_point updated_at{};
+  bool valid = false;
+};
+
+std::map<std::string, CachedRootStatus>& RootStatusCache() {
+  static std::map<std::string, CachedRootStatus> cache;
+  return cache;
+}
+
+std::string QiWindow::BuildProfilesJson(bool refresh_inactive) {
   std::ostringstream o;
   o << "{\"active_root\":\"" << JsonEscape(ActiveRoot().id)
     << "\",\"active_root_label\":\"" << JsonEscape(ActiveRoot().label)
@@ -1738,18 +1756,91 @@ std::string QiWindow::BuildProfilesJson() {
     if (r.id == ActiveRoot().id && r.dir == ActiveRoot().dir) has_active = true;
   if (!has_active && !ActiveRoot().dir.empty()) roots.push_back(ActiveRoot());
 
+  const char* desk_env = std::getenv("XDG_CURRENT_DESKTOP");
+  const std::string desktop = desk_env ? desk_env : "";
+  const auto now = std::chrono::steady_clock::now();
+  auto& status_cache = RootStatusCache();
+
   for (size_t ri = 0; ri < roots.size(); ++ri) {
     if (ri) o << ",";
     const auto& r = roots[ri];
     bool is_act = (r.id == ActiveRoot().id && r.dir == ActiveRoot().dir);
     std::string holder = (is_act && IsSnapshotMode()) ? "" : LiveLockHolder(r.dir);
+    auto profs = ProfilesIn(r);
+    std::string keyring_status;
+    bool portal_isolated = IsFlatpakOrSnapPath(r.dir);
+    bool force_snapshot = !holder.empty() || portal_isolated;
+    std::string force_snapshot_reason = !holder.empty() ? ("In use by " + holder) : "";
+
+    if (is_act) {
+      const auto& dec = CurrentLaunchDecision();
+      keyring_status = dec.keyring_status;
+      if (keyring_status == "portal-isolated") portal_isolated = true;
+      if (dec.force_snapshot) {
+        force_snapshot = true;
+        if (force_snapshot_reason.empty()) force_snapshot_reason = dec.force_snapshot_reason;
+      }
+    } else if (r.id != "qi") {
+      auto& entry = status_cache[r.dir];
+      const bool stale =
+          !entry.valid || (now - entry.updated_at) > std::chrono::seconds(30);
+      if (refresh_inactive && stale) {
+        if (IsFlatpakOrSnapPath(r.dir)) {
+          entry.keyring_status = "sandboxed (snapshot only)";
+          entry.portal_isolated = true;
+          entry.force_snapshot = true;
+          entry.force_snapshot_reason =
+              r.label + " is a sandboxed Flatpak/Snap profile; opening a safe snapshot";
+        } else {
+          const std::string probe_prof = profs.empty() ? "Default" : profs.front().dir;
+          ProfileCryptoInfo crypto = InspectProfileCrypto(r.dir, probe_prof, CHROME_VERSION_MAJOR);
+          if (!crypto.has_v11 && !crypto.is_portal_isolated() && !crypto.schema_too_new) {
+            int extra_checked = 0;
+            for (const auto& p : profs) {
+              if (p.dir == probe_prof) continue;
+              if (++extra_checked > 3) break;
+              ProfileCryptoInfo ex = InspectProfileCrypto(r.dir, p.dir, CHROME_VERSION_MAJOR);
+              crypto.has_v11 = crypto.has_v11 || ex.has_v11;
+              crypto.has_v10 = crypto.has_v10 || ex.has_v10;
+              crypto.has_portal_prefix = crypto.has_portal_prefix || ex.has_portal_prefix;
+              crypto.has_portal_token = crypto.has_portal_token || ex.has_portal_token;
+              crypto.schema_too_new = crypto.schema_too_new || ex.schema_too_new;
+              crypto.unknown = crypto.unknown || ex.unknown;
+              if (crypto.has_v11 || crypto.is_portal_isolated() || crypto.schema_too_new) break;
+            }
+          }
+          KeyringIdentity kid = KeyringIdentityForRoot(r.id, r.dir, "");
+          std::string fstore = ExtractPasswordStoreFromFlagsFile(r.flags_file);
+          KeyringProbeResult kprobe = ProbeKeyringStatus(kid.app_name, 200);
+          LaunchDecision dec = DecideProfileLaunch(
+              r.id, r.label, r.dir, "", fstore, "", desktop, crypto, kprobe, false);
+          entry.keyring_status = dec.keyring_status;
+          entry.portal_isolated = crypto.is_portal_isolated();
+          entry.force_snapshot = dec.force_snapshot;
+          entry.force_snapshot_reason = dec.force_snapshot_reason;
+        }
+        entry.updated_at = now;
+        entry.valid = true;
+      }
+      if (entry.valid) {
+        keyring_status = entry.keyring_status;
+        portal_isolated = entry.portal_isolated;
+        if (entry.force_snapshot) {
+          force_snapshot = true;
+          if (force_snapshot_reason.empty()) force_snapshot_reason = entry.force_snapshot_reason;
+        }
+      }
+    }
     o << "{\"id\":\"" << JsonEscape(r.id)
       << "\",\"label\":\"" << JsonEscape(r.label)
       << "\",\"dir\":\"" << JsonEscape(r.dir)
       << "\",\"active\":" << (is_act ? "true" : "false")
       << ",\"lock_holder\":\"" << JsonEscape(holder)
+      << "\",\"keyring_status\":\"" << JsonEscape(keyring_status)
+      << "\",\"portal_isolated\":" << (portal_isolated ? "true" : "false")
+      << ",\"force_snapshot\":" << (force_snapshot ? "true" : "false")
+      << ",\"force_snapshot_reason\":\"" << JsonEscape(force_snapshot_reason)
       << "\",\"profiles\":[";
-    auto profs = ProfilesIn(r);
     for (size_t pi = 0; pi < profs.size(); ++pi) {
       if (pi) o << ",";
       const auto& p = profs[pi];
@@ -2359,7 +2450,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
         b->GetHost()->ShowDevTools(wi, nullptr, bs, {});
       }
     }
-    else if (a == "new-window") OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv);
+    else if (a == "new-window") OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv, "", ws.ActiveSpaceId());
     else if (a == "private-window") OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true);
     else if (a == "close-window") RequestUserClose();
     else if (a == "reload") { if (auto b = FocusedPageBrowser()) b->Reload(); }
@@ -2439,14 +2530,18 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   }
   if (method == "ext.openManager") { OpenTab("chrome://extensions/"); ok(); return; }
   if (method == "ext.openWebStore") { OpenTab("https://chromewebstore.google.com/"); ok(); return; }
-  if (method == "profile.list") { ok(BuildProfilesJson()); return; }
+  if (method == "profile.list") { ok(BuildProfilesJson(true)); return; }
   if (method == "profile.openWindow") {
     std::string root_id = p->GetString("root");
     std::string dir = p->GetString("dir");
-    if (root_id.empty() || root_id == ActiveRoot().id) {
+    std::string root_dir = p->GetString("root_dir");
+    const bool same_root =
+        root_id.empty() ||
+        (root_id == ActiveRoot().id && (root_dir.empty() || root_dir == ActiveRoot().dir));
+    if (same_root) {
       OpenNewWindow(dir, "qi://ui/newtab.html", false);
     } else {
-      SpawnForRoot(root_id, dir);
+      SpawnForRoot(root_id, dir, root_dir);
     }
     ok();
     return;
@@ -2823,7 +2918,7 @@ bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods, boo
           else CloseTab(FocusedTab() ? FocusedTab()->id : ws.ActiveTabId());
         });
       case 'R': return go([&] { if (auto b = FocusedPageBrowser()) b->Reload(); });
-      case 'N': return go([&] { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv); });
+      case 'N': return go([&] { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv, "", ws.ActiveSpaceId()); });
       case 'M':
         return go([&] {
           if (auto* t = FocusedTab()) {
@@ -3279,12 +3374,13 @@ void ShutdownShellSystem() {
 }
 
 void OpenNewWindow(const std::string& profile_dir, const std::string& url, bool priv,
-                   const std::string& window_id) {
+                   const std::string& window_id, const std::string& preferred_space_id) {
   CEF_REQUIRE_UI_THREAD();
   auto w = new QiWindow();
   w->initial_profile = profile_dir.empty() ? StartupProfile() : profile_dir;
   w->initial_url = url;
   w->restore_window_id = window_id;
+  w->preferred_space_id = preferred_space_id;
   w->priv = priv;
   if (priv) {
     CefRequestContextSettings s;
@@ -3297,14 +3393,48 @@ void OpenNewWindow(const std::string& profile_dir, const std::string& url, bool 
   CefWindow::CreateTopLevelWindow(new QiWindowDelegate(w));
 }
 
-void SpawnForRoot(const std::string& root_id, const std::string& profile_dir) {
-  std::string exe = HomeDir() + "/.local/bin/qi";
-  if (access(exe.c_str(), X_OK) != 0) exe = ExeDir() + "/qi";
-  std::string a1 = "--browser=" + root_id;
+void SpawnForRoot(const std::string& root_id,
+                  const std::string& profile_dir,
+                  const std::string& custom_dir) {
+  // When running from an installed prefix (<prefix>/lib/qi/qi), prefer its
+  // matching <prefix>/bin/qi wrapper so qi.sh crash recovery stays active;
+  // for source-tree builds (build/Release/qi), spawn /proc/self/exe directly.
+  std::string exe;
+  const std::string ed = ExeDir();
+  const std::string lib_suffix = "/lib/qi";
+  if (ed.size() > lib_suffix.size() &&
+      ed.compare(ed.size() - lib_suffix.size(), lib_suffix.size(), lib_suffix) == 0) {
+    std::string wrapper = ed.substr(0, ed.size() - lib_suffix.size()) + "/bin/qi";
+    if (access(wrapper.c_str(), X_OK) == 0) exe = wrapper;
+  }
+  if (exe.empty()) {
+    char self_buf[4096];
+    ssize_t n = ::readlink("/proc/self/exe", self_buf, sizeof(self_buf) - 1);
+    if (n > 0) {
+      self_buf[n] = '\0';
+      if (access(self_buf, X_OK) == 0) exe = self_buf;
+    }
+  }
+  if (exe.empty()) {
+    std::string local = ed + "/qi";
+    if (access(local.c_str(), X_OK) == 0) exe = local;
+  }
+  if (exe.empty()) exe = HomeDir() + "/.local/bin/qi";
+
+  std::string a1 = (root_id == "custom" && !custom_dir.empty())
+                       ? ("--user-data-dir=" + custom_dir)
+                       : ("--browser=" + root_id);
   std::string a2 = "--profile-directory=" + profile_dir;
   char* argv[] = {exe.data(), a1.data(), a2.data(), nullptr};
+
+  std::vector<std::string> clean_env = BuildSpawnEnv(environ);
+  std::vector<char*> envp;
+  envp.reserve(clean_env.size() + 1);
+  for (auto& s : clean_env) envp.push_back(s.data());
+  envp.push_back(nullptr);
+
   pid_t pid = 0;
-  int rc = posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, environ);
+  int rc = posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, envp.data());
   if (rc != 0) Tell("couldn't start " + root_id + ": " + strerror(rc));
 }
 
@@ -3328,11 +3458,26 @@ void HandleCommandLine(CefRefPtr<CefCommandLine> cl) {
   bool priv = cl->HasSwitch("private") || cl->HasSwitch("incognito") ||
               cl->HasSwitch("private-window");
   std::string dir;
+  std::string requested_profile;
+  bool explicit_profile = false;
   for (const char* key : {"profile-directory", "profile"}) {
-    if (dir.empty() && cl->HasSwitch(key)) dir = ResolveProfileDir(cl->GetSwitchValue(key));
+    if (!explicit_profile && cl->HasSwitch(key)) {
+      explicit_profile = true;
+      requested_profile = cl->GetSwitchValue(key).ToString();
+      dir = ResolveProfileDir(requested_profile);
+    }
   }
-  if (dir.empty() && cl->HasSwitch("space")) dir = ResolveSpaceSwitch(cl->GetSwitchValue("space"));
-  if (dir.empty()) dir = StartupProfile();
+  if (dir.empty() && cl->HasSwitch("space")) {
+    dir = ResolveSpaceSwitch(cl->GetSwitchValue("space"));
+    if (!dir.empty()) explicit_profile = true;
+  }
+  if (dir.empty()) {
+    dir = StartupProfile();
+    if (!requested_profile.empty()) {
+      Tell("profile '" + requested_profile + "' not found in " + ActiveRoot().label +
+           "; opening " + dir);
+    }
+  }
 
   std::vector<CefString> args;
   cl->GetArguments(args);
@@ -3346,20 +3491,57 @@ void HandleCommandLine(CefRefPtr<CefCommandLine> cl) {
   }
   const bool open_agent = cl->HasSwitch("agent");
 
-  // If a window already exists and this is a relaunch with URLs, open tabs in it!
+  // If a window already exists and this is a relaunch with URLs, route to a
+  // matching profile window (preferring focused, then most recent), or open a
+  // new window if an explicit profile has no matching window yet.
   if (!AllWindows().empty() && !priv && (!args.empty() || open_agent)) {
-    auto w = g_focused_window && g_focused_window->alive ? g_focused_window : AllWindows().back();
-    for (auto& a : args) {
-      w->OpenTab(NormalizeInputToUrl(a.ToString(), CurrentConfig()), false);
+    CefRefPtr<QiWindow> target;
+    if (!explicit_profile) {
+      target = (g_focused_window && g_focused_window->alive) ? g_focused_window : AllWindows().back();
+    } else {
+      if (g_focused_window && g_focused_window->alive &&
+          g_focused_window->ws.ActiveProfileDir() == dir) {
+        target = g_focused_window;
+      } else {
+        for (auto it = AllWindows().rbegin(); it != AllWindows().rend(); ++it) {
+          if (*it && (*it)->alive && (*it)->ws.ActiveProfileDir() == dir) {
+            target = *it;
+            break;
+          }
+        }
+      }
     }
-    if (open_agent) w->ToggleAgent(1);
-    if (w->window) w->window->Activate();
+    if (target) {
+      for (auto& a : args) {
+        target->OpenTab(NormalizeInputToUrl(a.ToString(), CurrentConfig()), false);
+      }
+      if (open_agent) target->ToggleAgent(1);
+      if (target->window) target->window->Activate();
+      return;
+    }
+    if (args.empty()) {
+      OpenNewWindow(dir, "", false);
+    } else {
+      OpenNewWindow(dir, NormalizeInputToUrl(args[0].ToString(), CurrentConfig()), false);
+      if (args.size() > 1 && !AllWindows().empty()) {
+        auto w = AllWindows().back();
+        for (size_t i = 1; i < args.size(); ++i) {
+          w->OpenTab(NormalizeInputToUrl(args[i].ToString(), CurrentConfig()), true);
+        }
+      }
+    }
+    if (open_agent && !AllWindows().empty()) {
+      auto w = AllWindows().back();
+      PostToUi([w]() {
+        if (w && w->alive) w->ToggleAgent(1);
+      });
+    }
     return;
   }
 
   std::vector<std::string> saved;
-  if (!priv) {
-    if (Workspace::PrepareSession(StateDir(), dir)) {
+  if (AllWindows().empty() && !priv && !IsSnapshotMode()) {
+    if (Workspace::PrepareSession(WorkspaceStateDir(), dir)) {
       Notify("Qi", "Qi recovered from a crash");
     }
     saved = Workspace::SessionWindowIds();

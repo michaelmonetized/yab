@@ -12,6 +12,9 @@
 #include "include/cef_command_line.h"
 #include "include/cef_request_context.h"
 #include "include/views/cef_browser_view.h"
+#include "paths.h"
+#include "profile_compat.h"
+#include "safety.h"
 #include "theme.h"
 
 class CefWindow;
@@ -19,14 +22,7 @@ class CefWindow;
 namespace qi {
 
 // ---- paths & logging -------------------------------------------------------
-std::string HomeDir();
-std::string DataDir();   // ~/.local/share/qi
-std::string StateDir();  // ~/.local/state/qi
-std::string ExeDir();    // Directory containing the qi binary + ui/
 void MigrateLegacyDirs();
-bool MakeDirs(const std::string& path);
-bool Exists(const std::string& path);
-bool IsDirectory(const std::string& path);
 void Tell(const std::string& msg);
 void Notify(const std::string& title, const std::string& body);
 
@@ -34,13 +30,6 @@ void Notify(const std::string& title, const std::string& body);
 void ApplyTheme(CefRefPtr<CefRequestContext> ctx);
 
 // ---- real Chrome profiles (profiles.cc) ------------------------------------
-struct ChromeRoot {
-  std::string id;          // "chromium", "google-chrome", "brave", "qi"
-  std::string label;       // "Chromium"
-  std::string dir;         // ~/.config/chromium
-  std::string flags_file;  // ~/.config/chromium-flags.conf ("" for none)
-};
-
 struct ChromeProfile {
   std::string dir;        // "Default", "Profile 1"
   std::string name;       // "Michael"
@@ -56,6 +45,10 @@ std::vector<ChromeProfile> ProfilesIn(const ChromeRoot& root);
 const ChromeRoot& ActiveRoot();
 void SetActiveRoot(const ChromeRoot& root, const std::string& data_dir);
 const std::string& ActiveDataDir();
+std::string WorkspaceStateDir();
+void SetWorkspaceStateDir(const std::string& dir);
+void SetLaunchDecision(const LaunchDecision& d);
+const LaunchDecision& CurrentLaunchDecision();
 bool IsSnapshotMode();
 void SetSnapshotMode(bool snap, const std::string& reason);
 std::string SnapshotReason();
@@ -77,29 +70,6 @@ void RestoreOpenStartupPrefs();
 const std::vector<std::string>& UnpackedExtensionDirs();
 void SetUnpackedExtensionDirs(const std::vector<std::string>& dirs);
 
-// ---- safety: locks, backups, snapshots, session hold (safety.cc) -----------
-std::string LiveLockHolder(const std::string& user_data_dir);
-bool LockHeldByQi(const std::string& user_data_dir);
-enum class ProfileClaim { Owner, Busy, Error, Preparing };
-ProfileClaim ClaimProfile(const std::string& data_dir);
-void ReleaseProfileClaim();
-std::string SnapshotDirFor(const ChromeRoot& root);
-bool SnapshotClobbersSource(const std::string& source, const std::string& dest);
-bool SnapshotCanReuse(const std::string& data_dir, const std::string& source);
-bool WriteSnapshotMarker(const std::string& data_dir,
-                         const std::string& source,
-                         const std::string& label);
-std::string AbsolutePath(const std::string& path);
-bool CopyUserDataDir(const std::string& src, const std::string& dest, std::string* error);
-std::string BackupUserDataDir(const ChromeRoot& root, std::string* error);
-bool RememberStartupPrefs(const std::string& data_dir);
-void RestoreStartupPrefsOnDisk();
-void DiscardStartupPrefs();
-bool ApplyStartupPrefFile(const std::string& path);
-bool HoldBrowserSessions(const std::string& data_dir);
-void ReleaseBrowserSessions(const std::string& data_dir);
-const std::vector<std::pair<std::string, int>>& OpenStartupPrefValues();
-
 // ---- windows & shell orchestration (shell.cc) ------------------------------
 void InitShellSystem();
 void ShutdownShellSystem();
@@ -107,8 +77,11 @@ void HandleCommandLine(CefRefPtr<CefCommandLine> cl);
 void OpenNewWindow(const std::string& profile_dir,
                    const std::string& url,
                    bool priv = false,
-                   const std::string& window_id = "");
-void SpawnForRoot(const std::string& root_id, const std::string& profile_dir);
+                   const std::string& window_id = "",
+                   const std::string& preferred_space_id = "");
+void SpawnForRoot(const std::string& root_id,
+                  const std::string& profile_dir,
+                  const std::string& custom_dir = "");
 void BroadcastThemeChange();
 void CloseAllWindows();
 

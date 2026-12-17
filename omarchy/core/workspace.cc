@@ -62,10 +62,25 @@ std::vector<T> MergeById(const std::vector<T>& memory,
   return out;
 }
 
+std::string FirstUtf8Char(const std::string& s, const char* fallback = "P") {
+  if (s.empty()) return fallback;
+  unsigned char lead = static_cast<unsigned char>(s[0]);
+  size_t len = 1;
+  if ((lead & 0x80) == 0) len = 1;
+  else if ((lead & 0xE0) == 0xC0) len = 2;
+  else if ((lead & 0xF0) == 0xE0) len = 3;
+  else if ((lead & 0xF8) == 0xF0) len = 4;
+  if (len > s.size()) return fallback;
+  for (size_t i = 1; i < len; ++i) {
+    if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) return fallback;
+  }
+  return s.substr(0, len);
+}
+
 bool WriteAtomic(const std::string& path, const std::string& body) {
   std::error_code ec;
   fs::create_directories(fs::path(path).parent_path(), ec);
-  const std::string tmp = path + ".tmp";
+  const std::string tmp = path + "." + std::to_string(static_cast<long long>(::getpid())) + ".tmp";
   {
     std::ofstream out(tmp, std::ios::trunc);
     if (!out) return false;
@@ -75,6 +90,10 @@ bool WriteAtomic(const std::string& path, const std::string& body) {
     if (!out) return false;
   }
   fs::rename(tmp, path, ec);
+  if (ec) {
+    std::error_code rem_ec;
+    fs::remove(tmp, rem_ec);
+  }
   return !ec;
 }
 
@@ -134,6 +153,7 @@ struct Workspace::Store {
   std::string path;
   bool loaded = false;
   bool detached = false;
+  bool ephemeral_windows = false;
   bool file_existed = false;
   bool crash_recovery = false;
   bool session_prepared = false;
@@ -176,33 +196,61 @@ struct Workspace::Store {
     return nullptr;
   }
 
-  void EnsureSpace(const std::string& profile) {
+  void EnsureSpace(const std::string& profile, const std::string& label = "") {
     if (!spaces.empty()) return;
     SpaceItem def;
     def.id = "space-personal";
-    def.name = "Personal";
-    def.icon = "P";
+    def.name = label.empty() ? "Personal" : label;
+    def.icon = FirstUtf8Char(def.name);
     def.color_key = "accent";
     def.profile_dir = profile.empty() ? "Default" : profile;
     spaces.push_back(std::move(def));
   }
 
-  std::string AddWindow(const std::string& profile) {
-    EnsureSpace(profile);
+  std::string SelectOrCreateSpace(const std::string& profile,
+                                  const std::string& preferred_space_id,
+                                  const std::string& label) {
+    EnsureSpace(profile, label);
+    if (!preferred_space_id.empty() && FindSpace(preferred_space_id)) {
+      return preferred_space_id;
+    }
+    if (!profile.empty()) {
+      for (const auto& s : spaces) {
+        if (s.profile_dir == profile) return s.id;
+      }
+      static const char* const kColors[] = {
+          "accent", "blue", "green", "magenta", "cyan", "yellow", "orange", "red"};
+      SpaceItem sp;
+      sp.id = NextId("sp");
+      sp.name = label.empty() ? profile : label;
+      sp.icon = FirstUtf8Char(sp.name);
+      sp.color_key = kColors[spaces.size() % (sizeof(kColors) / sizeof(kColors[0]))];
+      sp.profile_dir = profile;
+      spaces.push_back(std::move(sp));
+      return spaces.back().id;
+    }
+    return spaces.front().id;
+  }
+
+  std::string AddWindow(const std::string& profile,
+                        const std::string& preferred_space_id = "",
+                        const std::string& label = "") {
     WindowState w;
     w.id = NextId("win");
-    w.active_space_id = spaces.front().id;
+    w.active_space_id = SelectOrCreateSpace(profile, preferred_space_id, label);
     w.split_ratio = 0.5;
     windows.push_back(std::move(w));
     return windows.back().id;
   }
 
-  std::string AddWindowId(const std::string& id, const std::string& profile) {
+  std::string AddWindowId(const std::string& id,
+                          const std::string& profile,
+                          const std::string& preferred_space_id = "",
+                          const std::string& label = "") {
     if (auto* existing = FindWindow(id)) return existing->id;
-    EnsureSpace(profile);
     WindowState w;
     w.id = id.empty() ? NextId("win") : id;
-    w.active_space_id = spaces.front().id;
+    w.active_space_id = SelectOrCreateSpace(profile, preferred_space_id, label);
     w.split_ratio = 0.5;
     windows.push_back(std::move(w));
     return windows.back().id;
@@ -524,24 +572,31 @@ struct Workspace::Store {
       }
     }
 
-    std::list<WindowState> merged = windows;
-    std::set<std::string> mem_ids;
-    std::set<std::string> mem_tabs;
-    for (const auto& w : windows) {
-      mem_ids.insert(w.id);
-      for (const auto& t : w.tabs) mem_tabs.insert(t.id);
-    }
-    if (have_disk) {
-      for (const auto& w : disk.windows) {
-        if (w.id.empty() || mem_ids.count(w.id) || removed_windows.count(w.id) ||
-            loaded_windows.count(w.id)) {
-          continue;
+    std::list<WindowState> merged;
+    if (ephemeral_windows) {
+      // Snapshot windows share Spaces, Favorites, Folders, and Archive without
+      // polluting the live browser root's persisted session windows.
+      if (have_disk) merged = disk.windows;
+    } else {
+      merged = windows;
+      std::set<std::string> mem_ids;
+      std::set<std::string> mem_tabs;
+      for (const auto& w : windows) {
+        mem_ids.insert(w.id);
+        for (const auto& t : w.tabs) mem_tabs.insert(t.id);
+      }
+      if (have_disk) {
+        for (const auto& w : disk.windows) {
+          if (w.id.empty() || mem_ids.count(w.id) || removed_windows.count(w.id) ||
+              loaded_windows.count(w.id)) {
+            continue;
+          }
+          WindowState keep = w;
+          keep.tabs.erase(std::remove_if(keep.tabs.begin(), keep.tabs.end(),
+                                         [&](const TabModel& t) { return mem_tabs.count(t.id) != 0; }),
+                          keep.tabs.end());
+          merged.push_back(std::move(keep));
         }
-        WindowState keep = w;
-        keep.tabs.erase(std::remove_if(keep.tabs.begin(), keep.tabs.end(),
-                                       [&](const TabModel& t) { return mem_tabs.count(t.id) != 0; }),
-                        keep.tabs.end());
-        merged.push_back(std::move(keep));
       }
     }
 
@@ -550,8 +605,16 @@ struct Workspace::Store {
         have_disk ? MergeById(favorites, disk.favorites, loaded_favorites) : favorites;
     const auto folders_out = have_disk ? MergeById(folders, disk.folders, loaded_folders) : folders;
     const auto archive_out = have_disk ? MergeById(archive, disk.archive, loaded_archive) : archive;
-    WriteAtomic(path, Document(merged, spaces_out, favorites_out, folders_out, archive_out,
-                               closed_stack, clean_exit, seq));
+    const bool out_clean = ephemeral_windows ? (have_disk ? disk.clean_exit : true) : clean_exit;
+    if (WriteAtomic(path, Document(merged, spaces_out, favorites_out, folders_out, archive_out,
+                                   closed_stack, out_clean, seq))) {
+      // If a root's very first run is a snapshot, also create clean-exit so the
+      // next live launch does not trigger a false crash-recovery notification.
+      if (ephemeral_windows && !have_disk && !state_dir.empty()) {
+        std::ofstream out(state_dir + "/clean-exit", std::ios::trunc);
+        out << "1\n";
+      }
+    }
   }
 };
 
@@ -633,7 +696,7 @@ std::vector<std::string> Workspace::SessionWindowIds() {
 
 void Workspace::MarkCleanExit() {
   auto g = GlobalSlot();
-  if (!g || !g->loaded || g->path.empty()) return;
+  if (!g || !g->loaded || g->path.empty() || g->ephemeral_windows) return;
   g->clean_exit = true;
   g->Write();
   if (g->state_dir.empty()) return;
@@ -644,7 +707,7 @@ void Workspace::MarkCleanExit() {
 
 void Workspace::SaveKeepingSession() {
   auto g = GlobalSlot();
-  if (!g || !g->loaded || g->detached || g->path.empty()) return;
+  if (!g || !g->loaded || g->detached || g->ephemeral_windows || g->path.empty()) return;
   g->clean_exit = false;
   g->Write();
 }
@@ -656,15 +719,19 @@ void Workspace::InstallCrashHandlers() {
 
 void Workspace::Load(const std::string& state_dir,
                      const std::string& default_profile,
-                     const std::string& window_id) {
+                     const std::string& window_id,
+                     const std::string& preferred_space_id,
+                     const std::string& profile_label,
+                     bool ephemeral_windows) {
   EnsureLoaded(state_dir, default_profile);
   store_ = GlobalSlot();
   if (!store_) return;
+  if (ephemeral_windows) store_->ephemeral_windows = true;
   if (!window_id.empty()) {
-    window_id_ = store_->AddWindowId(window_id, default_profile);
+    window_id_ = store_->AddWindowId(window_id, default_profile, preferred_space_id, profile_label);
     return;
   }
-  window_id_ = store_->AddWindow(default_profile);
+  window_id_ = store_->AddWindow(default_profile, preferred_space_id, profile_label);
 }
 
 void Workspace::LoadPrivate(const std::string&) {

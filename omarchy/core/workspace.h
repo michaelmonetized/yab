@@ -86,7 +86,10 @@ class Workspace {
   // creates a new window. LoadPrivate is an in-memory session that is not written.
   void Load(const std::string& state_dir,
             const std::string& default_profile,
-            const std::string& window_id = "");
+            const std::string& window_id = "",
+            const std::string& preferred_space_id = "",
+            const std::string& profile_label = "",
+            bool ephemeral_windows = false);
   void LoadPrivate(const std::string& default_profile);
   void Save() const;
   // Remove this window from the session. Its tabs leave with it. Call Save after.
