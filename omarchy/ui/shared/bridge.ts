@@ -1,4 +1,51 @@
 // Typed bridge to the Qi native CEF backend + live Omarchy CSS variable sync.
+import {
+  asText,
+  escapeAttr,
+  escapeHtml,
+  firstGraphemeChar,
+  hasControlChars,
+  isBlockedOmniboxInput,
+  isDisplayHiddenScheme,
+  isSafeAboutUrl,
+  isSafeChromeUrl,
+  isSafeHttpUrl,
+  isSafeImageDataUrl,
+  isSafeInternalQiUrl,
+  isSafeLocalFileUrl,
+  isSafeNavigableUrl,
+  isSafeSearchTemplateUrl,
+  safePathSegment,
+  sanitizeCssColor,
+  sanitizeCssFontFamily,
+  sanitizeExternalImageUrl,
+  sanitizeHttpUrl,
+  sanitizeImageUrl,
+  sanitizeNavigableUrl,
+} from "./sanitize";
+
+export {
+  asText,
+  escapeAttr,
+  escapeHtml,
+  firstGraphemeChar,
+  isBlockedOmniboxInput,
+  isSafeAboutUrl,
+  isSafeChromeUrl,
+  isSafeHttpUrl,
+  isSafeImageDataUrl,
+  isSafeInternalQiUrl,
+  isSafeLocalFileUrl,
+  isSafeNavigableUrl,
+  isSafeSearchTemplateUrl,
+  safePathSegment,
+  sanitizeCssColor,
+  sanitizeCssFontFamily,
+  sanitizeExternalImageUrl,
+  sanitizeHttpUrl,
+  sanitizeImageUrl,
+  sanitizeNavigableUrl,
+};
 
 export interface OmarchyTheme {
   name: string;
@@ -216,114 +263,147 @@ declare global {
   }
 }
 
+function ownColor(colors: Record<string, string> | undefined, key: string): string {
+  if (!colors || typeof colors !== "object" || !key) return "";
+  if (!Object.prototype.hasOwnProperty.call(colors, key)) return "";
+  return sanitizeCssColor(colors[key], "");
+}
+
 export function invoke<T = any>(method: string, params?: Record<string, any>): Promise<T> {
-  if (!window.qi) return Promise.resolve(null as T);
+  if (typeof window === "undefined" || !window.qi) return Promise.resolve(null as T);
   return window.qi.invoke<T>(method, params);
 }
 
 export function onEvent<T = any>(eventName: string, cb: (data: T) => void): () => void {
-  if (!window.qi) return () => {};
+  if (typeof window === "undefined" || !window.qi) return () => {};
   return window.qi.on<T>(eventName, cb);
 }
 
-export function applyTheme(theme: OmarchyTheme, spaceColorKey?: string): void {
-  if (!theme || !theme.colors) return;
+export function applyTheme(theme: OmarchyTheme | null | undefined, spaceColorKey?: string): void {
+  if (typeof document === "undefined" || !document.documentElement) return;
+  if (!theme || typeof theme !== "object" || !theme.colors || typeof theme.colors !== "object") return;
   const r = document.documentElement.style;
   const c = theme.colors;
-  const map: Record<string, string | undefined> = {
-    "--bg": c.background,
-    "--bg-dark": c.dark_background,
-    "--bg-darker": c.darker_background,
-    "--bg-light": c.lighter_background,
-    "--fg": c.foreground,
-    "--fg-muted": c.dark_foreground,
-    "--fg-light": c.light_foreground,
-    "--fg-bright": c.bright_foreground,
-    "--accent": c.accent,
-    "--on-accent": c.on_accent,
-    "--selection": c.selection,
-    "--muted": c.muted,
-    "--red": c.red,
-    "--yellow": c.yellow,
-    "--orange": c.orange,
-    "--green": c.green,
-    "--cyan": c.cyan,
-    "--blue": c.blue,
-    "--magenta": c.magenta,
+  const map: Record<string, string> = {
+    "--bg": ownColor(c, "background"),
+    "--bg-dark": ownColor(c, "dark_background"),
+    "--bg-darker": ownColor(c, "darker_background"),
+    "--bg-light": ownColor(c, "lighter_background"),
+    "--fg": ownColor(c, "foreground"),
+    "--fg-muted": ownColor(c, "dark_foreground"),
+    "--fg-light": ownColor(c, "light_foreground"),
+    "--fg-bright": ownColor(c, "bright_foreground"),
+    "--accent": ownColor(c, "accent"),
+    "--on-accent": ownColor(c, "on_accent"),
+    "--selection": ownColor(c, "selection"),
+    "--muted": ownColor(c, "muted"),
+    "--red": ownColor(c, "red"),
+    "--yellow": ownColor(c, "yellow"),
+    "--orange": ownColor(c, "orange"),
+    "--green": ownColor(c, "green"),
+    "--cyan": ownColor(c, "cyan"),
+    "--blue": ownColor(c, "blue"),
+    "--magenta": ownColor(c, "magenta"),
   };
   for (const [k, v] of Object.entries(map)) {
     if (v) r.setProperty(k, v);
   }
-  if (theme.font) {
-    r.setProperty("--font-mono", `"${theme.font}", ui-monospace, SFMono-Regular, monospace`);
+  const safeFont = sanitizeCssFontFamily(theme.font);
+  if (safeFont) {
+    r.setProperty("--font-mono", `"${safeFont}", ui-monospace, SFMono-Regular, monospace`);
   }
-  const spHex = (spaceColorKey && c[spaceColorKey]) || c.accent || "#89b4fa";
+  const spHex =
+    (spaceColorKey ? ownColor(c, spaceColorKey) : "") ||
+    ownColor(c, "accent") ||
+    "#89b4fa";
   r.setProperty("--space-color", spHex);
   document.documentElement.dataset.theme = theme.dark ? "dark" : "light";
 }
 
 export function spaceColorHex(theme: OmarchyTheme | undefined, colorKey: string): string {
-  if (!theme?.colors) return "#89b4fa";
-  return theme.colors[colorKey] || theme.colors.accent || "#89b4fa";
+  if (!theme?.colors || typeof theme.colors !== "object") return "#89b4fa";
+  return ownColor(theme.colors, colorKey) || ownColor(theme.colors, "accent") || "#89b4fa";
 }
 
 export function displayHost(url: string): string {
-  if (!url) return "";
-  if (url.startsWith("qi://ui/newtab")) return "New Tab";
-  if (url.startsWith("qi://ui/settings")) return "Settings";
-  if (url.startsWith("qi://ui/library")) return "Library";
-  if (url.startsWith("qi://ui/profiles")) return "Profiles";
-  if (url.startsWith("chrome://")) return url.replace(/^chrome:\/\//, "chrome://").replace(/\/$/, "");
+  const raw = asText(url).trim();
+  if (!raw || hasControlChars(raw)) return "";
+  if (isDisplayHiddenScheme(raw)) return "";
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("qi://ui/newtab")) return "New Tab";
+  if (lower.startsWith("qi://ui/settings")) return "Settings";
+  if (lower.startsWith("qi://ui/library")) return "Library";
+  if (lower.startsWith("qi://ui/profiles")) return "Profiles";
+  if (lower.startsWith("chrome://")) {
+    return isSafeChromeUrl(raw) ? raw.replace(/^chrome:\/\//i, "chrome://").replace(/\/$/, "") : "";
+  }
+  if (lower.startsWith("about:")) {
+    return isSafeAboutUrl(raw) ? raw : "";
+  }
+  if (lower.startsWith("file://")) {
+    return isSafeLocalFileUrl(raw) ? raw : "";
+  }
+  if (lower.startsWith("view-source:")) {
+    return isSafeHttpUrl(raw.slice(12)) ? raw : "";
+  }
   try {
-    const u = new URL(url);
-    return u.hostname.replace(/^www\./, "") || url;
+    const u = new URL(raw);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.hostname.replace(/^www\./i, "") || "";
+    }
+    return "";
   } catch {
-    return url;
+    return "";
   }
 }
 
 export function initialLetter(url: string, title: string): string {
   const host = displayHost(url);
-  const src = (host && host !== "New Tab" ? host : title || "Q").trim();
-  return (src[0] || "Q").toUpperCase();
+  const src = (host && host !== "New Tab" ? host : asText(title) || "Q").trim();
+  return firstGraphemeChar(src, "Q").toUpperCase();
 }
 
 export function faviconSrc(profile: string, url: string, fallbackIconUrl?: string): string {
-  if (fallbackIconUrl && (fallbackIconUrl.startsWith("http") || fallbackIconUrl.startsWith("data:"))) {
-    return fallbackIconUrl;
-  }
-  if (!url || url.startsWith("qi://") || url.startsWith("about:") || url.startsWith("data:")) return "";
-  return `qi://favicon?p=${encodeURIComponent(profile || "Default")}&u=${encodeURIComponent(url)}`;
+  // Untrusted website fallbackIconUrl may ONLY be http(s):// or safe base64 raster data:image/*.
+  // If rejected (e.g. data:image/svg+xml or qi://), fall through to Chrome Favicons DB lookup.
+  const safeFallback = sanitizeExternalImageUrl(fallbackIconUrl);
+  if (safeFallback) return safeFallback;
+  const safePageUrl = sanitizeHttpUrl(url);
+  if (!safePageUrl) return "";
+  const safeProf = safePathSegment(asText(profile, "Default") || "Default");
+  if (!safeProf) return "";
+  return `qi://favicon?p=${encodeURIComponent(safeProf)}&u=${encodeURIComponent(safePageUrl)}`;
 }
 
 export function extIconSrc(profile: string, extId: string): string {
-  return `qi://ext-icon/${encodeURIComponent(profile || "Default")}/${encodeURIComponent(extId)}`;
+  const safeProf = safePathSegment(asText(profile, "Default") || "Default");
+  const safeExt = safePathSegment(extId);
+  if (!safeProf || !safeExt) return "";
+  return `qi://ext-icon/${encodeURIComponent(safeProf)}/${encodeURIComponent(safeExt)}`;
 }
 
 export function avatarSrc(rootId: string, profileDir: string): string {
-  return `qi://avatar/${encodeURIComponent(rootId)}/${encodeURIComponent(profileDir)}`;
-}
-
-export function escapeHtml(s: string): string {
-  return String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  const safeRoot = safePathSegment(rootId);
+  const safeProf = safePathSegment(profileDir);
+  if (!safeRoot || !safeProf) return "";
+  return `qi://avatar/${encodeURIComponent(safeRoot)}/${encodeURIComponent(safeProf)}`;
 }
 
 export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
   let i = 0;
   let v = bytes;
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
   return `${v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
 export function timeAgo(unixSec: number): string {
-  if (!unixSec) return "";
-  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+  if (!Number.isFinite(unixSec) || unixSec <= 0) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - Math.floor(unixSec));
   if (diff < 60) return "just now";
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
@@ -332,27 +412,31 @@ export function timeAgo(unixSec: number): string {
 
 // Allow full-page Qi tabs (New Tab, Settings, Library, Profiles) to trigger
 // floating Sidebar Peek when the pointer touches the left edge of the window.
-(() => {
-  const path = typeof location !== "undefined" ? location.pathname : "";
+export function installSidebarEdgePeek(): () => void {
+  if (typeof window === "undefined" || typeof location === "undefined") return () => {};
+  const path = asText(location.pathname);
   if (
-    path.endsWith("/newtab.html") ||
-    path.endsWith("/settings.html") ||
-    path.endsWith("/library.html") ||
-    path.endsWith("/profiles.html")
+    !path.endsWith("/newtab.html") &&
+    !path.endsWith("/settings.html") &&
+    !path.endsWith("/library.html") &&
+    !path.endsWith("/profiles.html")
   ) {
-    let lastPing = 0;
-    window.addEventListener(
-      "mousemove",
-      (e) => {
-        if (e.clientX <= 8 && e.buttons === 0) {
-          const now = Date.now();
-          if (now - lastPing > 350) {
-            lastPing = now;
-            invoke("sidebar.peek", { open: true });
-          }
-        }
-      },
-      { passive: true }
-    );
+    return () => {};
   }
-})();
+  let lastPing = 0;
+  const onMove = (e: MouseEvent) => {
+    if (e.clientX <= 8 && e.buttons === 0) {
+      const now = Date.now();
+      if (now - lastPing > 350) {
+        lastPing = now;
+        invoke("sidebar.peek", { open: true }).catch(() => {});
+      }
+    }
+  };
+  window.addEventListener("mousemove", onMove, { passive: true });
+  return () => window.removeEventListener("mousemove", onMove);
+}
+
+if (typeof window !== "undefined" && typeof location !== "undefined" && typeof (globalThis as any).Bun === "undefined") {
+  installSidebarEdgePeek();
+}

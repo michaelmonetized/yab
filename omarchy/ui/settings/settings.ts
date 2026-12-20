@@ -1,12 +1,17 @@
 import {
   AcpSnapshot,
   applyTheme,
+  asText,
   BootstrapState,
-  escapeHtml,
   extIconSrc,
+  firstGraphemeChar,
   invoke,
+  isSafeSearchTemplateUrl,
   onEvent,
+  sanitizeCssColor,
 } from "../shared/bridge";
+import { clearChildren, createSafeIconImg, el } from "../shared/dom";
+import { clampFiniteInt, sanitizeEnum } from "../shared/sanitize";
 
 const SEARCH_PRESETS: Array<{ label: string; url: string }> = [
   { label: "DuckDuckGo", url: "https://duckduckgo.com/?q={}" },
@@ -62,600 +67,705 @@ const SHORTCUTS: Array<[string, string]> = [
   ["Quit Qi", "Ctrl+Q"],
 ];
 
-const contentEl = document.getElementById("content")!;
-let boot: BootstrapState | null = null;
-let acp: AcpSnapshot | null = null;
-let section = "general";
+const VALID_SECTIONS = ["general", "peek", "theme", "extensions", "blocking", "agent", "keys"] as const;
+type Section = (typeof VALID_SECTIONS)[number];
 
-function setSection(next: string) {
-  const valid = new Set(["general", "peek", "theme", "extensions", "blocking", "agent", "keys"]);
-  section = valid.has(next) ? next : "general";
-  document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((x) => {
-    x.classList.toggle("active", x.dataset.sec === section);
-  });
-  if (section === "agent") {
-    invoke<AcpSnapshot>("agent.acp.list", { refresh: false, autoConnect: true }).then((snap) => {
-      if (snap) {
-        acp = snap;
+export function mountSettings(): () => void {
+  const contentEl = document.getElementById("content");
+  if (!contentEl) return () => {};
+
+  let disposed = false;
+  let boot: BootstrapState | null = null;
+  let acp: AcpSnapshot | null = null;
+  let section: Section = "general";
+  let acpReqSeq = 0;
+
+  async function savePatch(patch: Record<string, any>) {
+    try {
+      await invoke("config.update", patch);
+    } catch {
+      // ignore RPC failure
+    }
+  }
+
+  function makeToggle(on: boolean, onToggle: (next: boolean) => void): HTMLElement {
+    const b = el("button", "toggle" + (on ? " on" : ""));
+    b.type = "button";
+    b.onclick = () => onToggle(!on);
+    return b;
+  }
+
+  function setSection(next: string) {
+    section = sanitizeEnum(next, VALID_SECTIONS, "general");
+    document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((x) => {
+      x.classList.toggle("active", x.dataset.sec === section);
+    });
+    if (section === "agent") {
+      const seq = ++acpReqSeq;
+      invoke<AcpSnapshot>("agent.acp.list", { refresh: false, autoConnect: true })
+        .then((snap) => {
+          if (disposed || seq !== acpReqSeq || section !== "agent") return;
+          if (snap && typeof snap === "object") {
+            acp = snap;
+            render();
+          }
+        })
+        .catch(() => {});
+    }
+    render();
+  }
+
+  const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".nav-btn"));
+  for (const b of navButtons) {
+    b.onclick = () => setSection(b.dataset.sec || "general");
+  }
+
+  const onHashChange = () => {
+    const h = typeof location !== "undefined" ? asText(location.hash).replace(/^#/, "") : "";
+    if (h) setSection(h);
+  };
+  window.addEventListener("hashchange", onHashChange);
+
+  function render() {
+    if (!boot || disposed) return;
+    const c = boot.config || ({} as BootstrapState["config"]);
+    const t = boot.theme || ({ name: "", font: "", source: "", dark: true, colors: {} } as BootstrapState["theme"]);
+    clearChildren(contentEl!);
+
+    if (section === "general") {
+      contentEl!.appendChild(el("h2", undefined, "General"));
+      const g = el("div", "group");
+
+      const currentSearch = asText(c.search) || SEARCH_PRESETS[0].url;
+
+      // Search engine
+      const rSearch = el("div", "row");
+      const rSearchLeft = el("div");
+      rSearchLeft.appendChild(el("div", "row-label", "Search Engine"));
+      rSearch.appendChild(rSearchLeft);
+      const sel = el("select", "ctrl-select") as HTMLSelectElement;
+      const matched = SEARCH_PRESETS.some((p) => p.url === currentSearch);
+      for (const p of SEARCH_PRESETS) {
+        const opt = el("option", undefined, p.label) as HTMLOptionElement;
+        opt.value = p.url;
+        opt.selected = p.url === currentSearch;
+        sel.appendChild(opt);
+      }
+      if (!matched) {
+        const opt = el("option", undefined, "Custom") as HTMLOptionElement;
+        opt.value = currentSearch;
+        opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.onchange = () => {
+        const nextUrl = sel.value.trim();
+        if (!isSafeSearchTemplateUrl(nextUrl)) {
+          sel.value = currentSearch;
+          return;
+        }
+        savePatch({ search: nextUrl });
+      };
+      rSearch.appendChild(sel);
+      g.appendChild(rSearch);
+
+      // Search template
+      const rTmpl = el("div", "row");
+      const rTmplLeft = el("div");
+      rTmplLeft.appendChild(el("div", "row-label", "Search URL Template"));
+      rTmpl.appendChild(rTmplLeft);
+      const inp = el("input", "ctrl-input") as HTMLInputElement;
+      inp.value = currentSearch;
+      inp.onchange = () => {
+        const nextUrl = inp.value.trim();
+        if (!isSafeSearchTemplateUrl(nextUrl)) {
+          inp.value = currentSearch;
+          return;
+        }
+        savePatch({ search: nextUrl });
+      };
+      rTmpl.appendChild(inp);
+      g.appendChild(rTmpl);
+
+      // Sidebar pinned
+      const rPin = el("div", "row");
+      const rPinLeft = el("div");
+      rPinLeft.appendChild(el("div", "row-label", "Pin Sidebar Open"));
+      rPin.appendChild(rPinLeft);
+      rPin.appendChild(
+        makeToggle(Boolean(c.sidebar_pinned), (v) =>
+          savePatch({ sidebar_pinned: v, sidebar_mode: v ? "full" : "hidden" })
+        )
+      );
+      g.appendChild(rPin);
+
+      // Auto-archive hours
+      const archiveHours = clampFiniteInt(c.archive_after_hours, 0, 720, 0);
+      const rArch = el("div", "row");
+      const rArchLeft = el("div");
+      rArchLeft.appendChild(el("div", "row-label", "Auto-Archive Today's Tabs (Hours)"));
+      rArchLeft.appendChild(el("div", "row-data", archiveHours === 0 ? "Off" : `${archiveHours}h`));
+      rArch.appendChild(rArchLeft);
+      const archInp = el("input", "ctrl-input") as HTMLInputElement;
+      archInp.type = "number";
+      archInp.min = "0";
+      archInp.max = "720";
+      archInp.style.minWidth = "110px";
+      archInp.value = String(archiveHours);
+      archInp.onchange = () => {
+        const clamped = clampFiniteInt(archInp.value, 0, 720, 0);
+        archInp.value = String(clamped);
+        savePatch({ archive_after_hours: clamped });
+      };
+      rArch.appendChild(archInp);
+      g.appendChild(rArch);
+
+      contentEl!.appendChild(g);
+      return;
+    }
+
+    if (section === "peek") {
+      contentEl!.appendChild(el("h2", undefined, "Peek & Browsing"));
+      const g = el("div", "group");
+
+      const addSwitch = (label: string, val: boolean, key: string) => {
+        const r = el("div", "row");
+        r.appendChild(el("div", "row-label", label));
+        r.appendChild(makeToggle(val, (v) => savePatch({ [key]: v })));
+        g.appendChild(r);
+      };
+      addSwitch("Link Peek (Shift+Click)", Boolean(c.peek_enabled), "peek_enabled");
+      addSwitch(
+        "External Links from Pinned Tabs Open in Peek",
+        Boolean(c.peek_external_from_pinned),
+        "peek_external_from_pinned"
+      );
+      addSwitch("Link Preview Cards (Shift+Hover)", Boolean(c.link_preview_cards), "link_preview_cards");
+      addSwitch(
+        "Show Extension Icons in Sidebar",
+        Boolean(c.show_sidebar_extensions),
+        "show_sidebar_extensions"
+      );
+      contentEl!.appendChild(g);
+      return;
+    }
+
+    if (section === "theme") {
+      contentEl!.appendChild(el("h2", undefined, "Omarchy Theme"));
+      const info = el("div", "group");
+      const addInfoRow = (label: string, val: string) => {
+        const r = el("div", "row");
+        r.appendChild(el("div", "row-label", label));
+        r.appendChild(el("div", "row-data", val));
+        info.appendChild(r);
+      };
+      addInfoRow("Active Theme", `${asText(t.name)} (${t.dark ? "dark" : "light"})`);
+      addInfoRow("Monospace Font", asText(t.font));
+      addInfoRow("Source", asText(t.source));
+      contentEl!.appendChild(info);
+
+      const gridWrap = el("div", "group");
+      const grid = el("div", "palette-grid");
+      const colors = t.colors && typeof t.colors === "object" ? Object.entries(t.colors) : [];
+      for (const [k, hex] of colors) {
+        const card = el("div", "swatch-card");
+        const dot = el("span", "swatch-dot");
+        dot.style.background = sanitizeCssColor(hex, "transparent", true);
+        card.appendChild(dot);
+        const textWrap = el("div");
+        textWrap.appendChild(el("div", "swatch-key", asText(k)));
+        textWrap.appendChild(el("div", "swatch-hex", asText(hex)));
+        card.appendChild(textWrap);
+        grid.appendChild(card);
+      }
+      gridWrap.appendChild(grid);
+      contentEl!.appendChild(gridWrap);
+      return;
+    }
+
+    if (section === "extensions") {
+      contentEl!.appendChild(el("h2", undefined, "Chrome Extensions"));
+      const bar = el("div");
+      bar.style.display = "flex";
+      bar.style.gap = "8px";
+      bar.style.marginBottom = "16px";
+      bar.style.flexWrap = "wrap";
+      const b1 = el("button", "btn primary", "Toggle Extensions Bar (Ctrl+Shift+E)");
+      b1.type = "button";
+      b1.onclick = () => { invoke("ext.toggleBar", { open: true }).catch(() => {}); };
+      const b2 = el("button", "btn", "Open chrome://extensions");
+      b2.type = "button";
+      b2.onclick = () => { invoke("ext.openManager").catch(() => {}); };
+      const b3 = el("button", "btn", "Chrome Web Store");
+      b3.type = "button";
+      b3.onclick = () => { invoke("ext.openWebStore").catch(() => {}); };
+      bar.append(b1, b2, b3);
+      contentEl!.appendChild(bar);
+
+      const g = el("div", "group");
+      const prof = asText(boot.profiles?.active_profile) || "Default";
+      const exts = Array.isArray(boot.extensions) ? boot.extensions : [];
+      if (exts.length === 0) {
+        const r = el("div", "row");
+        r.appendChild(el("div", "row-data", `No extensions installed in ${prof}`));
+        g.appendChild(r);
+      } else {
+        for (const e of exts) {
+          if (!e || typeof e !== "object") continue;
+          const eName = asText(e.name);
+          const eId = asText(e.id);
+          const eVer = asText(e.version);
+          const row = el("div", "ext-row");
+
+          const ico = el("div", "ext-ico");
+          const initial = firstGraphemeChar(eName, "E").toUpperCase();
+          if (e.has_icon) {
+            ico.appendChild(createSafeIconImg(extIconSrc(prof, eId), initial));
+          } else {
+            ico.textContent = initial;
+          }
+          row.appendChild(ico);
+
+          const info = el("div", "ext-info");
+          info.appendChild(el("div", "ext-name", eName));
+          info.appendChild(el("div", "ext-meta", `${eVer}${e.unpacked ? " · unpacked" : ""} · ${eId}`));
+          row.appendChild(info);
+
+          row.appendChild(el("span", "badge" + (e.enabled ? "" : " off"), e.enabled ? "Enabled" : "Disabled"));
+          g.appendChild(row);
+        }
+      }
+      contentEl!.appendChild(g);
+      return;
+    }
+
+    if (section === "blocking") {
+      contentEl!.appendChild(el("h2", undefined, "Blocking & Hidden Elements"));
+      const g = el("div", "group");
+      const r = el("div", "row");
+      r.appendChild(el("div", "row-label", "Built-In Ad & Tracker Blocker"));
+      r.appendChild(makeToggle(Boolean(c.blocker_enabled), (v) => savePatch({ blocker_enabled: v })));
+      g.appendChild(r);
+      contentEl!.appendChild(g);
+
+      const hiddenEntries =
+        boot.hidden_all && typeof boot.hidden_all === "object"
+          ? Object.entries(boot.hidden_all)
+          : [];
+      const g2 = el("div", "group");
+      if (hiddenEntries.length === 0) {
+        const emptyRow = el("div", "row");
+        emptyRow.appendChild(
+          el("div", "row-data", "No hidden elements (press Ctrl+Shift+H on any page to hide an element)")
+        );
+        g2.appendChild(emptyRow);
+      } else {
+        for (const [host, sels] of hiddenEntries) {
+          const count = Array.isArray(sels) ? sels.length : 0;
+          const row = el("div", "row");
+          const left = el("div");
+          left.appendChild(el("div", "row-label", asText(host)));
+          left.appendChild(el("div", "row-data", `${count} hidden rule(s)`));
+          row.appendChild(left);
+          const clr = el("button", "btn danger", "Restore");
+          clr.type = "button";
+          clr.onclick = () => { invoke("tab.clearHidden", { host: asText(host) }).catch(() => {}); };
+          row.appendChild(clr);
+          g2.appendChild(row);
+        }
+      }
+      contentEl!.appendChild(g2);
+      return;
+    }
+
+    if (section === "agent") {
+      const snap = acp || boot.acp;
+      const harnesses = Array.isArray(snap?.harnesses) ? snap!.harnesses.filter((h) => h && typeof h === "object") : [];
+      const installed = harnesses.filter((h) => Boolean(h.installed));
+      const missing = harnesses.filter((h) => !h.installed);
+      const s = snap?.session && typeof snap.session === "object" ? snap.session : undefined;
+      const models = Array.isArray(s?.models) ? s!.models.filter((m) => m && typeof m === "object") : [];
+      const efforts = Array.isArray(s?.efforts) ? s!.efforts.filter((e) => e && typeof e === "object") : [];
+      const activeId = asText(s?.harness_id) || asText(c.agent_acp_harness) || asText(installed[0]?.id);
+      const activeHarness =
+        installed.find((h) => asText(h.id) === activeId) ||
+        harnesses.find((h) => asText(h.id) === activeId);
+
+      const head = el("div", "sec-head");
+      head.appendChild(el("h2", undefined, "AI Agent"));
+      const headBtns = el("div", "sec-head-actions");
+      const rescanBtn = el("button", "btn", "Rescan System");
+      rescanBtn.type = "button";
+      rescanBtn.onclick = async () => {
+        const seq = ++acpReqSeq;
+        try {
+          const next = await invoke<AcpSnapshot>("agent.acp.list", { refresh: true, autoConnect: false });
+          if (!disposed && seq === acpReqSeq && next && typeof next === "object") {
+            acp = next;
+            if (section === "agent") render();
+          }
+        } catch {
+          // ignore RPC failure
+        }
+      };
+      const openPanelBtn = el("button", "btn primary", "Open Agent Panel");
+      openPanelBtn.type = "button";
+      openPanelBtn.onclick = () => { invoke("agent.toggle", { open: true }).catch(() => {}); };
+      headBtns.append(rescanBtn, openPanelBtn);
+      head.appendChild(headBtns);
+      contentEl!.appendChild(head);
+
+      const selectHarnessSafe = async (id: string, force: boolean) => {
+        const seq = ++acpReqSeq;
+        try {
+          const next = await invoke<AcpSnapshot>("agent.acp.selectHarness", { id, force });
+          if (!disposed && seq === acpReqSeq && next && typeof next === "object") {
+            acp = next;
+            if (section === "agent") render();
+          }
+        } catch {
+          // ignore RPC failure
+        }
+      };
+
+      // Group 1: Active ACP Harness, Default Model, Default Effort
+      const g = el("div", "group");
+
+      // Row: ACP Harness selector
+      const rHarness = el("div", "row");
+      const hDataParts: string[] = [];
+      if (activeHarness && asText(activeHarness.command_display)) {
+        hDataParts.push(asText(activeHarness.command_display));
+      }
+      if (asText(s?.agent_version)) hDataParts.push(`v${asText(s?.agent_version)}`);
+      const rHarnessLeft = el("div");
+      rHarnessLeft.appendChild(el("div", "row-label", "ACP Harness"));
+      if (hDataParts.length) {
+        rHarnessLeft.appendChild(el("div", "row-data", hDataParts.join(" · ")));
+      }
+      rHarness.appendChild(rHarnessLeft);
+
+      const hSel = el("select", "ctrl-select") as HTMLSelectElement;
+      if (installed.length === 0) {
+        const opt = el("option", undefined, "No ACP installed") as HTMLOptionElement;
+        opt.value = "";
+        hSel.appendChild(opt);
+        hSel.disabled = true;
+      } else {
+        for (const h of installed) {
+          const hid = asText(h.id);
+          const opt = el("option", undefined, asText(h.name) || hid) as HTMLOptionElement;
+          opt.value = hid;
+          opt.selected = hid === activeId;
+          hSel.appendChild(opt);
+        }
+        hSel.onchange = () => {
+          selectHarnessSafe(hSel.value, false);
+        };
+      }
+      rHarness.appendChild(hSel);
+      g.appendChild(rHarness);
+
+      // Row: Default Model
+      const rModel = el("div", "row");
+      const rModelLeft = el("div");
+      rModelLeft.appendChild(el("div", "row-label", "Default Model"));
+      const curModel = asText(s?.current_model);
+      if (curModel) rModelLeft.appendChild(el("div", "row-data", curModel));
+      rModel.appendChild(rModelLeft);
+      if (s?.status === "connecting") {
+        const spin = el("div", "inline-status");
+        spin.appendChild(el("span", "spinner"));
+        spin.appendChild(el("span", undefined, "Connecting..."));
+        rModel.appendChild(spin);
+      } else if (s?.status === "ready" && models.length > 0) {
+        const mSel = el("select", "ctrl-select") as HTMLSelectElement;
+        for (const m of models) {
+          const mv = asText(m.value);
+          const opt = el("option", undefined, asText(m.name) || mv) as HTMLOptionElement;
+          opt.value = mv;
+          opt.selected = mv === curModel;
+          mSel.appendChild(opt);
+        }
+        mSel.onchange = () => {
+          if (acp?.session) acp.session.current_model = mSel.value;
+          invoke("agent.acp.setModel", { model: mSel.value }).catch(() => {});
+        };
+        rModel.appendChild(mSel);
+      } else {
+        rModel.appendChild(
+          el("span", "badge off", s?.status === "auth_required" ? "Sign-in required" : "Unavailable")
+        );
+      }
+      g.appendChild(rModel);
+
+      // Row: Default Effort
+      const rEffort = el("div", "row");
+      const effortTitle = asText(s?.effort_label) ? `Default ${asText(s?.effort_label)}` : "Default Effort";
+      const curEffort = asText(s?.current_effort);
+      const rEffortLeft = el("div");
+      rEffortLeft.appendChild(el("div", "row-label", effortTitle));
+      if (curEffort) rEffortLeft.appendChild(el("div", "row-data", curEffort));
+      rEffort.appendChild(rEffortLeft);
+      if (s?.status === "connecting") {
+        rEffort.appendChild(el("span", "badge off", "Loading..."));
+      } else if (s?.status === "ready" && efforts.length > 0) {
+        if (efforts.length <= 6) {
+          const seg = el("div", "seg-group");
+          for (const e of efforts) {
+            const ev = asText(e.value);
+            const en = asText(e.name) || ev;
+            const btn = el("button", "seg-btn" + (ev === curEffort ? " active" : ""), en);
+            btn.type = "button";
+            btn.title = asText(e.description) || ev;
+            btn.onclick = () => {
+              if (acp?.session) acp.session.current_effort = ev;
+              invoke("agent.acp.setEffort", { effort: ev }).catch(() => {});
+              render();
+            };
+            seg.appendChild(btn);
+          }
+          rEffort.appendChild(seg);
+        } else {
+          const eSel = el("select", "ctrl-select") as HTMLSelectElement;
+          for (const e of efforts) {
+            const ev = asText(e.value);
+            const opt = el("option", undefined, asText(e.name) || ev) as HTMLOptionElement;
+            opt.value = ev;
+            opt.selected = ev === curEffort;
+            eSel.appendChild(opt);
+          }
+          eSel.onchange = () => {
+            if (acp?.session) acp.session.current_effort = eSel.value;
+            invoke("agent.acp.setEffort", { effort: eSel.value }).catch(() => {});
+          };
+          rEffort.appendChild(eSel);
+        }
+      } else {
+        rEffort.appendChild(el("span", "badge off", s?.status === "ready" ? "Auto" : "Unavailable"));
+      }
+      g.appendChild(rEffort);
+
+      // Row: Status
+      const rStat = el("div", "row");
+      const statusText =
+        s?.status === "ready"
+          ? "Connected"
+          : s?.status === "connecting"
+            ? "Connecting"
+            : s?.status === "auth_required"
+              ? "Sign-in required"
+              : s?.status === "error"
+                ? "Error"
+                : "Idle";
+      const statusCls =
+        s?.status === "ready"
+          ? ""
+          : s?.status === "auth_required"
+            ? " warn"
+            : s?.status === "error"
+              ? " err"
+              : " off";
+      const sessionId = asText(s?.session_id);
+      const statusDetail =
+        s?.status === "ready"
+          ? [asText(s.agent_name) || asText(s.harness_name), sessionId ? `session ${sessionId.slice(0, 12)}` : ""]
+              .filter(Boolean)
+              .join(" · ")
+          : [asText(s?.error), asText(s?.auth_hint)].filter(Boolean).join(" | ");
+      const rStatLeft = el("div");
+      rStatLeft.appendChild(el("div", "row-label", "Session Status"));
+      if (statusDetail) rStatLeft.appendChild(el("div", "row-data", statusDetail));
+      rStat.appendChild(rStatLeft);
+
+      const statRight = el("div");
+      statRight.style.display = "flex";
+      statRight.style.alignItems = "center";
+      statRight.style.gap = "8px";
+      statRight.style.flexShrink = "0";
+      statRight.appendChild(el("span", `badge${statusCls}`, statusText));
+      if (activeId && (s?.status === "auth_required" || s?.status === "error")) {
+        const retry = el("button", "btn", "Retry");
+        retry.type = "button";
+        retry.onclick = () => { selectHarnessSafe(activeId, true); };
+        statRight.appendChild(retry);
+      }
+      rStat.appendChild(statRight);
+      g.appendChild(rStat);
+
+      // Row: Max Page Characters
+      const maxChars = clampFiniteInt(c.agent_max_page_chars, 1000, 100000, 16000);
+      const rMax = el("div", "row");
+      rMax.appendChild(el("div", "row-label", "Max Page Characters"));
+      const maxInp = el("input", "ctrl-input") as HTMLInputElement;
+      maxInp.type = "number";
+      maxInp.min = "1000";
+      maxInp.max = "100000";
+      maxInp.style.minWidth = "130px";
+      maxInp.value = String(maxChars);
+      maxInp.onchange = () => {
+        const clamped = clampFiniteInt(maxInp.value, 1000, 100000, 16000);
+        maxInp.value = String(clamped);
+        savePatch({ agent_max_page_chars: clamped });
+      };
+      rMax.appendChild(maxInp);
+      g.appendChild(rMax);
+
+      contentEl!.appendChild(g);
+
+      // Group 2: Installed Official ACPs on this system
+      contentEl!.appendChild(el("h3", "sub-heading", `Installed on This System (${installed.length})`));
+      const gInst = el("div", "group");
+      if (installed.length === 0) {
+        const rEmpty = el("div", "row");
+        rEmpty.appendChild(el("div", "row-data", "No official ACP binaries detected on PATH"));
+        gInst.appendChild(rEmpty);
+      } else {
+        for (const h of installed) {
+          const hid = asText(h.id);
+          const isAct = hid === activeId;
+          const row = el("div", "row");
+          const pathLine = `${asText(h.command_display)} · ${asText(h.source_path)}`;
+          const transport = asText(h.transport);
+          const tLabel =
+            transport === "native"
+              ? "Native ACP"
+              : transport === "custom"
+                ? "Custom ACP"
+                : `Official ACP (${transport})`;
+
+          const left = el("div");
+          left.style.minWidth = "0";
+          left.style.flex = "1";
+          const lbl = el("div", "row-label");
+          lbl.style.display = "flex";
+          lbl.style.alignItems = "center";
+          lbl.style.gap = "8px";
+          lbl.appendChild(el("span", undefined, asText(h.name)));
+          lbl.appendChild(el("span", "badge off", tLabel));
+          left.appendChild(lbl);
+          left.appendChild(el("div", "row-data", pathLine));
+          row.appendChild(left);
+
+          if (isAct) {
+            row.appendChild(el("span", "badge", "Active"));
+          } else {
+            const useBtn = el("button", "btn", "Use");
+            useBtn.type = "button";
+            useBtn.onclick = () => { selectHarnessSafe(hid, false); };
+            row.appendChild(useBtn);
+          }
+          gInst.appendChild(row);
+        }
+      }
+      contentEl!.appendChild(gInst);
+
+      // Group 3: Custom ACP Harness
+      contentEl!.appendChild(el("h3", "sub-heading", "Custom ACP Harness"));
+      const gCust = el("div", "group");
+      const addText = (label: string, val: string, key: string, placeholder: string) => {
+        const r = el("div", "row");
+        r.appendChild(el("div", "row-label", label));
+        const inp = el("input", "ctrl-input") as HTMLInputElement;
+        inp.value = val;
+        inp.placeholder = placeholder;
+        inp.onchange = () => savePatch({ [key]: inp.value.trim() });
+        r.appendChild(inp);
+        gCust.appendChild(r);
+      };
+      addText("Custom ACP Command", asText(c.agent_acp_custom_command), "agent_acp_custom_command", "/usr/local/bin/my-acp");
+      addText("Custom ACP Arguments", asText(c.agent_acp_custom_args), "agent_acp_custom_args", "--acp");
+      contentEl!.appendChild(gCust);
+
+      // Group 4: Other Official ACP Registry harnesses not installed
+      if (missing.length > 0) {
+        const det = el("details", "missing-acps");
+        det.appendChild(el("summary", undefined, `Other Supported Official ACPs (${missing.length})`));
+        const gMiss = el("div", "group");
+        gMiss.style.marginTop = "10px";
+        for (const h of missing) {
+          const row = el("div", "row");
+          const left = el("div");
+          left.appendChild(el("div", "row-label", asText(h.name)));
+          left.appendChild(el("div", "row-data", asText(h.command_display)));
+          row.appendChild(left);
+          row.appendChild(el("span", "badge off", "Not installed"));
+          gMiss.appendChild(row);
+        }
+        det.appendChild(gMiss);
+        contentEl!.appendChild(det);
+      }
+      return;
+    }
+
+    if (section === "keys") {
+      contentEl!.appendChild(el("h2", undefined, "Keyboard Shortcuts"));
+      const g = el("div", "group");
+      const tbl = el("table", "keys-table");
+      for (const [label, keys] of SHORTCUTS) {
+        const tr = el("tr");
+        tr.appendChild(el("td", undefined, label));
+        const tdKeys = el("td");
+        tdKeys.appendChild(el("kbd", undefined, keys));
+        tr.appendChild(tdKeys);
+        tbl.appendChild(tr);
+      }
+      g.appendChild(tbl);
+      contentEl!.appendChild(g);
+    }
+  }
+
+  const unsubs: Array<() => void> = [
+    onEvent<BootstrapState>("state", (next) => {
+      if (disposed || !next || typeof next !== "object") return;
+      boot = next;
+      if (next.acp && typeof next.acp === "object") acp = next.acp;
+      applyTheme(boot.theme);
+      render();
+    }),
+    onEvent<AcpSnapshot>("agent.acp.state", (next) => {
+      if (disposed || !next || typeof next !== "object") return;
+      acp = next;
+      if (section === "agent") render();
+    }),
+    onEvent("theme", (t) => {
+      if (disposed || !t || typeof t !== "object") return;
+      if (boot) {
+        boot.theme = t;
+        applyTheme(t);
+        render();
+      } else {
+        applyTheme(t);
+      }
+    }),
+  ];
+
+  (async () => {
+    try {
+      const b = await invoke<BootstrapState>("app.bootstrap");
+      if (disposed || !b || typeof b !== "object") return;
+      boot = b;
+      applyTheme(boot.theme);
+      if (boot.acp && typeof boot.acp === "object") acp = boot.acp;
+      const initialHash = typeof location !== "undefined" ? asText(location.hash).replace(/^#/, "") : "";
+      if (initialHash) {
+        setSection(initialHash);
+      } else {
         render();
       }
-    });
-  }
-  render();
+    } catch {
+      // ignore RPC failure on bootstrap
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    acpReqSeq++;
+    window.removeEventListener("hashchange", onHashChange);
+    for (const b of navButtons) b.onclick = null;
+    for (const u of unsubs) u();
+  };
 }
 
-document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((b) => {
-  b.onclick = () => setSection(b.dataset.sec || "general");
-});
-
-window.addEventListener("hashchange", () => {
-  const h = location.hash.replace(/^#/, "");
-  if (h) setSection(h);
-});
-
-async function savePatch(patch: Record<string, any>) {
-  await invoke("config.update", patch);
+if (typeof document !== "undefined" && typeof (globalThis as any).Bun === "undefined") {
+  mountSettings();
 }
-
-function makeToggle(on: boolean, onToggle: (next: boolean) => void): HTMLElement {
-  const b = document.createElement("button");
-  b.className = "toggle" + (on ? " on" : "");
-  b.onclick = () => onToggle(!on);
-  return b;
-}
-
-function render() {
-  if (!boot) return;
-  const c = boot.config;
-  const t = boot.theme;
-  contentEl.innerHTML = "";
-
-  if (section === "general") {
-    contentEl.innerHTML = `<h2>General</h2>`;
-    const g = document.createElement("div");
-    g.className = "group";
-
-    // Search engine
-    const rSearch = document.createElement("div");
-    rSearch.className = "row";
-    rSearch.innerHTML = `<div><div class="row-label">Search Engine</div></div>`;
-    const sel = document.createElement("select");
-    sel.className = "ctrl-select";
-    const matched = SEARCH_PRESETS.some((p) => p.url === c.search);
-    for (const p of SEARCH_PRESETS) {
-      const opt = document.createElement("option");
-      opt.value = p.url;
-      opt.textContent = p.label;
-      opt.selected = p.url === c.search;
-      sel.appendChild(opt);
-    }
-    if (!matched) {
-      const opt = document.createElement("option");
-      opt.value = c.search;
-      opt.textContent = "Custom";
-      opt.selected = true;
-      sel.appendChild(opt);
-    }
-    sel.onchange = () => savePatch({ search: sel.value });
-    rSearch.appendChild(sel);
-    g.appendChild(rSearch);
-
-    // Search template
-    const rTmpl = document.createElement("div");
-    rTmpl.className = "row";
-    rTmpl.innerHTML = `<div><div class="row-label">Search URL Template</div></div>`;
-    const inp = document.createElement("input");
-    inp.className = "ctrl-input";
-    inp.value = c.search;
-    inp.onchange = () => savePatch({ search: inp.value.trim() });
-    rTmpl.appendChild(inp);
-    g.appendChild(rTmpl);
-
-    // Sidebar pinned
-    const rPin = document.createElement("div");
-    rPin.className = "row";
-    rPin.innerHTML = `<div><div class="row-label">Pin Sidebar Open</div></div>`;
-    rPin.appendChild(makeToggle(c.sidebar_pinned, (v) => savePatch({ sidebar_pinned: v, sidebar_mode: v ? "full" : "hidden" })));
-    g.appendChild(rPin);
-
-    // Auto-archive hours
-    const rArch = document.createElement("div");
-    rArch.className = "row";
-    rArch.innerHTML = `<div><div class="row-label">Auto-Archive Today's Tabs (Hours)</div><div class="row-data">${c.archive_after_hours === 0 ? "Off" : `${c.archive_after_hours}h`}</div></div>`;
-    const archInp = document.createElement("input");
-    archInp.type = "number";
-    archInp.min = "0";
-    archInp.max = "720";
-    archInp.className = "ctrl-input";
-    archInp.style.minWidth = "110px";
-    archInp.value = String(c.archive_after_hours);
-    archInp.onchange = () => savePatch({ archive_after_hours: Number(archInp.value) || 0 });
-    rArch.appendChild(archInp);
-    g.appendChild(rArch);
-
-    contentEl.appendChild(g);
-    return;
-  }
-
-  if (section === "peek") {
-    contentEl.innerHTML = `<h2>Peek & Browsing</h2>`;
-    const g = document.createElement("div");
-    g.className = "group";
-
-    const addSwitch = (label: string, val: boolean, key: string) => {
-      const r = document.createElement("div");
-      r.className = "row";
-      r.innerHTML = `<div class="row-label">${escapeHtml(label)}</div>`;
-      r.appendChild(makeToggle(val, (v) => savePatch({ [key]: v })));
-      g.appendChild(r);
-    };
-    addSwitch("Link Peek (Shift+Click)", c.peek_enabled, "peek_enabled");
-    addSwitch("External Links from Pinned Tabs Open in Peek", c.peek_external_from_pinned, "peek_external_from_pinned");
-    addSwitch("Link Preview Cards (Shift+Hover)", c.link_preview_cards, "link_preview_cards");
-    addSwitch("Show Extension Icons in Sidebar", c.show_sidebar_extensions, "show_sidebar_extensions");
-    contentEl.appendChild(g);
-    return;
-  }
-
-  if (section === "theme") {
-    contentEl.innerHTML = `<h2>Omarchy Theme</h2>`;
-    const info = document.createElement("div");
-    info.className = "group";
-    info.innerHTML = `
-      <div class="row"><div class="row-label">Active Theme</div><div class="row-data">${escapeHtml(t.name)} (${t.dark ? "dark" : "light"})</div></div>
-      <div class="row"><div class="row-label">Monospace Font</div><div class="row-data">${escapeHtml(t.font)}</div></div>
-      <div class="row"><div class="row-label">Source</div><div class="row-data">${escapeHtml(t.source)}</div></div>
-    `;
-    contentEl.appendChild(info);
-
-    const gridWrap = document.createElement("div");
-    gridWrap.className = "group";
-    const grid = document.createElement("div");
-    grid.className = "palette-grid";
-    for (const [k, hex] of Object.entries(t.colors)) {
-      const card = document.createElement("div");
-      card.className = "swatch-card";
-      card.innerHTML = `
-        <span class="swatch-dot" style="background:${escapeHtml(hex)}"></span>
-        <div><div class="swatch-key">${escapeHtml(k)}</div><div class="swatch-hex">${escapeHtml(hex)}</div></div>
-      `;
-      grid.appendChild(card);
-    }
-    gridWrap.appendChild(grid);
-    contentEl.appendChild(gridWrap);
-    return;
-  }
-
-  if (section === "extensions") {
-    contentEl.innerHTML = `<h2>Chrome Extensions</h2>`;
-    const bar = document.createElement("div");
-    bar.style.cssText = "display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;";
-    const b1 = document.createElement("button");
-    b1.className = "btn primary";
-    b1.textContent = "Toggle Extensions Bar (Ctrl+Shift+E)";
-    b1.onclick = () => invoke("ext.toggleBar", { open: true });
-    const b2 = document.createElement("button");
-    b2.className = "btn";
-    b2.textContent = "Open chrome://extensions";
-    b2.onclick = () => invoke("ext.openManager");
-    const b3 = document.createElement("button");
-    b3.className = "btn";
-    b3.textContent = "Chrome Web Store";
-    b3.onclick = () => invoke("ext.openWebStore");
-    bar.append(b1, b2, b3);
-    contentEl.appendChild(bar);
-
-    const g = document.createElement("div");
-    g.className = "group";
-    const prof = boot.profiles.active_profile || "Default";
-    if (boot.extensions.length === 0) {
-      g.innerHTML = `<div class="row"><div class="row-data">No extensions installed in ${escapeHtml(prof)}</div></div>`;
-    } else {
-      for (const e of boot.extensions) {
-        const row = document.createElement("div");
-        row.className = "ext-row";
-        row.innerHTML = `
-          <div class="ext-ico">${e.has_icon ? `<img src="${escapeHtml(extIconSrc(prof, e.id))}" />` : escapeHtml(e.name[0] || "E")}</div>
-          <div class="ext-info">
-            <div class="ext-name">${escapeHtml(e.name)}</div>
-            <div class="ext-meta">${escapeHtml(e.version || "")}${e.unpacked ? " · unpacked" : ""} · ${escapeHtml(e.id)}</div>
-          </div>
-          <span class="badge ${e.enabled ? "" : "off"}">${e.enabled ? "Enabled" : "Disabled"}</span>
-        `;
-        g.appendChild(row);
-      }
-    }
-    contentEl.appendChild(g);
-    return;
-  }
-
-  if (section === "blocking") {
-    contentEl.innerHTML = `<h2>Blocking & Hidden Elements</h2>`;
-    const g = document.createElement("div");
-    g.className = "group";
-    const r = document.createElement("div");
-    r.className = "row";
-    r.innerHTML = `<div class="row-label">Built-In Ad & Tracker Blocker</div>`;
-    r.appendChild(makeToggle(c.blocker_enabled, (v) => savePatch({ blocker_enabled: v })));
-    g.appendChild(r);
-    contentEl.appendChild(g);
-
-    const hiddenEntries = Object.entries(boot.hidden_all || {});
-    const g2 = document.createElement("div");
-    g2.className = "group";
-    if (hiddenEntries.length === 0) {
-      g2.innerHTML = `<div class="row"><div class="row-data">No hidden elements (press Ctrl+Shift+H on any page to hide an element)</div></div>`;
-    } else {
-      for (const [host, sels] of hiddenEntries) {
-        const row = document.createElement("div");
-        row.className = "row";
-        row.innerHTML = `<div><div class="row-label">${escapeHtml(host)}</div><div class="row-data">${sels.length} hidden rule(s)</div></div>`;
-        const clr = document.createElement("button");
-        clr.className = "btn danger";
-        clr.textContent = "Restore";
-        clr.onclick = () => invoke("tab.clearHidden", { host });
-        row.appendChild(clr);
-        g2.appendChild(row);
-      }
-    }
-    contentEl.appendChild(g2);
-    return;
-  }
-
-  if (section === "agent") {
-    const snap = acp || boot.acp;
-    const harnesses = snap?.harnesses || [];
-    const installed = harnesses.filter((h) => h.installed);
-    const missing = harnesses.filter((h) => !h.installed);
-    const s = snap?.session;
-    const activeId = s?.harness_id || c.agent_acp_harness || installed[0]?.id || "";
-    const activeHarness = installed.find((h) => h.id === activeId) || harnesses.find((h) => h.id === activeId);
-
-    const head = document.createElement("div");
-    head.className = "sec-head";
-    head.innerHTML = `<h2>AI Agent</h2>`;
-    const headBtns = document.createElement("div");
-    headBtns.className = "sec-head-actions";
-    const rescanBtn = document.createElement("button");
-    rescanBtn.className = "btn";
-    rescanBtn.textContent = "Rescan System";
-    rescanBtn.onclick = async () => {
-      const next = await invoke<AcpSnapshot>("agent.acp.list", { refresh: true, autoConnect: false });
-      if (next) { acp = next; render(); }
-    };
-    const openPanelBtn = document.createElement("button");
-    openPanelBtn.className = "btn primary";
-    openPanelBtn.textContent = "Open Agent Panel";
-    openPanelBtn.onclick = () => invoke("agent.toggle", { open: true });
-    headBtns.append(rescanBtn, openPanelBtn);
-    head.appendChild(headBtns);
-    contentEl.appendChild(head);
-
-    // Group 1: Active ACP Harness, Default Model, Default Effort
-    const g = document.createElement("div");
-    g.className = "group";
-
-    // Row: ACP Harness selector
-    const rHarness = document.createElement("div");
-    rHarness.className = "row";
-    const hDataParts: string[] = [];
-    if (activeHarness) hDataParts.push(activeHarness.command_display);
-    if (s?.agent_version) hDataParts.push(`v${s.agent_version}`);
-    rHarness.innerHTML = `
-      <div>
-        <div class="row-label">ACP Harness</div>
-        ${hDataParts.length ? `<div class="row-data">${escapeHtml(hDataParts.join(" · "))}</div>` : ""}
-      </div>
-    `;
-    const hSel = document.createElement("select");
-    hSel.className = "ctrl-select";
-    if (installed.length === 0) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "No ACP installed";
-      hSel.appendChild(opt);
-      hSel.disabled = true;
-    } else {
-      for (const h of installed) {
-        const opt = document.createElement("option");
-        opt.value = h.id;
-        opt.textContent = h.name;
-        opt.selected = h.id === activeId;
-        hSel.appendChild(opt);
-      }
-      hSel.onchange = async () => {
-        const next = await invoke<AcpSnapshot>("agent.acp.selectHarness", { id: hSel.value, force: false });
-        if (next) { acp = next; render(); }
-      };
-    }
-    rHarness.appendChild(hSel);
-    g.appendChild(rHarness);
-
-    // Row: Default Model (populated dynamically from chosen ACP harness)
-    const rModel = document.createElement("div");
-    rModel.className = "row";
-    rModel.innerHTML = `
-      <div>
-        <div class="row-label">Default Model</div>
-        ${s?.current_model ? `<div class="row-data">${escapeHtml(s.current_model)}</div>` : ""}
-      </div>
-    `;
-    if (s?.status === "connecting") {
-      const spin = document.createElement("div");
-      spin.className = "inline-status";
-      spin.innerHTML = `<span class="spinner"></span><span>Connecting...</span>`;
-      rModel.appendChild(spin);
-    } else if (s?.status === "ready" && s.models.length > 0) {
-      const mSel = document.createElement("select");
-      mSel.className = "ctrl-select";
-      for (const m of s.models) {
-        const opt = document.createElement("option");
-        opt.value = m.value;
-        opt.textContent = m.name;
-        opt.selected = m.value === s.current_model;
-        mSel.appendChild(opt);
-      }
-      mSel.onchange = () => {
-        if (acp) acp.session.current_model = mSel.value;
-        invoke("agent.acp.setModel", { model: mSel.value });
-      };
-      rModel.appendChild(mSel);
-    } else {
-      const badge = document.createElement("span");
-      badge.className = "badge off";
-      badge.textContent = s?.status === "auth_required" ? "Sign-in required" : "Unavailable";
-      rModel.appendChild(badge);
-    }
-    g.appendChild(rModel);
-
-    // Row: Default Effort (populated dynamically from chosen ACP harness + model)
-    const rEffort = document.createElement("div");
-    rEffort.className = "row";
-    const effortTitle = s?.effort_label ? `Default ${s.effort_label}` : "Default Effort";
-    rEffort.innerHTML = `
-      <div>
-        <div class="row-label">${escapeHtml(effortTitle)}</div>
-        ${s?.current_effort ? `<div class="row-data">${escapeHtml(s.current_effort)}</div>` : ""}
-      </div>
-    `;
-    if (s?.status === "connecting") {
-      const badge = document.createElement("span");
-      badge.className = "badge off";
-      badge.textContent = "Loading...";
-      rEffort.appendChild(badge);
-    } else if (s?.status === "ready" && s.efforts.length > 0) {
-      if (s.efforts.length <= 6) {
-        const seg = document.createElement("div");
-        seg.className = "seg-group";
-        for (const e of s.efforts) {
-          const btn = document.createElement("button");
-          btn.className = "seg-btn" + (e.value === s.current_effort ? " active" : "");
-          btn.type = "button";
-          btn.textContent = e.name;
-          btn.title = e.description || e.value;
-          btn.onclick = () => {
-            if (acp) acp.session.current_effort = e.value;
-            invoke("agent.acp.setEffort", { effort: e.value });
-            render();
-          };
-          seg.appendChild(btn);
-        }
-        rEffort.appendChild(seg);
-      } else {
-        const eSel = document.createElement("select");
-        eSel.className = "ctrl-select";
-        for (const e of s.efforts) {
-          const opt = document.createElement("option");
-          opt.value = e.value;
-          opt.textContent = e.name;
-          opt.selected = e.value === s.current_effort;
-          eSel.appendChild(opt);
-        }
-        eSel.onchange = () => {
-          if (acp) acp.session.current_effort = eSel.value;
-          invoke("agent.acp.setEffort", { effort: eSel.value });
-        };
-        rEffort.appendChild(eSel);
-      }
-    } else {
-      const badge = document.createElement("span");
-      badge.className = "badge off";
-      badge.textContent = s?.status === "ready" ? "Auto" : "Unavailable";
-      rEffort.appendChild(badge);
-    }
-    g.appendChild(rEffort);
-
-    // Row: Status
-    const rStat = document.createElement("div");
-    rStat.className = "row";
-    const statusText =
-      s?.status === "ready" ? "Connected" :
-      s?.status === "connecting" ? "Connecting" :
-      s?.status === "auth_required" ? "Sign-in required" :
-      s?.status === "error" ? "Error" : "Idle";
-    const statusCls =
-      s?.status === "ready" ? "" :
-      s?.status === "auth_required" ? " warn" :
-      s?.status === "error" ? " err" : " off";
-    const statusDetail = s?.status === "ready"
-      ? [s.agent_name || s.harness_name, s.session_id ? `session ${s.session_id.slice(0, 12)}` : ""].filter(Boolean).join(" · ")
-      : [s?.error, s?.auth_hint].filter(Boolean).join(" | ");
-    rStat.innerHTML = `
-      <div>
-        <div class="row-label">Session Status</div>
-        ${statusDetail ? `<div class="row-data">${escapeHtml(statusDetail)}</div>` : ""}
-      </div>
-    `;
-    const statRight = document.createElement("div");
-    statRight.style.cssText = "display:flex;align-items:center;gap:8px;flex-shrink:0;";
-    const stBadge = document.createElement("span");
-    stBadge.className = `badge${statusCls}`;
-    stBadge.textContent = statusText;
-    statRight.appendChild(stBadge);
-    if (activeId && (s?.status === "auth_required" || s?.status === "error")) {
-      const retry = document.createElement("button");
-      retry.className = "btn";
-      retry.textContent = "Retry";
-      retry.onclick = () => invoke("agent.acp.selectHarness", { id: activeId, force: true });
-      statRight.appendChild(retry);
-    }
-    rStat.appendChild(statRight);
-    g.appendChild(rStat);
-
-    // Row: Max Page Characters
-    const rMax = document.createElement("div");
-    rMax.className = "row";
-    rMax.innerHTML = `<div class="row-label">Max Page Characters</div>`;
-    const maxInp = document.createElement("input");
-    maxInp.className = "ctrl-input";
-    maxInp.type = "number";
-    maxInp.min = "1000";
-    maxInp.max = "100000";
-    maxInp.style.minWidth = "130px";
-    maxInp.value = String(c.agent_max_page_chars);
-    maxInp.onchange = () => savePatch({ agent_max_page_chars: Number(maxInp.value) || 16000 });
-    rMax.appendChild(maxInp);
-    g.appendChild(rMax);
-
-    contentEl.appendChild(g);
-
-    // Group 2: Installed Official ACPs on this system
-    const h3Inst = document.createElement("h3");
-    h3Inst.className = "sub-heading";
-    h3Inst.textContent = `Installed on This System (${installed.length})`;
-    contentEl.appendChild(h3Inst);
-
-    const gInst = document.createElement("div");
-    gInst.className = "group";
-    if (installed.length === 0) {
-      gInst.innerHTML = `<div class="row"><div class="row-data">No official ACP binaries detected on PATH</div></div>`;
-    } else {
-      for (const h of installed) {
-        const isAct = h.id === activeId;
-        const row = document.createElement("div");
-        row.className = "row";
-        const pathLine = `${h.command_display} · ${h.source_path}`;
-        const tLabel = h.transport === "native" ? "Native ACP" : h.transport === "custom" ? "Custom ACP" : `Official ACP (${h.transport})`;
-        row.innerHTML = `
-          <div style="min-width:0;flex:1;">
-            <div class="row-label" style="display:flex;align-items:center;gap:8px;">
-              <span>${escapeHtml(h.name)}</span>
-              <span class="badge off">${escapeHtml(tLabel)}</span>
-            </div>
-            <div class="row-data">${escapeHtml(pathLine)}</div>
-          </div>
-        `;
-        if (isAct) {
-          const b = document.createElement("span");
-          b.className = "badge";
-          b.textContent = "Active";
-          row.appendChild(b);
-        } else {
-          const useBtn = document.createElement("button");
-          useBtn.className = "btn";
-          useBtn.textContent = "Use";
-          useBtn.onclick = async () => {
-            const next = await invoke<AcpSnapshot>("agent.acp.selectHarness", { id: h.id, force: false });
-            if (next) { acp = next; render(); }
-          };
-          row.appendChild(useBtn);
-        }
-        gInst.appendChild(row);
-      }
-    }
-    contentEl.appendChild(gInst);
-
-    // Group 3: Custom ACP Harness
-    const h3Custom = document.createElement("h3");
-    h3Custom.className = "sub-heading";
-    h3Custom.textContent = "Custom ACP Harness";
-    contentEl.appendChild(h3Custom);
-
-    const gCust = document.createElement("div");
-    gCust.className = "group";
-    const addText = (label: string, val: string, key: string, placeholder: string) => {
-      const r = document.createElement("div");
-      r.className = "row";
-      r.innerHTML = `<div class="row-label">${escapeHtml(label)}</div>`;
-      const inp = document.createElement("input");
-      inp.className = "ctrl-input";
-      inp.value = val;
-      inp.placeholder = placeholder;
-      inp.onchange = () => savePatch({ [key]: inp.value.trim() });
-      r.appendChild(inp);
-      gCust.appendChild(r);
-    };
-    addText("Custom ACP Command", c.agent_acp_custom_command || "", "agent_acp_custom_command", "/usr/local/bin/my-acp");
-    addText("Custom ACP Arguments", c.agent_acp_custom_args || "", "agent_acp_custom_args", "--acp");
-    contentEl.appendChild(gCust);
-
-    // Group 4: Other Official ACP Registry harnesses not installed
-    if (missing.length > 0) {
-      const det = document.createElement("details");
-      det.className = "missing-acps";
-      det.innerHTML = `<summary>Other Supported Official ACPs (${missing.length})</summary>`;
-      const gMiss = document.createElement("div");
-      gMiss.className = "group";
-      gMiss.style.marginTop = "10px";
-      for (const h of missing) {
-        const row = document.createElement("div");
-        row.className = "row";
-        row.innerHTML = `
-          <div>
-            <div class="row-label">${escapeHtml(h.name)}</div>
-            <div class="row-data">${escapeHtml(h.command_display)}</div>
-          </div>
-          <span class="badge off">Not installed</span>
-        `;
-        gMiss.appendChild(row);
-      }
-      det.appendChild(gMiss);
-      contentEl.appendChild(det);
-    }
-    return;
-  }
-
-  if (section === "keys") {
-    contentEl.innerHTML = `<h2>Keyboard Shortcuts</h2>`;
-    const g = document.createElement("div");
-    g.className = "group";
-    const tbl = document.createElement("table");
-    tbl.className = "keys-table";
-    for (const [label, keys] of SHORTCUTS) {
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${escapeHtml(label)}</td><td><kbd>${escapeHtml(keys)}</kbd></td>`;
-      tbl.appendChild(tr);
-    }
-    g.appendChild(tbl);
-    contentEl.appendChild(g);
-  }
-}
-
-async function init() {
-  boot = await invoke<BootstrapState>("app.bootstrap");
-  if (boot) {
-    applyTheme(boot.theme);
-    if (boot.acp) acp = boot.acp;
-    const initialHash = location.hash.replace(/^#/, "");
-    if (initialHash) {
-      setSection(initialHash);
-    } else {
-      render();
-    }
-  }
-  onEvent<BootstrapState>("state", (next) => {
-    boot = next;
-    if (next.acp) acp = next.acp;
-    applyTheme(boot.theme);
-    render();
-  });
-  onEvent<AcpSnapshot>("agent.acp.state", (next) => {
-    acp = next;
-    if (section === "agent") render();
-  });
-  onEvent("theme", (t) => {
-    if (boot) { boot.theme = t; applyTheme(t); render(); }
-  });
-}
-
-init();

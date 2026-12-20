@@ -1,59 +1,129 @@
-import { applyTheme, invoke, onEvent } from "../shared/bridge";
-import { Icons } from "../shared/icons";
+import { applyTheme, asText, invoke, onEvent } from "../shared/bridge";
+import { clearChildren, el, setIcon, setIconLabel } from "../shared/dom";
 
-interface PeekState {
-  open: boolean;
-  url: string;
-  title: string;
-  host: string;
-  loading: boolean;
-  can_back: boolean;
-  can_fwd: boolean;
+export interface PeekState {
+  open?: boolean;
+  url?: string;
+  title?: string;
+  host?: string;
+  loading?: boolean;
+  can_back?: boolean;
+  can_fwd?: boolean;
 }
 
-const btnBack = document.getElementById("btn-back") as HTMLButtonElement;
-const btnFwd = document.getElementById("btn-fwd") as HTMLButtonElement;
-const btnReload = document.getElementById("btn-reload") as HTMLButtonElement;
-const btnCopy = document.getElementById("btn-copy") as HTMLButtonElement;
-const btnSplit = document.getElementById("btn-split") as HTMLButtonElement;
-const btnExpand = document.getElementById("btn-expand") as HTMLButtonElement;
-const btnClose = document.getElementById("btn-close") as HTMLButtonElement;
-const titleEl = document.getElementById("title")!;
-const hostEl = document.getElementById("host")!;
+export function mountPeek(): () => void {
+  const btnBack = document.getElementById("btn-back") as HTMLButtonElement | null;
+  const btnFwd = document.getElementById("btn-fwd") as HTMLButtonElement | null;
+  const btnReload = document.getElementById("btn-reload") as HTMLButtonElement | null;
+  const btnCopy = document.getElementById("btn-copy") as HTMLButtonElement | null;
+  const btnSplit = document.getElementById("btn-split") as HTMLButtonElement | null;
+  const btnExpand = document.getElementById("btn-expand") as HTMLButtonElement | null;
+  const btnClose = document.getElementById("btn-close") as HTMLButtonElement | null;
+  const titleEl = document.getElementById("title");
+  const hostEl = document.getElementById("host");
+  if (
+    !btnBack ||
+    !btnFwd ||
+    !btnReload ||
+    !btnCopy ||
+    !btnSplit ||
+    !btnExpand ||
+    !btnClose ||
+    !titleEl ||
+    !hostEl
+  ) {
+    return () => {};
+  }
 
-btnBack.innerHTML = Icons.back(14);
-btnFwd.innerHTML = Icons.forward(14);
-btnReload.innerHTML = Icons.reload(13);
-btnCopy.innerHTML = `${Icons.copy(13)}<span>Copy</span>`;
-btnSplit.innerHTML = `${Icons.split(13)}<span>Split</span>`;
-btnExpand.innerHTML = `${Icons.expand(13)}<span>Open as Tab</span>`;
-btnClose.innerHTML = Icons.close(14);
+  let disposed = false;
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
-btnBack.onclick = () => invoke("peek.back");
-btnFwd.onclick = () => invoke("peek.forward");
-btnReload.onclick = () => invoke("peek.reload");
-btnCopy.onclick = () => {
-  invoke("peek.copyUrl");
-  btnCopy.innerHTML = `${Icons.check(13)}<span>Copied</span>`;
-  setTimeout(() => { btnCopy.innerHTML = `${Icons.copy(13)}<span>Copy</span>`; }, 1100);
-};
-btnSplit.onclick = () => invoke("peek.openInSplit");
-btnExpand.onclick = () => invoke("peek.expandToTab");
-btnClose.onclick = () => invoke("peek.close");
+  function resetCopyButton() {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    setIconLabel(btnCopy!, "copy", 13, "Copy");
+  }
 
-function update(s: PeekState) {
-  titleEl.textContent = s.title || s.host || "Peek";
-  hostEl.textContent = s.host ? `· ${s.host}` : "";
-  btnBack.disabled = !s.can_back;
-  btnFwd.disabled = !s.can_fwd;
-  btnReload.innerHTML = s.loading ? `<span class="spinner"></span>` : Icons.reload(13);
+  setIcon(btnBack, "back", 14);
+  setIcon(btnFwd, "forward", 14);
+  setIcon(btnReload, "reload", 13);
+  setIconLabel(btnCopy, "copy", 13, "Copy");
+  setIconLabel(btnSplit, "split", 13, "Split");
+  setIconLabel(btnExpand, "expand", 13, "Open as Tab");
+  setIcon(btnClose, "close", 14);
+
+  btnBack.onclick = () => { invoke("peek.back").catch(() => {}); };
+  btnFwd.onclick = () => { invoke("peek.forward").catch(() => {}); };
+  btnReload.onclick = () => { invoke("peek.reload").catch(() => {}); };
+  btnCopy.onclick = () => {
+    invoke("peek.copyUrl").catch(() => {});
+    if (copyTimer !== null) clearTimeout(copyTimer);
+    setIconLabel(btnCopy, "check", 13, "Copied");
+    copyTimer = setTimeout(() => {
+      copyTimer = null;
+      if (!disposed) setIconLabel(btnCopy, "copy", 13, "Copy");
+    }, 1100);
+  };
+  btnSplit.onclick = () => { invoke("peek.openInSplit").catch(() => {}); };
+  btnExpand.onclick = () => { invoke("peek.expandToTab").catch(() => {}); };
+  btnClose.onclick = () => { invoke("peek.close").catch(() => {}); };
+
+  function update(s: PeekState | null | undefined) {
+    if (!s || typeof s !== "object") return;
+    const title = asText(s.title);
+    const host = asText(s.host);
+    titleEl!.textContent = title || host || "Peek";
+    hostEl!.textContent = host ? `· ${host}` : "";
+    btnBack!.disabled = !s.can_back;
+    btnFwd!.disabled = !s.can_fwd;
+    if (s.loading) {
+      clearChildren(btnReload!);
+      btnReload!.appendChild(el("span", "spinner"));
+    } else {
+      setIcon(btnReload!, "reload", 13);
+    }
+    if (s.open === false) {
+      resetCopyButton();
+    }
+  }
+
+  const unsubs: Array<() => void> = [
+    onEvent("theme", (t) => {
+      if (!disposed) applyTheme(t);
+    }),
+    onEvent<PeekState>("peek", (s) => {
+      if (!disposed) update(s);
+    }),
+  ];
+
+  (async () => {
+    try {
+      const theme = await invoke("theme.get");
+      if (!disposed && theme) applyTheme(theme);
+    } catch {
+      // ignore RPC failure on bootstrap
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    btnBack.onclick = null;
+    btnFwd.onclick = null;
+    btnReload.onclick = null;
+    btnCopy.onclick = null;
+    btnSplit.onclick = null;
+    btnExpand.onclick = null;
+    btnClose.onclick = null;
+    for (const u of unsubs) u();
+  };
 }
 
-async function init() {
-  const theme = await invoke("theme.get");
-  if (theme) applyTheme(theme);
-  onEvent("theme", (t) => applyTheme(t));
-  onEvent<PeekState>("peek", (s) => update(s));
+if (typeof document !== "undefined" && typeof (globalThis as any).Bun === "undefined") {
+  mountPeek();
 }
-
-init();

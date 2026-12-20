@@ -1,9 +1,42 @@
 #!/usr/bin/env bun
 import { mkdirSync, copyFileSync, existsSync, rmSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 
 const uiDir = dirname(import.meta.path);
-const distDir = join(uiDir, "dist");
+
+function parseOutDir(argv) {
+  let outDir = join(uiDir, "dist");
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--outdir") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        console.error("qi-ui: --outdir requires a non-empty directory path");
+        process.exit(2);
+      }
+      outDir = resolve(next);
+      i++;
+    } else if (arg.startsWith("--outdir=")) {
+      const val = arg.slice("--outdir=".length);
+      if (!val) {
+        console.error("qi-ui: --outdir requires a non-empty directory path");
+        process.exit(2);
+      }
+      outDir = resolve(val);
+    } else {
+      console.error(`qi-ui: unknown argument: ${arg}`);
+      process.exit(2);
+    }
+  }
+  const normalized = resolve(outDir);
+  if (!normalized || normalized === "/" || normalized === resolve(uiDir)) {
+    console.error(`qi-ui: refusing unsafe --outdir target: ${normalized}`);
+    process.exit(2);
+  }
+  return normalized;
+}
+
+const distDir = parseOutDir(process.argv.slice(2));
 
 rmSync(distDir, { recursive: true, force: true });
 mkdirSync(distDir, { recursive: true });

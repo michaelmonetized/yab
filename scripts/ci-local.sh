@@ -23,9 +23,9 @@ unset CDPATH BASH_ENV ENV \
   MISE_DATA_DIR MAKEFLAGS GNUMAKEFLAGS MFLAGS \
   PREFIX NPROC
 
-# Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, QI_*, and OMAWEB_*
+# Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, BUN_*, QI_*, and OMAWEB_*
 # overrides so builds, tests, and secret scans never inherit host state.
-for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!QI_@}" "${!OMAWEB_@}"; do
+for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!BUN_@}" "${!QI_@}" "${!OMAWEB_@}"; do
   unset "$_ci_var"
 done
 unset _ci_var
@@ -40,11 +40,12 @@ Run Qi's headless, OOM-safe, R2 fail-closed local CI verification suite:
   0. Fail-fast gitleaks override preflight & git/upstream-base verification
   1. Shell & WebUI build script syntax checks (bash -n, sh -n, node --check)
   2. WebUI TypeScript bundle build check (bun run omarchy/ui/build.mjs)
-  3. Bounded incremental C++ build (qi-tests then qi; reuses warm omarchy/build,
+  3. Hermetic offline WebUI unit, security & bundle suite (bun test omarchy/ui/tests)
+  4. Bounded incremental C++ build (qi-tests then qi; reuses warm omarchy/build,
      never runs fetch-cef.sh or make install) + ui/dist sync
-  4. Omarchy unit, ELF D-Bus binding, qi.sh crash-recovery, and R2 ci-local suites
-  5. Hermetic headless qi CLI E2E checks (--version, --theme, --list-profiles, --list-acps)
-  6. Fail-closed R2 gitleaks secret scan (all fork history since pinned upstream import,
+  5. Omarchy unit, ELF D-Bus binding, qi.sh crash-recovery, and R2 ci-local suites
+  6. Hermetic headless qi CLI E2E checks (--version, --theme, --list-profiles, --list-acps)
+  7. Fail-closed R2 gitleaks secret scan (all fork history since pinned upstream import,
      staged changes, and O_NOFOLLOW-staged omarchy/+scripts/+working-tree files)
 
 Options:
@@ -374,6 +375,9 @@ mkdir -p -m 700 -- \
   "$CI_WORK/tmp" \
   "$CI_WORK/wt-scan" \
   "$CI_WORK/bun-cache" \
+  "$CI_WORK/bun-home/.config" \
+  "$CI_WORK/bun-home/.local/share" \
+  "$CI_WORK/bun-home/.local/state" \
   "$CI_WORK/e2e-home"
 EMPTY_IGNORE="$CI_WORK/empty.gitleaksignore"
 : > "$EMPTY_IGNORE"
@@ -793,21 +797,111 @@ UI_EXPECTED_FILES=(
   profiles.js
 )
 
-build_webui() {
-  [[ ! -L "$REPO_DIR/omarchy/ui" ]] || die "Refusing symlinked omarchy/ui directory"
-  [[ ! -L "$REPO_DIR/omarchy/ui/dist" ]] || die "Refusing symlinked omarchy/ui/dist directory"
-  BUN_DO_NOT_TRACK=1 XDG_CACHE_HOME="$CI_WORK/bun-cache" \
-    bun run "$REPO_DIR/omarchy/ui/build.mjs"
+run_bun_isolated() {
+  env -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
+    -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY -u WAYLAND_DISPLAY \
+    BUN_DO_NOT_TRACK=1 \
+    HOME="$CI_WORK/bun-home" \
+    XDG_CONFIG_HOME="$CI_WORK/bun-home/.config" \
+    XDG_CACHE_HOME="$CI_WORK/bun-cache" \
+    XDG_DATA_HOME="$CI_WORK/bun-home/.local/share" \
+    XDG_STATE_HOME="$CI_WORK/bun-home/.local/state" \
+    TMPDIR="$CI_WORK/tmp" \
+    bun "$@"
+}
+
+verify_ui_dist_artifacts() {
+  local dist_canon
+  dist_canon="$(validate_dir_py dir "$REPO_DIR/omarchy/ui/dist" "omarchy/ui/dist directory")"
+  [[ "$dist_canon" == "$REPO_DIR/omarchy/ui/dist" ]] \
+    || die "omarchy/ui/dist resolved outside repo root: $dist_canon"
   local f
   for f in "${UI_EXPECTED_FILES[@]}"; do
-    [[ -s "$REPO_DIR/omarchy/ui/dist/$f" && ! -L "$REPO_DIR/omarchy/ui/dist/$f" ]] \
+    [[ -f "$dist_canon/$f" && -s "$dist_canon/$f" && ! -L "$dist_canon/$f" ]] \
       || die "Expected non-empty WebUI bundle artifact missing: omarchy/ui/dist/$f"
   done
+}
+
+build_webui() {
+  local ui_canon
+  ui_canon="$(validate_dir_py dir "$REPO_DIR/omarchy/ui" "omarchy/ui directory")"
+  [[ "$ui_canon" == "$REPO_DIR/omarchy/ui" ]] \
+    || die "omarchy/ui resolved outside repo root: $ui_canon"
+  [[ ! -L "$REPO_DIR/omarchy/ui/dist" ]] || die "Refusing symlinked omarchy/ui/dist directory"
+  run_bun_isolated run "$REPO_DIR/omarchy/ui/build.mjs"
+  verify_ui_dist_artifacts
   printf 'Verified %d WebUI bundle artifacts in omarchy/ui/dist.\n' "${#UI_EXPECTED_FILES[@]}"
 }
 run_stage "WebUI bundle build (omarchy/ui/build.mjs)" build_webui
 
-# Stage 3: Bounded incremental C++ build (never runs fetch-cef.sh or make install)
+# Stage 3: Hermetic offline WebUI unit, security & bundle verification suite
+test_webui() {
+  local ui_canon tests_canon test_count
+  ui_canon="$(validate_dir_py dir "$REPO_DIR/omarchy/ui" "omarchy/ui directory")"
+  [[ "$ui_canon" == "$REPO_DIR/omarchy/ui" ]] \
+    || die "omarchy/ui resolved outside repo root: $ui_canon"
+  tests_canon="$(validate_dir_py dir "$REPO_DIR/omarchy/ui/tests" "omarchy/ui/tests directory")"
+  [[ "$tests_canon" == "$REPO_DIR/omarchy/ui/tests" ]] \
+    || die "omarchy/ui/tests resolved outside repo root: $tests_canon"
+
+  # Fail closed on any symlinked subdir/file or non-regular file inside omarchy/ui/tests
+  # BEFORE executing bun test, and require >= 1 regular *.test.ts file.
+  test_count="$(python3 -I -B - "$tests_canon" <<'PY'
+import os
+import stat
+import sys
+
+root = sys.argv[1]
+root_prefix = root + os.sep
+count = 0
+
+def _on_walk_err(exc):
+    sys.stderr.write(f"ERROR [ci-local]: failed walking omarchy/ui/tests: {exc}\n")
+    sys.exit(1)
+
+for cur, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_on_walk_err):
+    for d in list(dirnames):
+        full = os.path.join(cur, d)
+        st = os.lstat(full)
+        if stat.S_ISLNK(st.st_mode):
+            sys.stderr.write(f"ERROR [ci-local]: refusing symlinked directory in omarchy/ui/tests: {full}\n")
+            sys.exit(1)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(f"ERROR [ci-local]: refusing non-directory entry in omarchy/ui/tests: {full}\n")
+            sys.exit(1)
+        canon = os.path.realpath(full, strict=True)
+        if not canon.startswith(root_prefix):
+            sys.stderr.write(f"ERROR [ci-local]: refusing directory resolving outside omarchy/ui/tests: {full}\n")
+            sys.exit(1)
+    for f in filenames:
+        full = os.path.join(cur, f)
+        st = os.lstat(full)
+        if stat.S_ISLNK(st.st_mode):
+            sys.stderr.write(f"ERROR [ci-local]: refusing symlinked file in omarchy/ui/tests: {full}\n")
+            sys.exit(1)
+        if not stat.S_ISREG(st.st_mode):
+            sys.stderr.write(f"ERROR [ci-local]: refusing non-regular file in omarchy/ui/tests: {full}\n")
+            sys.exit(1)
+        canon = os.path.realpath(full, strict=True)
+        if not canon.startswith(root_prefix):
+            sys.stderr.write(f"ERROR [ci-local]: refusing file resolving outside omarchy/ui/tests: {full}\n")
+            sys.exit(1)
+        if f.endswith(".test.ts"):
+            count += 1
+
+if count == 0:
+    sys.stderr.write("ERROR [ci-local]: no *.test.ts files found in omarchy/ui/tests\n")
+    sys.exit(1)
+sys.stdout.write(str(count))
+PY
+  )"
+  printf 'Running %s offline WebUI test file(s) in %s...\n' "$test_count" "$tests_canon"
+  run_bun_isolated test "$tests_canon"
+  verify_ui_dist_artifacts
+}
+run_stage "WebUI offline tests (bun test omarchy/ui/tests)" test_webui
+
+# Stage 4: Bounded incremental C++ build (never runs fetch-cef.sh or make install)
 build_omarchy_cpp() {
   local omarchy_dir="$REPO_DIR/omarchy"
   local cef_cmake="$omarchy_dir/third_party/cef/cmake/FindCEF.cmake"
@@ -886,14 +980,14 @@ build_omarchy_cpp() {
   cp -a -- "$omarchy_dir/ui/dist" "$build_dir/Release/ui"
   local f
   for f in "${UI_EXPECTED_FILES[@]}"; do
-    [[ -s "$build_dir/Release/ui/$f" && ! -L "$build_dir/Release/ui/$f" ]] \
+    [[ -f "$build_dir/Release/ui/$f" && -s "$build_dir/Release/ui/$f" && ! -L "$build_dir/Release/ui/$f" ]] \
       || die "Synced WebUI bundle artifact missing: $build_dir/Release/ui/$f"
   done
   printf 'Synced omarchy/ui/dist -> omarchy/build/Release/ui (%d verified artifacts).\n' "${#UI_EXPECTED_FILES[@]}"
 }
 run_stage "bounded C++ build (qi-tests -> qi, jobs=$BUILD_JOBS) + UI sync" build_omarchy_cpp
 
-# Stage 4: Omarchy unit, ELF binding, qi.sh crash-recovery, and R2 ci-local suites
+# Stage 5: Omarchy unit, ELF binding, qi.sh crash-recovery, and R2 ci-local suites
 run_omarchy_tests() {
   local release_dir="$REPO_DIR/omarchy/build/Release"
   printf 'Running qi-tests...\n'
@@ -918,7 +1012,7 @@ run_omarchy_tests() {
 }
 run_stage "omarchy unit, ELF binding, qi.sh & R2 ci-local suites" run_omarchy_tests
 
-# Stage 5: Hermetic headless qi CLI E2E checks (zero real HOME/XDG/D-Bus/PATH leakage)
+# Stage 6: Hermetic headless qi CLI E2E checks (zero real HOME/XDG/D-Bus/PATH leakage)
 run_headless_e2e() {
   local qi_bin="$REPO_DIR/omarchy/build/Release/qi"
   local e2e_home="$CI_WORK/e2e-home"
@@ -1016,7 +1110,7 @@ EOF
 }
 run_stage "hermetic headless qi CLI E2E (4 checks)" run_headless_e2e
 
-# Stage 6: Post-build fail-closed R2 gitleaks secret scan
+# Stage 7: Post-build fail-closed R2 gitleaks secret scan
 run_gitleaks_scan() {
   check_no_gitleaks_overrides
   check_git_repo_and_upstream

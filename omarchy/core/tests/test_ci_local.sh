@@ -136,8 +136,22 @@ make_stub_bin() {
   cat > "$bin_dir/bun" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+# Verify strict Bun isolation & BUN_* scrubbing on both `bun run` and `bun test`.
+if [[ "${BUN_DO_NOT_TRACK:-}" != "1" ]]; then
+  printf 'bun-stub: expected BUN_DO_NOT_TRACK=1 (got %q)\n' "${BUN_DO_NOT_TRACK:-}" >&2
+  exit 2
+fi
+if [[ -n "${BUN_TEST_VAR+x}" ]]; then
+  printf 'bun-stub: leaked ambient BUN_TEST_VAR=%s\n' "$BUN_TEST_VAR" >&2
+  exit 2
+fi
+if [[ "${HOME:-}" != */bun-home || "${XDG_CONFIG_HOME:-}" != */bun-home/.config || "${XDG_CACHE_HOME:-}" != */bun-cache || "${TMPDIR:-}" != */tmp ]]; then
+  printf 'bun-stub: missing isolated HOME/XDG/TMPDIR (HOME=%q XDG_CONFIG_HOME=%q XDG_CACHE_HOME=%q TMPDIR=%q)\n' \
+    "${HOME:-}" "${XDG_CONFIG_HOME:-}" "${XDG_CACHE_HOME:-}" "${TMPDIR:-}" >&2
+  exit 2
+fi
 # Simulate `bun run <repo>/omarchy/ui/build.mjs` by populating omarchy/ui/dist artifacts.
-if [[ "${1:-}" == "run" && -n "${2:-}" ]]; then
+if [[ "${1:-}" == "run" && -n "${2:-}" && "${2}" == */omarchy/ui/build.mjs ]]; then
   ui_dir="$(dirname -- "$2")"
   mkdir -p -- "$ui_dir/dist"
   for f in tokens.css sidebar.js palette.js peek.js find.js agent.js newtab.js library.js settings.js profiles.js; do
@@ -145,7 +159,20 @@ if [[ "${1:-}" == "run" && -n "${2:-}" ]]; then
   done
   exit 0
 fi
-exit 0
+# Simulate `bun test <repo>/omarchy/ui/tests` (canonical absolute path only).
+if [[ "${1:-}" == "test" && -n "${2:-}" && "${2}" == /*/omarchy/ui/tests && -d "${2}" ]]; then
+  if [[ -f "${2}/FAIL_NOW" ]]; then
+    printf 'bun-stub: simulated test failure\n' >&2
+    exit 1
+  fi
+  if [[ -f "${2}/DELETE_DIST" ]]; then
+    rm -f -- "$(dirname -- "${2}")/dist/sidebar.js"
+  fi
+  printf 'bun-stub: tested %s\n' "${2}"
+  exit 0
+fi
+printf 'bun-stub: unexpected arguments: %s\n' "$*" >&2
+exit 2
 EOF
   chmod 0755 "$bin_dir/bun"
 
@@ -263,7 +290,7 @@ populate_stub_omarchy() {
   mkdir -p -- \
     "$repo_dir/scripts" \
     "$repo_dir/omarchy/core/tests" \
-    "$repo_dir/omarchy/ui" \
+    "$repo_dir/omarchy/ui/tests" \
     "$repo_dir/omarchy/third_party" \
     "$cef_target/cmake"
 
@@ -278,6 +305,7 @@ populate_stub_omarchy() {
 EOF
   printf 'cmake_minimum_required(VERSION 3.21)\nproject(qi)\n' > "$repo_dir/omarchy/CMakeLists.txt"
   printf 'export default {};\n' > "$repo_dir/omarchy/ui/build.mjs"
+  printf 'export {};\n' > "$repo_dir/omarchy/ui/tests/smoke.test.ts"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$repo_dir/scripts/ci-local.sh"
   # Fail loudly (exit 97) if ci-local.sh ever invokes fetch-cef.sh or install.sh!
   printf '#!/usr/bin/env bash\nexit 97\n' > "$repo_dir/omarchy/fetch-cef.sh"
@@ -316,6 +344,7 @@ init_upstream_fixture() {
     scripts/ci-local.sh \
     omarchy/CMakeLists.txt \
     omarchy/ui/build.mjs \
+    omarchy/ui/tests/smoke.test.ts \
     omarchy/fetch-cef.sh \
     omarchy/install.sh \
     omarchy/qi.sh \
@@ -341,6 +370,7 @@ init_plain_git_fixture() {
     scripts/ci-local.sh \
     omarchy/CMakeLists.txt \
     omarchy/ui/build.mjs \
+    omarchy/ui/tests/smoke.test.ts \
     omarchy/fetch-cef.sh \
     omarchy/install.sh \
     omarchy/qi.sh \
@@ -460,6 +490,8 @@ done
 # Clean full end-to-end fixture (verifies intentional omarchy/third_party/cef symlink passes!)
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_STRICT=1" --
 assert_rc 0 "clean UPSTREAM_BASE-ancestor fixture passes all stages (preserving omarchy/third_party/cef symlink)"
+assert_match "WebUI offline tests" "WebUI offline tests stage ran"
+assert_match "bun-stub: tested .*/omarchy/ui/tests" "bun test ran on canonical omarchy/ui/tests"
 assert_match "ALL STAGES PASSED" "all stages passed banner"
 [[ -d "$FX_TMP" ]] || fail "caller TMPDIR must survive ci-local.sh exit"
 
@@ -570,6 +602,53 @@ mv "$FX_DIR/real-third-party" "$FX_REPO/omarchy/third_party"
 assert_rc 1 "symlinked omarchy/third_party parent directory rejected"
 assert_match "refusing symlink omarchy/third_party directory" "symlink third_party msg"
 
+# Symlinked omarchy/ui/tests directory rejected
+mv "$FX_REPO/omarchy/ui/tests" "$FX_DIR/real-ui-tests"
+ln -s "$FX_DIR/real-ui-tests" "$FX_REPO/omarchy/ui/tests"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/omarchy/ui/tests"
+mv "$FX_DIR/real-ui-tests" "$FX_REPO/omarchy/ui/tests"
+assert_rc 1 "symlinked omarchy/ui/tests directory rejected"
+assert_match "refusing symlink omarchy/ui/tests directory" "symlink ui/tests msg"
+
+# Symlinked test file inside omarchy/ui/tests rejected BEFORE executing bun test
+printf 'export {};\n' > "$FX_DIR/ext-test.test.ts"
+ln -s "$FX_DIR/ext-test.test.ts" "$FX_REPO/omarchy/ui/tests/evil.test.ts"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/omarchy/ui/tests/evil.test.ts" "$FX_DIR/ext-test.test.ts"
+assert_rc 1 "symlinked file inside omarchy/ui/tests rejected"
+assert_match "refusing symlinked file in omarchy/ui/tests" "symlink ui/tests file msg"
+
+# Symlinked subdirectory inside omarchy/ui/tests rejected BEFORE executing bun test
+mkdir -p -- "$FX_DIR/ext-sub"
+ln -s "$FX_DIR/ext-sub" "$FX_REPO/omarchy/ui/tests/sub-link"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/omarchy/ui/tests/sub-link"
+assert_rc 1 "symlinked subdirectory inside omarchy/ui/tests rejected"
+assert_match "refusing symlinked directory in omarchy/ui/tests" "symlink ui/tests dir msg"
+
+# Empty omarchy/ui/tests (zero *.test.ts files) fails closed
+mv "$FX_REPO/omarchy/ui/tests/smoke.test.ts" "$FX_DIR/smoke.test.ts.bak"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+mv "$FX_DIR/smoke.test.ts.bak" "$FX_REPO/omarchy/ui/tests/smoke.test.ts"
+assert_rc 1 "empty omarchy/ui/tests fails closed"
+assert_match "no \\*\\.test\\.ts files found in omarchy/ui/tests" "empty ui/tests msg"
+
+# Failing bun test fails closed BEFORE cmake runs
+rm -rf -- "$FX_REPO/omarchy/build"
+: > "$FX_REPO/omarchy/ui/tests/FAIL_NOW"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/omarchy/ui/tests/FAIL_NOW"
+assert_rc 1 "failing bun test fails closed before cmake"
+[[ ! -e "$FX_REPO/omarchy/build/CMakeCache.txt" ]] || fail "cmake must not run when bun test fails"
+
+# Post-bun-test deleted dist artifact fails closed
+: > "$FX_REPO/omarchy/ui/tests/DELETE_DIST"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/omarchy/ui/tests/DELETE_DIST"
+assert_rc 1 "deleted omarchy/ui/dist artifact after bun test fails closed"
+assert_match "Expected non-empty WebUI bundle artifact missing: omarchy/ui/dist/sidebar\\.js" "missing post-test dist msg"
+
 # Same-repo recursion guard (_YAB_CI_ACTIVE_REPO)
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "_YAB_CI_ACTIVE_REPO=$FX_REPO" --
 assert_rc 1 "same-repo recursion guard fails closed"
@@ -630,7 +709,7 @@ make_fixture_case "gitleaks-e2e" "upstream" 1
 cat > "$FX_REPO/omarchy/core/tests/test_qi_sh.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-for v in QI_TEST_VAR OMAWEB_TEST_VAR DISPLAY WAYLAND_DISPLAY \
+for v in QI_TEST_VAR OMAWEB_TEST_VAR BUN_TEST_VAR DISPLAY WAYLAND_DISPLAY \
   PYTHONPATH PYTHONSTARTUP BASH_ENV ENV CDPATH \
   GIT_DIR GIT_WORK_TREE GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 \
   GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML; do
@@ -673,6 +752,8 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" \
   "TMPDIR=$FX_TMP" \
   "QI_TEST_VAR=leak" \
   "OMAWEB_TEST_VAR=leak" \
+  "BUN_TEST_VAR=leak" \
+  "BUN_DO_NOT_TRACK=0" \
   "DISPLAY=:99" \
   "WAYLAND_DISPLAY=wayland-9" \
   "PYTHONPATH=/bad/py" \

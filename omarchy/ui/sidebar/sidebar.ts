@@ -1,239 +1,307 @@
 import {
   applyTheme,
+  asText,
   BootstrapState,
   displayHost,
-  escapeHtml,
   extIconSrc,
   faviconSrc,
+  firstGraphemeChar,
   FolderItem,
   initialLetter,
   invoke,
+  isSafeHttpUrl,
   onEvent,
+  sanitizeExternalImageUrl,
+  sanitizeNavigableUrl,
   spaceColorHex,
   SpaceItem,
   TabModel,
 } from "../shared/bridge";
-import { Icons } from "../shared/icons";
+import { clearChildren, createSafeIconImg, el, safeClosest } from "../shared/dom";
+import { createSvgIcon } from "../shared/icons";
 
 const COLOR_KEYS = ["accent", "blue", "magenta", "green", "cyan", "yellow", "orange", "red"];
+const MAX_FOLDER_DEPTH = 32;
 
-let state: BootstrapState | null = null;
-let copiedUrl = false;
-let copyTimer: number | null = null;
-let leaveTimer: number | null = null;
-let openMenuEl: HTMLElement | null = null;
-let openPopover: null | { kind: "space"; editId?: string } | { kind: "site" } | { kind: "folder"; spaceId: string; editId?: string } = null;
-let dragTabId: string | null = null;
-let resizing = false;
-
-const appEl = document.getElementById("app")!;
-
-function activeSpace(): SpaceItem | undefined {
-  if (!state) return undefined;
-  return state.workspace.spaces.find((s) => s.id === state!.workspace.active_space_id) || state.workspace.spaces[0];
+interface ContextMenuItem {
+  label?: string;
+  shortcut?: string;
+  danger?: boolean;
+  sep?: boolean;
+  header?: string;
+  onClick?: () => void;
 }
 
-function activeTab(): TabModel | undefined {
-  if (!state) return undefined;
-  return state.workspace.tabs.find((t) => t.id === state!.workspace.active_tab_id);
-}
+export function mountSidebar(): () => void {
+  const appEl = document.getElementById("app");
+  if (!appEl) return () => {};
 
-function closeMenus() {
-  if (openMenuEl) { openMenuEl.remove(); openMenuEl = null; }
-}
+  let disposed = false;
+  let state: BootstrapState | null = null;
+  let copiedUrl = false;
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let leaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let openMenuEl: HTMLElement | null = null;
+  let openPopover:
+    | null
+    | { kind: "space"; editId?: string }
+    | { kind: "site" }
+    | { kind: "folder"; spaceId: string; editId?: string } = null;
+  let dragTabId: string | null = null;
+  let resizing = false;
+  let activeResizeCleanup: (() => void) | null = null;
+  let focusTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverEl: HTMLElement | null = null;
 
-function showContextMenu(x: number, y: number, items: Array<{ label?: string; shortcut?: string; danger?: boolean; sep?: boolean; header?: string; onClick?: () => void }>) {
-  closeMenus();
-  const menu = document.createElement("div");
-  menu.className = "ctx-menu";
-  for (const item of items) {
-    if (item.sep) {
-      const sep = document.createElement("div");
-      sep.className = "ctx-sep";
-      menu.appendChild(sep);
-      continue;
-    }
-    if (item.header) {
-      const h = document.createElement("div");
-      h.className = "ctx-label";
-      h.textContent = item.header;
-      menu.appendChild(h);
-      continue;
-    }
-    const btn = document.createElement("button");
-    btn.className = "ctx-item" + (item.danger ? " danger" : "");
-    btn.innerHTML = `<span>${escapeHtml(item.label || "")}</span>${item.shortcut ? `<kbd>${escapeHtml(item.shortcut)}</kbd>` : ""}`;
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      closeMenus();
-      item.onClick?.();
-    };
-    menu.appendChild(btn);
+  function spacesList(): SpaceItem[] {
+    return Array.isArray(state?.workspace?.spaces)
+      ? state!.workspace.spaces.filter((s) => s && typeof s === "object")
+      : [];
   }
-  document.body.appendChild(menu);
-  const r = menu.getBoundingClientRect();
-  const left = Math.min(window.innerWidth - r.width - 6, Math.max(6, x));
-  const top = Math.min(window.innerHeight - r.height - 6, Math.max(6, y));
-  menu.style.left = `${left}px`;
-  menu.style.top = `${top}px`;
-  openMenuEl = menu;
-}
 
-document.addEventListener("click", () => closeMenus());
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") {
-    closeMenus();
-    if (openPopover) { openPopover = null; render(); }
+  function tabsList(): TabModel[] {
+    return Array.isArray(state?.workspace?.tabs)
+      ? state!.workspace.tabs.filter((t) => t && typeof t === "object")
+      : [];
   }
-});
 
-// Sidebar Peek hover leave grace
-document.addEventListener("mouseenter", () => {
-  if (leaveTimer) { clearTimeout(leaveTimer); leaveTimer = null; }
-});
-document.addEventListener("mouseleave", () => {
-  if (!state || state.sidebar.pinned || !state.sidebar.peeking) return;
-  if (openMenuEl || openPopover || resizing) return;
-  leaveTimer = window.setTimeout(() => {
-    invoke("sidebar.peek", { open: false });
-  }, 190);
-});
+  function foldersList(): FolderItem[] {
+    return Array.isArray(state?.workspace?.folders)
+      ? state!.workspace.folders.filter((f) => f && typeof f === "object")
+      : [];
+  }
 
-function renderFaviconHtml(profile: string, url: string, title: string, iconUrl?: string): string {
-  const src = faviconSrc(profile, url, iconUrl);
-  const letter = escapeHtml(initialLetter(url, title));
-  if (!src) return `<span>${letter}</span>`;
-  return `<img src="${escapeHtml(src)}" onerror="this.replaceWith(document.createTextNode('${letter}'))" />`;
-}
+  function activeSpace(): SpaceItem | undefined {
+    if (!state) return undefined;
+    const spaces = spacesList();
+    return spaces.find((s) => s.id === state!.workspace?.active_space_id) || spaces[0];
+  }
 
-function renderTabRow(tab: TabModel, profile: string): HTMLElement {
-  const isActive = state!.workspace.active_tab_id === tab.id;
-  const isSplit = state!.workspace.split_tab_id === tab.id;
-  const row = document.createElement("div");
-  row.className = "tab-row" +
-    (isActive ? " active" : "") +
-    (isSplit ? " split" : "") +
-    (tab.sleeping && !isActive ? " sleeping" : "");
-  row.draggable = true;
-  row.title = `${tab.title || tab.url}\n${tab.url}`;
+  function activeTab(): TabModel | undefined {
+    if (!state) return undefined;
+    return tabsList().find((t) => t.id === state!.workspace?.active_tab_id);
+  }
 
-  const iconHtml = tab.loading
-    ? `<span class="spinner"></span>`
-    : `<span class="tab-ico">${renderFaviconHtml(profile, tab.url, tab.title, tab.favicon)}</span>`;
+  function closeMenus() {
+    if (openMenuEl) {
+      openMenuEl.remove();
+      openMenuEl = null;
+    }
+  }
 
-  const showReset = tab.pinned && tab.pinned_url && tab.url !== tab.pinned_url;
-
-  row.innerHTML = `
-    ${iconHtml}
-    <span class="tab-title">${escapeHtml(tab.title || displayHost(tab.url) || "New Tab")}</span>
-    <span class="tab-actions">
-      ${tab.muted ? `<button class="tab-act-btn always" data-act="mute" title="Unmute">${Icons.mute(12)}</button>` : ""}
-      ${isSplit ? `<button class="tab-act-btn always" data-act="unsplit" title="Exit Split View">${Icons.split(12)}</button>` : ""}
-      ${showReset ? `<button class="tab-act-btn always" data-act="reset" title="Back to pinned address">${Icons.reset(12)}</button>` : ""}
-      <button class="tab-act-btn" data-act="close" title="${tab.pinned ? "Unload tab" : "Close tab"}">${Icons.close(12)}</button>
-    </span>
-  `;
-
-  row.onclick = (e) => {
-    const btn = (e.target as HTMLElement).closest("[data-act]") as HTMLElement | null;
-    if (btn) {
-      e.stopPropagation();
-      const act = btn.dataset.act;
-      if (act === "close") invoke("tab.close", { id: tab.id });
-      else if (act === "mute") invoke("tab.mute", { id: tab.id });
-      else if (act === "reset") invoke("tab.resetPinned", { id: tab.id });
-      else if (act === "unsplit") invoke("split.close");
+  function syncHoverUrlEl(anchor?: Element | null) {
+    const hoverUrl = asText(state?.hover_url);
+    if (!hoverUrl) {
+      if (hoverEl) {
+        hoverEl.remove();
+        hoverEl = null;
+      }
       return;
     }
-    invoke("tab.select", { id: tab.id });
-  };
-
-  row.onauxclick = (e) => {
-    if (e.button === 1) {
-      e.preventDefault();
-      invoke("tab.close", { id: tab.id });
-    }
-  };
-
-  row.oncontextmenu = (e) => {
-    e.preventDefault();
-    const otherSpaces = state!.workspace.spaces.filter((s) => s.id !== tab.space_id);
-    const items: any[] = [
-      { label: tab.pinned ? "Unpin Tab" : "Pin Tab", shortcut: "Ctrl+D", onClick: () => invoke("tab.pin", { id: tab.id }) },
-      ...(showReset ? [{ label: "Back to Pinned URL", onClick: () => invoke("tab.resetPinned", { id: tab.id }) }] : []),
-      { label: "Add to Favorites", onClick: () => invoke("fav.add", { url: tab.url, title: tab.title, favicon: tab.favicon }) },
-      { label: isSplit ? "Close Split View" : "Open in Split View", shortcut: "Ctrl+Alt+S", onClick: () => invoke("split.toggle", { tab_id: tab.id }) },
-      { label: "Duplicate Tab", onClick: () => invoke("tab.duplicate", { id: tab.id }) },
-      { label: tab.muted ? "Unmute Tab" : "Mute Tab", shortcut: "Ctrl+M", onClick: () => invoke("tab.mute", { id: tab.id }) },
-      { label: "Copy URL", shortcut: "Ctrl+Shift+C", onClick: () => invoke("tab.copyUrl", { url: tab.url }) },
-      { label: "Open in Chrome Host (Extensions)", onClick: () => invoke("tab.openInChromeHost", { id: tab.id }) },
-    ];
-    if (otherSpaces.length > 0) {
-      items.push({ sep: true }, { header: "Move to Space" });
-      for (const sp of otherSpaces) {
-        items.push({
-          label: sp.name,
-          onClick: () => invoke("tab.move", { id: tab.id, space_id: sp.id, folder_id: "", pinned: tab.pinned }),
-        });
+    if (!hoverEl || hoverEl.parentNode !== appEl) {
+      hoverEl = el("div", "hover-url");
+      if (anchor && anchor.parentNode === appEl) {
+        appEl!.insertBefore(hoverEl, anchor);
+      } else {
+        const footer = appEl!.querySelector(".footer");
+        if (footer && footer.parentNode === appEl) appEl!.insertBefore(hoverEl, footer);
+        else appEl!.appendChild(hoverEl);
       }
     }
-    items.push({ sep: true }, { label: tab.pinned ? "Unload Tab" : "Close Tab", shortcut: "Ctrl+W", danger: !tab.pinned, onClick: () => invoke("tab.close", { id: tab.id }) });
-    showContextMenu(e.clientX, e.clientY, items);
+    hoverEl.textContent = hoverUrl;
+  }
+
+  function showContextMenu(x: number, y: number, items: ContextMenuItem[]) {
+    closeMenus();
+    const menu = el("div", "ctx-menu");
+    for (const item of items) {
+      if (item.sep) {
+        menu.appendChild(el("div", "ctx-sep"));
+        continue;
+      }
+      if (item.header) {
+        menu.appendChild(el("div", "ctx-label", asText(item.header)));
+        continue;
+      }
+      const btn = el("button", "ctx-item" + (item.danger ? " danger" : ""));
+      btn.type = "button";
+      btn.appendChild(el("span", undefined, asText(item.label)));
+      if (item.shortcut) btn.appendChild(el("kbd", undefined, asText(item.shortcut)));
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        closeMenus();
+        item.onClick?.();
+      };
+      menu.appendChild(btn);
+    }
+    document.body.appendChild(menu);
+    const r = menu.getBoundingClientRect();
+    const left = Math.max(6, Math.min(x, window.innerWidth - r.width - 6));
+    const top = Math.max(6, Math.min(y, window.innerHeight - r.height - 6));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    openMenuEl = menu;
+  }
+
+  const onDocClick = () => closeMenus();
+  const onDocKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      closeMenus();
+      if (openPopover) {
+        openPopover = null;
+        render();
+      }
+    }
+  };
+  const onDocMouseEnter = () => {
+    if (leaveTimer !== null) {
+      clearTimeout(leaveTimer);
+      leaveTimer = null;
+    }
+  };
+  const onDocMouseLeave = () => {
+    if (!state?.sidebar || state.sidebar.pinned || !state.sidebar.peeking) return;
+    if (openMenuEl || openPopover || resizing) return;
+    if (leaveTimer !== null) clearTimeout(leaveTimer);
+    leaveTimer = setTimeout(() => {
+      leaveTimer = null;
+      if (!disposed) invoke("sidebar.peek", { open: false }).catch(() => {});
+    }, 190);
   };
 
-  row.ondragstart = (e) => {
-    dragTabId = tab.id;
-    row.classList.add("dragging");
-    e.dataTransfer?.setData("text/plain", tab.id);
-  };
-  row.ondragend = () => {
-    dragTabId = null;
-    row.classList.remove("dragging");
-  };
-  row.ondragover = (e) => {
-    if (!dragTabId || dragTabId === tab.id) return;
-    e.preventDefault();
-    row.classList.add("drag-over");
-  };
-  row.ondragleave = () => row.classList.remove("drag-over");
-  row.ondrop = (e) => {
-    e.preventDefault();
-    row.classList.remove("drag-over");
-    if (!dragTabId || dragTabId === tab.id) return;
-    const idx = state!.workspace.tabs.findIndex((t) => t.id === tab.id);
-    invoke("tab.move", { id: dragTabId, space_id: tab.space_id, folder_id: tab.folder_id, pinned: tab.pinned, index: idx });
-  };
+  document.addEventListener("click", onDocClick);
+  document.addEventListener("keydown", onDocKeyDown);
+  document.addEventListener("mouseenter", onDocMouseEnter);
+  document.addEventListener("mouseleave", onDocMouseLeave);
 
-  return row;
-}
+  function addSafeFav(url: unknown, title: unknown, favicon?: unknown) {
+    const safeUrl = sanitizeNavigableUrl(url);
+    if (!safeUrl) return;
+    const safeFav = sanitizeExternalImageUrl(favicon);
+    invoke("fav.add", { url: safeUrl, title: asText(title), favicon: safeFav }).catch(() => {});
+  }
 
-function renderFolderTree(spaceId: string, parentId: string, profile: string): DocumentFragment {
-  const frag = document.createDocumentFragment();
-  const folders = state!.workspace.folders.filter((f) => f.space_id === spaceId && f.parent_id === parentId);
-  for (const folder of folders) {
-    const childTabs = state!.workspace.tabs.filter((t) => t.space_id === spaceId && t.folder_id === folder.id);
-    const childFolders = state!.workspace.folders.filter((f) => f.space_id === spaceId && f.parent_id === folder.id);
+  function renderTabRow(tab: TabModel, profile: string): HTMLElement {
+    const tabId = asText(tab.id);
+    const tabUrl = asText(tab.url);
+    const tabTitle = asText(tab.title);
+    const tabPinnedUrl = asText(tab.pinned_url);
+    const isActive = state!.workspace?.active_tab_id === tabId;
+    const isSplit = state!.workspace?.split_tab_id === tabId;
+    const row = el(
+      "div",
+      "tab-row" +
+        (isActive ? " active" : "") +
+        (isSplit ? " split" : "") +
+        (tab.sleeping && !isActive ? " sleeping" : "")
+    );
+    row.draggable = true;
+    row.title = `${tabTitle || tabUrl}\n${tabUrl}`;
 
-    const row = document.createElement("div");
-    row.className = "folder-row";
-    row.innerHTML = `
-      ${folder.collapsed ? Icons.chevronRight(12) : Icons.chevronDown(12)}
-      ${folder.collapsed ? Icons.folder(14) : Icons.folderOpen(14)}
-      <span class="folder-name">${escapeHtml(folder.name)}</span>
-      <span class="folder-count">${childTabs.length + childFolders.length}</span>
-    `;
-    row.onclick = () => invoke("folder.toggle", { id: folder.id });
+    if (tab.loading) {
+      row.appendChild(el("span", "spinner"));
+    } else {
+      const ico = el("span", "tab-ico");
+      const src = faviconSrc(profile, tabUrl, asText(tab.favicon));
+      const letter = initialLetter(tabUrl, tabTitle);
+      ico.appendChild(createSafeIconImg(src, letter, { wrapPlainSpan: true, errorUsesTextNode: true }));
+      row.appendChild(ico);
+    }
+
+    row.appendChild(el("span", "tab-title", tabTitle || displayHost(tabUrl) || "New Tab"));
+
+    const showReset = Boolean(tab.pinned && tabPinnedUrl && tabUrl !== tabPinnedUrl);
+    const actions = el("span", "tab-actions");
+    const addActBtn = (act: string, title: string, icon: "mute" | "split" | "reset" | "close", always: boolean) => {
+      const b = el("button", "tab-act-btn" + (always ? " always" : ""));
+      b.type = "button";
+      b.dataset.act = act;
+      b.title = title;
+      b.appendChild(createSvgIcon(icon, 12));
+      actions.appendChild(b);
+    };
+    if (tab.muted) addActBtn("mute", "Unmute", "mute", true);
+    if (isSplit) addActBtn("unsplit", "Exit Split View", "split", true);
+    if (showReset) addActBtn("reset", "Back to pinned address", "reset", true);
+    addActBtn("close", tab.pinned ? "Unload tab" : "Close tab", "close", false);
+    row.appendChild(actions);
+
+    row.onclick = (e) => {
+      const btn = safeClosest(e.target, "[data-act]") as HTMLElement | null;
+      if (btn) {
+        e.stopPropagation();
+        const act = btn.dataset.act;
+        if (act === "close") invoke("tab.close", { id: tabId }).catch(() => {});
+        else if (act === "mute") invoke("tab.mute", { id: tabId }).catch(() => {});
+        else if (act === "reset") invoke("tab.resetPinned", { id: tabId }).catch(() => {});
+        else if (act === "unsplit") invoke("split.close").catch(() => {});
+        return;
+      }
+      invoke("tab.select", { id: tabId }).catch(() => {});
+    };
+
+    row.onauxclick = (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        invoke("tab.close", { id: tabId }).catch(() => {});
+      }
+    };
+
     row.oncontextmenu = (e) => {
       e.preventDefault();
-      showContextMenu(e.clientX, e.clientY, [
-        { label: "New Tab in Folder", onClick: () => invoke("tab.create", { url: "qi://ui/newtab.html", pinned: true, folder_id: folder.id, space_id: spaceId }) },
-        { label: "Rename Folder", onClick: () => { openPopover = { kind: "folder", spaceId, editId: folder.id }; render(); } },
+      const otherSpaces = spacesList().filter((s) => s.id !== tab.space_id);
+      const items: ContextMenuItem[] = [
+        { label: tab.pinned ? "Unpin Tab" : "Pin Tab", shortcut: "Ctrl+D", onClick: () => { invoke("tab.pin", { id: tabId }).catch(() => {}); } },
+        ...(showReset
+          ? [{ label: "Back to Pinned URL", onClick: () => { invoke("tab.resetPinned", { id: tabId }).catch(() => {}); } }]
+          : []),
+        { label: "Add to Favorites", onClick: () => addSafeFav(tabUrl, tabTitle, tab.favicon) },
+        {
+          label: isSplit ? "Close Split View" : "Open in Split View",
+          shortcut: "Ctrl+Alt+S",
+          onClick: () => { invoke("split.toggle", { tab_id: tabId }).catch(() => {}); },
+        },
+        { label: "Duplicate Tab", onClick: () => { invoke("tab.duplicate", { id: tabId }).catch(() => {}); } },
+        { label: tab.muted ? "Unmute Tab" : "Mute Tab", shortcut: "Ctrl+M", onClick: () => { invoke("tab.mute", { id: tabId }).catch(() => {}); } },
+        { label: "Copy URL", shortcut: "Ctrl+Shift+C", onClick: () => { invoke("tab.copyUrl", { url: tabUrl }).catch(() => {}); } },
+        { label: "Open in Chrome Host (Extensions)", onClick: () => { invoke("tab.openInChromeHost", { id: tabId }).catch(() => {}); } },
+      ];
+      if (otherSpaces.length > 0) {
+        items.push({ sep: true }, { header: "Move to Space" });
+        for (const sp of otherSpaces) {
+          items.push({
+            label: asText(sp.name),
+            onClick: () => {
+              invoke("tab.move", { id: tabId, space_id: sp.id, folder_id: "", pinned: Boolean(tab.pinned) }).catch(
+                () => {}
+              );
+            },
+          });
+        }
+      }
+      items.push(
         { sep: true },
-        { label: "Delete Folder", danger: true, onClick: () => invoke("folder.delete", { id: folder.id }) },
-      ]);
+        {
+          label: tab.pinned ? "Unload Tab" : "Close Tab",
+          shortcut: "Ctrl+W",
+          danger: !tab.pinned,
+          onClick: () => { invoke("tab.close", { id: tabId }).catch(() => {}); },
+        }
+      );
+      showContextMenu(e.clientX, e.clientY, items);
+    };
+
+    row.ondragstart = (e) => {
+      dragTabId = tabId;
+      row.classList.add("dragging");
+      e.dataTransfer?.setData("text/plain", tabId);
+    };
+    row.ondragend = () => {
+      dragTabId = null;
+      row.classList.remove("dragging");
     };
     row.ondragover = (e) => {
-      if (!dragTabId) return;
+      if (!dragTabId || dragTabId === tabId) return;
       e.preventDefault();
       row.classList.add("drag-over");
     };
@@ -241,529 +309,865 @@ function renderFolderTree(spaceId: string, parentId: string, profile: string): D
     row.ondrop = (e) => {
       e.preventDefault();
       row.classList.remove("drag-over");
-      if (!dragTabId) return;
-      invoke("tab.move", { id: dragTabId, space_id: spaceId, folder_id: folder.id, pinned: true });
+      if (!dragTabId || dragTabId === tabId) return;
+      const idx = tabsList().findIndex((t) => t.id === tabId);
+      invoke("tab.move", {
+        id: dragTabId,
+        space_id: tab.space_id,
+        folder_id: tab.folder_id,
+        pinned: Boolean(tab.pinned),
+        index: idx,
+      }).catch(() => {});
     };
-    frag.appendChild(row);
 
-    if (!folder.collapsed) {
-      const box = document.createElement("div");
-      box.className = "folder-children";
-      box.appendChild(renderFolderTree(spaceId, folder.id, profile));
-      for (const tab of childTabs) box.appendChild(renderTabRow(tab, profile));
-      frag.appendChild(box);
-    }
-  }
-  return frag;
-}
-
-function renderPopover(): HTMLElement | null {
-  if (!openPopover || !state) return null;
-  const pop = document.createElement("div");
-  pop.className = "popover";
-
-  if (openPopover.kind === "site") {
-    pop.style.top = "86px";
-    const s = state.site;
-    pop.innerHTML = `
-      <div class="pop-title">
-        <span>${escapeHtml(s.host || "This Page")}</span>
-        <button class="icon-btn" id="pop-close">${Icons.close(13)}</button>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
-        <span>Ad & Tracker Blocking</span>
-        <button class="btn-ghost" id="pop-block">${s.allowed ? "Paused on Site" : `Active (${s.blocked})`}</button>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
-        <span>Hidden Elements (${s.hidden_count})</span>
-        <div style="display:flex;gap:4px;">
-          <button class="btn-ghost" id="pop-zap">Hide Element</button>
-          ${s.hidden_count > 0 ? `<button class="btn-ghost" id="pop-clear-hidden">Restore</button>` : ""}
-        </div>
-      </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button class="btn-ghost" id="pop-reader">${Icons.book(13)}&nbsp;Reader</button>
-        <button class="btn-ghost" id="pop-devtools">DevTools</button>
-      </div>
-    `;
-    pop.querySelector("#pop-close")!.addEventListener("click", () => { openPopover = null; render(); });
-    pop.querySelector("#pop-block")!.addEventListener("click", () => { invoke("blocker.toggleSite", { host: s.host }); });
-    pop.querySelector("#pop-zap")!.addEventListener("click", () => { openPopover = null; render(); invoke("tab.startZap"); });
-    pop.querySelector("#pop-clear-hidden")?.addEventListener("click", () => { invoke("tab.clearHidden", { host: s.host }); });
-    pop.querySelector("#pop-reader")!.addEventListener("click", () => { openPopover = null; render(); invoke("tab.toggleReader"); });
-    pop.querySelector("#pop-devtools")!.addEventListener("click", () => { openPopover = null; render(); invoke("tab.devtools"); });
-    return pop;
+    return row;
   }
 
-  if (openPopover.kind === "folder") {
-    pop.style.top = "140px";
-    const edit = openPopover.editId ? state.workspace.folders.find((f) => f.id === openPopover!.editId) : null;
-    pop.innerHTML = `
-      <div class="pop-title"><span>${edit ? "Rename Folder" : "New Folder"}</span></div>
-      <input class="pop-input" id="fld-name" placeholder="Folder name" value="${escapeHtml(edit?.name || "")}" />
-      <div class="pop-actions">
-        <button class="btn-ghost" id="pop-cancel">Cancel</button>
-        <button class="btn-primary" id="pop-save">${edit ? "Save" : "Create"}</button>
-      </div>
-    `;
-    const inp = pop.querySelector("#fld-name") as HTMLInputElement;
-    const submit = () => {
-      const name = inp.value.trim();
-      if (!name) return;
-      if (edit) invoke("folder.rename", { id: edit.id, name });
-      else invoke("folder.create", { space_id: (openPopover as any).spaceId, name });
-      openPopover = null;
-      render();
-    };
-    pop.querySelector("#pop-cancel")!.addEventListener("click", () => { openPopover = null; render(); });
-    pop.querySelector("#pop-save")!.addEventListener("click", submit);
-    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
-    setTimeout(() => inp.focus(), 0);
-    return pop;
-  }
+  function renderFolderTree(
+    spaceId: string,
+    parentId: string,
+    profile: string,
+    visited: Set<string>,
+    depth: number
+  ): DocumentFragment {
+    const frag = document.createDocumentFragment();
+    if (depth > MAX_FOLDER_DEPTH) return frag;
+    const allFolders = foldersList();
+    const allTabs = tabsList();
+    const folders = allFolders.filter(
+      (f) => f.id && asText(f.space_id) === spaceId && asText(f.parent_id) === parentId
+    );
+    for (const folder of folders) {
+      const folderId = asText(folder.id);
+      if (!folderId || visited.has(folderId)) continue;
+      visited.add(folderId);
 
-  if (openPopover.kind === "space") {
-    pop.style.bottom = "52px";
-    const edit = openPopover.editId ? state.workspace.spaces.find((s) => s.id === openPopover!.editId) : null;
-    let chosenColor = edit?.color_key || COLOR_KEYS[state.workspace.spaces.length % COLOR_KEYS.length];
-    const activeRoot = state.profiles.roots.find((r) => r.active) || state.profiles.roots[0];
-    const profList = activeRoot?.profiles || [{ dir: "Default", name: "Default" }];
-    const currentProf = edit?.profile || state.profiles.active_profile || "Default";
+      const childTabs = allTabs.filter((t) => asText(t.space_id) === spaceId && asText(t.folder_id) === folderId);
+      const childFolders = allFolders.filter(
+        (f) => f.id && asText(f.space_id) === spaceId && asText(f.parent_id) === folderId
+      );
 
-    pop.innerHTML = `
-      <div class="pop-title"><span>${edit ? "Edit Space" : "New Space"}</span></div>
-      <input class="pop-input" id="sp-name" placeholder="Space name (Work, Personal...)" value="${escapeHtml(edit?.name || "")}" />
-      <input class="pop-input" id="sp-icon" placeholder="Icon or emoji (optional)" value="${escapeHtml(edit?.icon || "")}" maxlength="4" />
-      <div class="swatch-row" id="sp-swatches"></div>
-      <select class="pop-select" id="sp-prof">
-        ${profList.map((p) => `<option value="${escapeHtml(p.dir)}" ${p.dir === currentProf ? "selected" : ""}>Profile: ${escapeHtml(p.name)} (${escapeHtml(p.dir)})</option>`).join("")}
-      </select>
-      <div class="pop-actions">
-        ${edit && state.workspace.spaces.length > 1 ? `<button class="btn-ghost" style="margin-right:auto;color:var(--red)" id="pop-del">Delete</button>` : ""}
-        <button class="btn-ghost" id="pop-cancel">Cancel</button>
-        <button class="btn-primary" id="pop-save">${edit ? "Save" : "Create"}</button>
-      </div>
-    `;
+      const row = el("div", "folder-row");
+      row.appendChild(createSvgIcon(folder.collapsed ? "chevronRight" : "chevronDown", 12));
+      row.appendChild(createSvgIcon(folder.collapsed ? "folder" : "folderOpen", 14));
+      row.appendChild(el("span", "folder-name", asText(folder.name)));
+      row.appendChild(el("span", "folder-count", String(childTabs.length + childFolders.length)));
 
-    const swRow = pop.querySelector("#sp-swatches")!;
-    const drawSwatches = () => {
-      swRow.innerHTML = "";
-      for (const ck of COLOR_KEYS) {
-        const b = document.createElement("button");
-        b.className = "swatch" + (ck === chosenColor ? " selected" : "");
-        b.style.background = spaceColorHex(state!.theme, ck);
-        b.title = ck;
-        b.onclick = () => { chosenColor = ck; drawSwatches(); };
-        swRow.appendChild(b);
-      }
-    };
-    drawSwatches();
-
-    const nameInp = pop.querySelector("#sp-name") as HTMLInputElement;
-    const iconInp = pop.querySelector("#sp-icon") as HTMLInputElement;
-    const profSel = pop.querySelector("#sp-prof") as HTMLSelectElement;
-    const submit = () => {
-      const name = nameInp.value.trim() || "Space";
-      const icon = iconInp.value.trim() || name[0].toUpperCase();
-      if (edit) {
-        invoke("space.update", { id: edit.id, name, icon, color_key: chosenColor, profile: profSel.value });
-      } else {
-        invoke("space.create", { name, icon, color_key: chosenColor, profile: profSel.value });
-      }
-      openPopover = null;
-      render();
-    };
-    pop.querySelector("#pop-cancel")!.addEventListener("click", () => { openPopover = null; render(); });
-    pop.querySelector("#pop-save")!.addEventListener("click", submit);
-    pop.querySelector("#pop-del")?.addEventListener("click", () => {
-      if (edit) invoke("space.delete", { id: edit.id });
-      openPopover = null;
-      render();
-    });
-    nameInp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
-    setTimeout(() => nameInp.focus(), 0);
-    return pop;
-  }
-
-  return null;
-}
-
-function render() {
-  if (!state) return;
-  const sp = activeSpace();
-  const tab = activeTab();
-  const profile = sp?.profile || state.profiles.active_profile || "Default";
-  const isIcons = state.sidebar.mode === "icons" && !state.sidebar.peeking;
-  const isFloating = !state.sidebar.pinned && state.sidebar.peeking;
-
-  applyTheme(state.theme, sp?.color_key);
-
-  appEl.className = "sidebar" + (isIcons ? " icons-mode" : "") + (isFloating ? " floating" : "");
-  appEl.innerHTML = "";
-
-  // 1. Top Nav Row
-  const topNav = document.createElement("div");
-  topNav.className = "top-nav";
-  topNav.innerHTML = `
-    <div class="top-nav-group">
-      <button class="icon-btn ${state.sidebar.pinned ? "active" : ""}" id="btn-pin-side" title="${state.sidebar.pinned ? "Unpin sidebar (Ctrl+S)" : "Pin sidebar (Ctrl+S)"}">${Icons.sidebar(15)}</button>
-    </div>
-    <div class="top-nav-group top-nav-nav">
-      <button class="icon-btn" id="btn-back" ${tab?.can_back ? "" : "disabled"} title="Back (Alt+Left)">${Icons.back(15)}</button>
-      <button class="icon-btn" id="btn-fwd" ${tab?.can_fwd ? "" : "disabled"} title="Forward (Alt+Right)">${Icons.forward(15)}</button>
-      <button class="icon-btn" id="btn-reload" title="${tab?.loading ? "Stop" : "Reload (Ctrl+R)"}">${tab?.loading ? Icons.close(14) : Icons.reload(14)}</button>
-    </div>
-  `;
-  topNav.querySelector("#btn-pin-side")!.addEventListener("click", () => invoke("sidebar.togglePin"));
-  topNav.querySelector("#btn-back")!.addEventListener("click", () => invoke("tab.back"));
-  topNav.querySelector("#btn-fwd")!.addEventListener("click", () => invoke("tab.forward"));
-  topNav.querySelector("#btn-reload")!.addEventListener("click", () => invoke(tab?.loading ? "tab.stop" : "tab.reload"));
-  appEl.appendChild(topNav);
-
-  // 2. Quiet URL Pill
-  const urlWrap = document.createElement("div");
-  urlWrap.className = "url-wrap";
-  const hostText = tab ? displayHost(tab.url) : "Search or enter URL";
-  urlWrap.innerHTML = `
-    <div class="url-pill" id="url-pill" title="${escapeHtml(tab?.url || "")}">
-      <span class="url-host">${escapeHtml(hostText)}</span>
-      <div class="url-pill-actions">
-        <button class="pill-btn" id="btn-copy" title="Copy URL (Ctrl+Shift+C)">${copiedUrl ? Icons.check(13) : Icons.copy(13)}</button>
-        <button class="pill-btn ${state.site.blocked > 0 && !state.site.allowed ? "active" : ""}" id="btn-site" title="Site controls">
-          ${Icons.shield(13)}
-          ${state.site.blocked > 0 && !state.site.allowed ? `<span class="pill-badge">${state.site.blocked > 99 ? "99" : state.site.blocked}</span>` : ""}
-        </button>
-        <button class="pill-btn ${state.ext_bar_open ? "active" : ""}" id="btn-ext" title="Chrome Extensions Bar (Ctrl+Shift+E)">${Icons.puzzle(13)}</button>
-      </div>
-    </div>
-  `;
-  urlWrap.querySelector("#url-pill")!.addEventListener("click", (e) => {
-    if ((e.target as HTMLElement).closest("button")) return;
-    invoke("palette.open", { mode: "url" });
-  });
-  urlWrap.querySelector("#btn-copy")!.addEventListener("click", (e) => {
-    e.stopPropagation();
-    invoke("tab.copyUrl");
-    copiedUrl = true;
-    render();
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = window.setTimeout(() => { copiedUrl = false; render(); }, 1200);
-  });
-  urlWrap.querySelector("#btn-site")!.addEventListener("click", (e) => {
-    e.stopPropagation();
-    openPopover = openPopover?.kind === "site" ? null : { kind: "site" };
-    render();
-  });
-  urlWrap.querySelector("#btn-ext")!.addEventListener("click", (e) => {
-    e.stopPropagation();
-    invoke("ext.toggleBar");
-  });
-  appEl.appendChild(urlWrap);
-
-  // 3. Snapshot notice (when Chromium is also open)
-  if (state.profiles.snapshot) {
-    const snap = document.createElement("div");
-    snap.className = "snapshot-bar";
-    snap.title = state.profiles.snapshot_reason;
-    snap.innerHTML = `<span>Snapshot · ${escapeHtml(state.profiles.active_root_label)} open</span>`;
-    appEl.appendChild(snap);
-  }
-
-  // 4. Compact Chrome Extensions strip (real icons from active Chrome profile!)
-  const enabledExts = state.extensions.filter((e) => e.enabled);
-  if (state.config.show_sidebar_extensions && enabledExts.length > 0) {
-    const strip = document.createElement("div");
-    strip.className = "ext-strip";
-    for (const ext of enabledExts.slice(0, 8)) {
-      const btn = document.createElement("button");
-      btn.className = "ext-chip" + (state.ext_bar_open ? " open" : "");
-      btn.title = `${ext.name}: click to open Chrome extensions bar`;
-      btn.innerHTML = ext.has_icon
-        ? `<img src="${escapeHtml(extIconSrc(profile, ext.id))}" alt="" />`
-        : `<span class="ext-chip-fallback">${escapeHtml(ext.name[0]?.toUpperCase() || "E")}</span>`;
-      btn.onclick = () => invoke("ext.toggleBar", { open: true });
-      btn.oncontextmenu = (e) => {
+      row.onclick = () => { invoke("folder.toggle", { id: folderId }).catch(() => {}); };
+      row.oncontextmenu = (e) => {
         e.preventDefault();
         showContextMenu(e.clientX, e.clientY, [
-          { header: ext.name },
-          { label: "Show Extensions Toolbar", shortcut: "Ctrl+Shift+E", onClick: () => invoke("ext.toggleBar", { open: true }) },
-          { label: "Manage Extensions", shortcut: "Ctrl+Shift+X", onClick: () => invoke("ext.openManager") },
-          { label: "Chrome Web Store", onClick: () => invoke("ext.openWebStore") },
-        ]);
-      };
-      strip.appendChild(btn);
-    }
-    appEl.appendChild(strip);
-  }
-
-  // 5. Favorites Grid (Arc Essentials)
-  const favGrid = document.createElement("div");
-  favGrid.className = "fav-grid";
-  favGrid.ondragover = (e) => {
-    if (!dragTabId) return;
-    e.preventDefault();
-    favGrid.classList.add("drag-over");
-  };
-  favGrid.ondragleave = () => favGrid.classList.remove("drag-over");
-  favGrid.ondrop = (e) => {
-    e.preventDefault();
-    favGrid.classList.remove("drag-over");
-    if (!dragTabId) return;
-    const dragged = state!.workspace.tabs.find((t) => t.id === dragTabId);
-    if (dragged) invoke("fav.add", { url: dragged.url, title: dragged.title, favicon: dragged.favicon });
-  };
-  if (state.workspace.favorites.length > 0) {
-    for (const fav of state.workspace.favorites) {
-      const tile = document.createElement("button");
-      const isCur = tab && tab.url === fav.url;
-      tile.className = "fav-tile" + (isCur ? " active" : "");
-      tile.title = `${fav.title}\n${fav.url}`;
-      const src = faviconSrc(profile, fav.url, fav.favicon);
-      const letter = escapeHtml(initialLetter(fav.url, fav.title));
-      tile.innerHTML = src
-        ? `<img src="${escapeHtml(src)}" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'fav-letter',textContent:'${letter}'}))" />`
-        : `<span class="fav-letter">${letter}</span>`;
-      tile.onclick = () => invoke("fav.open", { url: fav.url });
-      tile.oncontextmenu = (e) => {
-        e.preventDefault();
-        showContextMenu(e.clientX, e.clientY, [
-          { label: "Open in Peek", onClick: () => invoke("peek.open", { url: fav.url }) },
-          { label: "Copy URL", onClick: () => invoke("tab.copyUrl", { url: fav.url }) },
+          {
+            label: "New Tab in Folder",
+            onClick: () => {
+              invoke("tab.create", {
+                url: "qi://ui/newtab.html",
+                pinned: true,
+                folder_id: folderId,
+                space_id: spaceId,
+              }).catch(() => {});
+            },
+          },
+          {
+            label: "Rename Folder",
+            onClick: () => {
+              openPopover = { kind: "folder", spaceId, editId: folderId };
+              render();
+            },
+          },
           { sep: true },
-          { label: "Remove Favorite", danger: true, onClick: () => invoke("fav.remove", { id: fav.id }) },
+          {
+            label: "Delete Folder",
+            danger: true,
+            onClick: () => { invoke("folder.delete", { id: folderId }).catch(() => {}); },
+          },
         ]);
       };
-      favGrid.appendChild(tile);
+      row.ondragover = (e) => {
+        if (!dragTabId) return;
+        e.preventDefault();
+        row.classList.add("drag-over");
+      };
+      row.ondragleave = () => row.classList.remove("drag-over");
+      row.ondrop = (e) => {
+        e.preventDefault();
+        row.classList.remove("drag-over");
+        if (!dragTabId) return;
+        invoke("tab.move", { id: dragTabId, space_id: spaceId, folder_id: folderId, pinned: true }).catch(() => {});
+      };
+      frag.appendChild(row);
+
+      if (!folder.collapsed) {
+        const box = el("div", "folder-children");
+        box.appendChild(renderFolderTree(spaceId, folderId, profile, visited, depth + 1));
+        for (const tab of childTabs) box.appendChild(renderTabRow(tab, profile));
+        frag.appendChild(box);
+      }
     }
-    appEl.appendChild(favGrid);
+    return frag;
   }
 
-  // 6. Active Space Header
-  if (sp) {
-    const sh = document.createElement("div");
-    sh.className = "space-header";
-    const profObj = state.profiles.roots
-      .find((r) => r.active)
-      ?.profiles.find((p) => p.dir === sp.profile);
-    sh.innerHTML = `
-      <div class="space-title">
-        <span class="space-dot"></span>
-        <span class="space-name">${escapeHtml(sp.name)}</span>
-        <span class="space-profile-tag">${escapeHtml(profObj?.name || sp.profile)}</span>
-      </div>
-      <button class="icon-btn" id="btn-sp-menu" title="Space options">${Icons.dots(14)}</button>
-    `;
-    sh.querySelector("#btn-sp-menu")!.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-      showContextMenu(r.left - 140, r.bottom + 4, [
-        { label: "New Folder", onClick: () => { openPopover = { kind: "folder", spaceId: sp.id }; render(); } },
-        { label: "Edit Space & Profile", onClick: () => { openPopover = { kind: "space", editId: sp.id }; render(); } },
-        { label: "New Space", onClick: () => { openPopover = { kind: "space" }; render(); } },
-        { sep: true },
-        { label: "Bookmark Current Tab to Favorites", onClick: () => invoke("fav.add") },
-        { label: "Clear Today's Tabs", onClick: () => invoke("tab.clearToday", { space_id: sp.id }) },
-      ]);
+  function scheduleFocus(inp: HTMLInputElement) {
+    if (focusTimer !== null) clearTimeout(focusTimer);
+    focusTimer = setTimeout(() => {
+      focusTimer = null;
+      if (!disposed) inp.focus();
+    }, 0);
+  }
+
+  function renderPopover(): HTMLElement | null {
+    if (!openPopover || !state) return null;
+    const pop = el("div", "popover");
+
+    if (openPopover.kind === "site") {
+      pop.style.top = "86px";
+      const s = state.site && typeof state.site === "object"
+        ? state.site
+        : { host: "", blocked: 0, allowed: false, hidden_count: 0 };
+      const host = asText(s.host);
+      const blocked = typeof s.blocked === "number" && Number.isFinite(s.blocked) ? s.blocked : 0;
+      const hiddenCount = typeof s.hidden_count === "number" && Number.isFinite(s.hidden_count) ? s.hidden_count : 0;
+
+      const titleRow = el("div", "pop-title");
+      titleRow.appendChild(el("span", undefined, host || "This Page"));
+      const closeBtn = el("button", "icon-btn");
+      closeBtn.type = "button";
+      closeBtn.id = "pop-close";
+      closeBtn.appendChild(createSvgIcon("close", 13));
+      closeBtn.addEventListener("click", () => { openPopover = null; render(); });
+      titleRow.appendChild(closeBtn);
+      pop.appendChild(titleRow);
+
+      const blockRow = el("div");
+      blockRow.style.display = "flex";
+      blockRow.style.justifyContent = "space-between";
+      blockRow.style.alignItems = "center";
+      blockRow.style.fontSize = "12px";
+      blockRow.appendChild(el("span", undefined, "Ad & Tracker Blocking"));
+      const blockBtn = el("button", "btn-ghost", s.allowed ? "Paused on Site" : `Active (${blocked})`);
+      blockBtn.type = "button";
+      blockBtn.id = "pop-block";
+      blockBtn.addEventListener("click", () => { invoke("blocker.toggleSite", { host }).catch(() => {}); });
+      blockRow.appendChild(blockBtn);
+      pop.appendChild(blockRow);
+
+      const hiddenRow = el("div");
+      hiddenRow.style.display = "flex";
+      hiddenRow.style.justifyContent = "space-between";
+      hiddenRow.style.alignItems = "center";
+      hiddenRow.style.fontSize = "12px";
+      hiddenRow.appendChild(el("span", undefined, `Hidden Elements (${hiddenCount})`));
+      const hiddenBtns = el("div");
+      hiddenBtns.style.display = "flex";
+      hiddenBtns.style.gap = "4px";
+      const zapBtn = el("button", "btn-ghost", "Hide Element");
+      zapBtn.type = "button";
+      zapBtn.id = "pop-zap";
+      zapBtn.addEventListener("click", () => {
+        openPopover = null;
+        render();
+        invoke("tab.startZap").catch(() => {});
+      });
+      hiddenBtns.appendChild(zapBtn);
+      if (hiddenCount > 0) {
+        const clearBtn = el("button", "btn-ghost", "Restore");
+        clearBtn.type = "button";
+        clearBtn.id = "pop-clear-hidden";
+        clearBtn.addEventListener("click", () => { invoke("tab.clearHidden", { host }).catch(() => {}); });
+        hiddenBtns.appendChild(clearBtn);
+      }
+      hiddenRow.appendChild(hiddenBtns);
+      pop.appendChild(hiddenRow);
+
+      const extraRow = el("div");
+      extraRow.style.display = "flex";
+      extraRow.style.gap = "6px";
+      extraRow.style.flexWrap = "wrap";
+      const readerBtn = el("button", "btn-ghost");
+      readerBtn.type = "button";
+      readerBtn.id = "pop-reader";
+      readerBtn.appendChild(createSvgIcon("book", 13));
+      readerBtn.appendChild(document.createTextNode("\u00A0Reader"));
+      readerBtn.addEventListener("click", () => {
+        openPopover = null;
+        render();
+        invoke("tab.toggleReader").catch(() => {});
+      });
+      const devBtn = el("button", "btn-ghost", "DevTools");
+      devBtn.type = "button";
+      devBtn.id = "pop-devtools";
+      devBtn.addEventListener("click", () => {
+        openPopover = null;
+        render();
+        invoke("tab.devtools").catch(() => {});
+      });
+      extraRow.append(readerBtn, devBtn);
+      pop.appendChild(extraRow);
+      return pop;
+    }
+
+    if (openPopover.kind === "folder") {
+      const folderPop = openPopover;
+      pop.style.top = "140px";
+      const edit = folderPop.editId ? foldersList().find((f) => f.id === folderPop.editId) : null;
+
+      const titleRow = el("div", "pop-title");
+      titleRow.appendChild(el("span", undefined, edit ? "Rename Folder" : "New Folder"));
+      pop.appendChild(titleRow);
+
+      const inp = el("input", "pop-input") as HTMLInputElement;
+      inp.id = "fld-name";
+      inp.placeholder = "Folder name";
+      inp.value = asText(edit?.name);
+      pop.appendChild(inp);
+
+      const actions = el("div", "pop-actions");
+      const cancelBtn = el("button", "btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.id = "pop-cancel";
+      const saveBtn = el("button", "btn-primary", edit ? "Save" : "Create");
+      saveBtn.type = "button";
+      saveBtn.id = "pop-save";
+      actions.append(cancelBtn, saveBtn);
+      pop.appendChild(actions);
+
+      const submit = () => {
+        const name = inp.value.trim();
+        if (!name) return;
+        if (edit) invoke("folder.rename", { id: edit.id, name }).catch(() => {});
+        else invoke("folder.create", { space_id: folderPop.spaceId, name }).catch(() => {});
+        openPopover = null;
+        render();
+      };
+      cancelBtn.addEventListener("click", () => { openPopover = null; render(); });
+      saveBtn.addEventListener("click", submit);
+      inp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+      scheduleFocus(inp);
+      return pop;
+    }
+
+    if (openPopover.kind === "space") {
+      const spacePop = openPopover;
+      pop.style.bottom = "52px";
+      const spaces = spacesList();
+      const edit = spacePop.editId ? spaces.find((s) => s.id === spacePop.editId) : null;
+      let chosenColor = asText(edit?.color_key) || COLOR_KEYS[spaces.length % COLOR_KEYS.length];
+      const roots = Array.isArray(state.profiles?.roots) ? state.profiles.roots : [];
+      const activeRoot = roots.find((r) => r && r.active) || roots[0];
+      const profList =
+        Array.isArray(activeRoot?.profiles) && activeRoot!.profiles.length > 0
+          ? activeRoot!.profiles
+          : [{ dir: "Default", name: "Default" }];
+      const currentProf = asText(edit?.profile) || asText(state.profiles?.active_profile) || "Default";
+
+      const titleRow = el("div", "pop-title");
+      titleRow.appendChild(el("span", undefined, edit ? "Edit Space" : "New Space"));
+      pop.appendChild(titleRow);
+
+      const nameInp = el("input", "pop-input") as HTMLInputElement;
+      nameInp.id = "sp-name";
+      nameInp.placeholder = "Space name (Work, Personal...)";
+      nameInp.value = asText(edit?.name);
+      pop.appendChild(nameInp);
+
+      const iconInp = el("input", "pop-input") as HTMLInputElement;
+      iconInp.id = "sp-icon";
+      iconInp.placeholder = "Icon or emoji (optional)";
+      iconInp.value = asText(edit?.icon);
+      iconInp.maxLength = 4;
+      pop.appendChild(iconInp);
+
+      const swRow = el("div", "swatch-row");
+      swRow.id = "sp-swatches";
+      pop.appendChild(swRow);
+
+      const profSel = el("select", "pop-select") as HTMLSelectElement;
+      profSel.id = "sp-prof";
+      for (const p of profList) {
+        if (!p || typeof p !== "object") continue;
+        const pDir = asText(p.dir);
+        const pName = asText(p.name) || pDir;
+        const opt = el("option", undefined, `Profile: ${pName} (${pDir})`) as HTMLOptionElement;
+        opt.value = pDir;
+        opt.selected = pDir === currentProf;
+        profSel.appendChild(opt);
+      }
+      pop.appendChild(profSel);
+
+      const actions = el("div", "pop-actions");
+      if (edit && spaces.length > 1) {
+        const delBtn = el("button", "btn-ghost", "Delete");
+        delBtn.type = "button";
+        delBtn.id = "pop-del";
+        delBtn.style.marginRight = "auto";
+        delBtn.style.color = "var(--red)";
+        delBtn.addEventListener("click", () => {
+          invoke("space.delete", { id: edit.id }).catch(() => {});
+          openPopover = null;
+          render();
+        });
+        actions.appendChild(delBtn);
+      }
+      const cancelBtn = el("button", "btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.id = "pop-cancel";
+      const saveBtn = el("button", "btn-primary", edit ? "Save" : "Create");
+      saveBtn.type = "button";
+      saveBtn.id = "pop-save";
+      actions.append(cancelBtn, saveBtn);
+      pop.appendChild(actions);
+
+      const drawSwatches = () => {
+        clearChildren(swRow);
+        for (const ck of COLOR_KEYS) {
+          const b = el("button", "swatch" + (ck === chosenColor ? " selected" : ""));
+          b.type = "button";
+          b.style.background = spaceColorHex(state!.theme, ck);
+          b.title = ck;
+          b.onclick = () => {
+            chosenColor = ck;
+            drawSwatches();
+          };
+          swRow.appendChild(b);
+        }
+      };
+      drawSwatches();
+
+      const submit = () => {
+        const name = nameInp.value.trim() || "Space";
+        const icon = iconInp.value.trim() || firstGraphemeChar(name, "S").toUpperCase();
+        if (edit) {
+          invoke("space.update", {
+            id: edit.id,
+            name,
+            icon,
+            color_key: chosenColor,
+            profile: profSel.value,
+          }).catch(() => {});
+        } else {
+          invoke("space.create", {
+            name,
+            icon,
+            color_key: chosenColor,
+            profile: profSel.value,
+          }).catch(() => {});
+        }
+        openPopover = null;
+        render();
+      };
+      cancelBtn.addEventListener("click", () => { openPopover = null; render(); });
+      saveBtn.addEventListener("click", submit);
+      nameInp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+      scheduleFocus(nameInp);
+      return pop;
+    }
+
+    return null;
+  }
+
+  function render() {
+    if (!state || disposed) return;
+    const prevScrollEl = appEl!.querySelector(".tab-scroll") as HTMLElement | null;
+    const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+
+    const sp = activeSpace();
+    const tab = activeTab();
+    const sidebarState = state.sidebar || { pinned: true, mode: "full", width: 260, peeking: false };
+    const cfg = state.config || ({} as BootstrapState["config"]);
+    const site = state.site || { host: "", blocked: 0, allowed: false, hidden_count: 0 };
+    const profiles = state.profiles || {
+      active_root: "",
+      active_root_label: "",
+      active_data_dir: "",
+      active_profile: "Default",
+      snapshot: false,
+      snapshot_reason: "",
+      roots: [],
+    };
+    const profile = asText(sp?.profile) || asText(profiles.active_profile) || "Default";
+    const isIcons = sidebarState.mode === "icons" && !sidebarState.peeking;
+    const isFloating = !sidebarState.pinned && Boolean(sidebarState.peeking);
+
+    applyTheme(state.theme, sp?.color_key);
+
+    appEl!.className = "sidebar" + (isIcons ? " icons-mode" : "") + (isFloating ? " floating" : "");
+    clearChildren(appEl!);
+    hoverEl = null;
+
+    // 1. Top Nav Row
+    const topNav = el("div", "top-nav");
+    const grpPin = el("div", "top-nav-group");
+    const pinBtn = el("button", "icon-btn" + (sidebarState.pinned ? " active" : ""));
+    pinBtn.type = "button";
+    pinBtn.id = "btn-pin-side";
+    pinBtn.title = sidebarState.pinned ? "Unpin sidebar (Ctrl+S)" : "Pin sidebar (Ctrl+S)";
+    pinBtn.appendChild(createSvgIcon("sidebar", 15));
+    pinBtn.addEventListener("click", () => { invoke("sidebar.togglePin").catch(() => {}); });
+    grpPin.appendChild(pinBtn);
+
+    const grpNav = el("div", "top-nav-group top-nav-nav");
+    const backBtn = el("button", "icon-btn") as HTMLButtonElement;
+    backBtn.type = "button";
+    backBtn.id = "btn-back";
+    backBtn.disabled = !tab?.can_back;
+    backBtn.title = "Back (Alt+Left)";
+    backBtn.appendChild(createSvgIcon("back", 15));
+    backBtn.addEventListener("click", () => { invoke("tab.back").catch(() => {}); });
+
+    const fwdBtn = el("button", "icon-btn") as HTMLButtonElement;
+    fwdBtn.type = "button";
+    fwdBtn.id = "btn-fwd";
+    fwdBtn.disabled = !tab?.can_fwd;
+    fwdBtn.title = "Forward (Alt+Right)";
+    fwdBtn.appendChild(createSvgIcon("forward", 15));
+    fwdBtn.addEventListener("click", () => { invoke("tab.forward").catch(() => {}); });
+
+    const reloadBtn = el("button", "icon-btn");
+    reloadBtn.type = "button";
+    reloadBtn.id = "btn-reload";
+    reloadBtn.title = tab?.loading ? "Stop" : "Reload (Ctrl+R)";
+    reloadBtn.appendChild(createSvgIcon(tab?.loading ? "close" : "reload", 14));
+    reloadBtn.addEventListener("click", () => {
+      invoke(tab?.loading ? "tab.stop" : "tab.reload").catch(() => {});
     });
-    appEl.appendChild(sh);
-  }
+    grpNav.append(backBtn, fwdBtn, reloadBtn);
+    topNav.append(grpPin, grpNav);
+    appEl!.appendChild(topNav);
 
-  // 7. Scrollable Tabs (Folders -> Pinned -> Divider + New Tab -> Today)
-  const scroll = document.createElement("div");
-  scroll.className = "tab-scroll";
-  const spaceId = sp?.id || "";
+    // 2. Quiet URL Pill
+    const urlWrap = el("div", "url-wrap");
+    const hostText = tab ? displayHost(tab.url) : "Search or enter URL";
+    const urlPill = el("div", "url-pill");
+    urlPill.id = "url-pill";
+    urlPill.title = asText(tab?.url);
+    urlPill.appendChild(el("span", "url-host", hostText));
 
-  // Pinned drop zone
-  const pinnedZone = document.createElement("div");
-  pinnedZone.className = "section-drop";
-  pinnedZone.ondragover = (e) => {
-    if (!dragTabId) return;
-    e.preventDefault();
-    pinnedZone.classList.add("drag-over");
-  };
-  pinnedZone.ondragleave = () => pinnedZone.classList.remove("drag-over");
-  pinnedZone.ondrop = (e) => {
-    e.preventDefault();
-    pinnedZone.classList.remove("drag-over");
-    if (!dragTabId) return;
-    invoke("tab.move", { id: dragTabId, space_id: spaceId, folder_id: "", pinned: true });
-  };
-  pinnedZone.appendChild(renderFolderTree(spaceId, "", profile));
-  const pinnedTabs = state.workspace.tabs.filter((t) => t.space_id === spaceId && t.pinned && !t.folder_id);
-  for (const pt of pinnedTabs) pinnedZone.appendChild(renderTabRow(pt, profile));
-  scroll.appendChild(pinnedZone);
-
-  // Divider + Clear
-  const todayTabs = state.workspace.tabs.filter((t) => t.space_id === spaceId && !t.pinned);
-  const div = document.createElement("div");
-  div.className = "today-divider";
-  div.innerHTML = `<div class="today-line"></div>${todayTabs.length > 1 ? `<button class="clear-btn" id="btn-clear" title="Archive inactive Today tabs">Clear</button>` : ""}`;
-  div.querySelector("#btn-clear")?.addEventListener("click", () => invoke("tab.clearToday", { space_id: spaceId }));
-  scroll.appendChild(div);
-
-  // New Tab Button
-  const newBtn = document.createElement("button");
-  newBtn.className = "new-tab-btn";
-  newBtn.innerHTML = `${Icons.plus(14)}<span>New Tab</span><kbd>Ctrl+T</kbd>`;
-  newBtn.onclick = () => invoke("palette.open", { mode: "newtab" });
-  scroll.appendChild(newBtn);
-
-  // Today drop zone
-  const todayZone = document.createElement("div");
-  todayZone.className = "section-drop";
-  todayZone.style.flex = "1";
-  todayZone.ondragover = (e) => {
-    if (!dragTabId) return;
-    e.preventDefault();
-    todayZone.classList.add("drag-over");
-  };
-  todayZone.ondragleave = () => todayZone.classList.remove("drag-over");
-  todayZone.ondrop = (e) => {
-    e.preventDefault();
-    todayZone.classList.remove("drag-over");
-    if (!dragTabId) return;
-    invoke("tab.move", { id: dragTabId, space_id: spaceId, folder_id: "", pinned: false });
-  };
-  for (const tt of todayTabs) todayZone.appendChild(renderTabRow(tt, profile));
-  scroll.appendChild(todayZone);
-  appEl.appendChild(scroll);
-
-  // Hover status URL pill (when hovering a link on the web page)
-  if (state.hover_url) {
-    const hv = document.createElement("div");
-    hv.className = "hover-url";
-    hv.textContent = state.hover_url;
-    appEl.appendChild(hv);
-  }
-
-  // 8. Footer: Downloads | Spaces | +Space | Profiles | Settings | Agent
-  const activeDls = state.downloads.filter((d) => d.state === 0).length;
-  const footer = document.createElement("div");
-  footer.className = "footer";
-
-  const dlBtn = document.createElement("button");
-  dlBtn.className = "icon-btn dl-btn";
-  dlBtn.title = "Library: Downloads, History, Bookmarks, Archive";
-  dlBtn.innerHTML = `${Icons.download(15)}${activeDls > 0 ? `<span class="dl-dot"></span>` : ""}`;
-  dlBtn.onclick = () => invoke("tab.create", { url: "qi://ui/library.html#downloads" });
-  footer.appendChild(dlBtn);
-
-  const switcher = document.createElement("div");
-  switcher.className = "space-switcher";
-  for (const s of state.workspace.spaces) {
-    const b = document.createElement("button");
-    b.className = "sp-pill" + (s.id === sp?.id ? " active" : "");
-    b.style.setProperty("--sp-c", spaceColorHex(state.theme, s.color_key));
-    b.title = `${s.name} (${s.profile})`;
-    b.textContent = s.icon || s.name[0]?.toUpperCase() || "S";
-    b.onclick = () => invoke("space.select", { id: s.id });
-    b.oncontextmenu = (e) => {
-      e.preventDefault();
-      openPopover = { kind: "space", editId: s.id };
+    const pillActions = el("div", "url-pill-actions");
+    const copyBtn = el("button", "pill-btn");
+    copyBtn.type = "button";
+    copyBtn.id = "btn-copy";
+    copyBtn.title = "Copy URL (Ctrl+Shift+C)";
+    copyBtn.appendChild(createSvgIcon(copiedUrl ? "check" : "copy", 13));
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      invoke("tab.copyUrl").catch(() => {});
+      copiedUrl = true;
       render();
-    };
-    b.ondragover = (e) => {
+      if (copyTimer !== null) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copyTimer = null;
+        copiedUrl = false;
+        if (!disposed) render();
+      }, 1200);
+    });
+
+    const blockedCount = typeof site.blocked === "number" && Number.isFinite(site.blocked) ? site.blocked : 0;
+    const siteBtn = el("button", "pill-btn" + (blockedCount > 0 && !site.allowed ? " active" : ""));
+    siteBtn.type = "button";
+    siteBtn.id = "btn-site";
+    siteBtn.title = "Site controls";
+    siteBtn.appendChild(createSvgIcon("shield", 13));
+    if (blockedCount > 0 && !site.allowed) {
+      siteBtn.appendChild(el("span", "pill-badge", blockedCount > 99 ? "99" : String(blockedCount)));
+    }
+    siteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openPopover = openPopover?.kind === "site" ? null : { kind: "site" };
+      render();
+    });
+
+    const extBtn = el("button", "pill-btn" + (state.ext_bar_open ? " active" : ""));
+    extBtn.type = "button";
+    extBtn.id = "btn-ext";
+    extBtn.title = "Chrome Extensions Bar (Ctrl+Shift+E)";
+    extBtn.appendChild(createSvgIcon("puzzle", 13));
+    extBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      invoke("ext.toggleBar").catch(() => {});
+    });
+
+    pillActions.append(copyBtn, siteBtn, extBtn);
+    urlPill.appendChild(pillActions);
+    urlPill.addEventListener("click", (e) => {
+      if (safeClosest(e.target, "button")) return;
+      invoke("palette.open", { mode: "url" }).catch(() => {});
+    });
+    urlWrap.appendChild(urlPill);
+    appEl!.appendChild(urlWrap);
+
+    // 3. Snapshot notice
+    if (profiles.snapshot) {
+      const snap = el("div", "snapshot-bar");
+      snap.title = asText(profiles.snapshot_reason);
+      snap.appendChild(el("span", undefined, `Snapshot · ${asText(profiles.active_root_label)} open`));
+      appEl!.appendChild(snap);
+    }
+
+    // 4. Compact Chrome Extensions strip
+    const enabledExts = Array.isArray(state.extensions)
+      ? state.extensions.filter((e) => e && typeof e === "object" && e.enabled)
+      : [];
+    if (cfg.show_sidebar_extensions && enabledExts.length > 0) {
+      const strip = el("div", "ext-strip");
+      for (const ext of enabledExts.slice(0, 8)) {
+        const extName = asText(ext.name);
+        const extId = asText(ext.id);
+        const btn = el("button", "ext-chip" + (state.ext_bar_open ? " open" : ""));
+        btn.type = "button";
+        btn.title = `${extName}: click to open Chrome extensions bar`;
+        const fallbackLetter = firstGraphemeChar(extName, "E").toUpperCase();
+        if (ext.has_icon) {
+          btn.appendChild(
+            createSafeIconImg(extIconSrc(profile, extId), fallbackLetter, {
+              fallbackClass: "ext-chip-fallback",
+            })
+          );
+        } else {
+          btn.appendChild(el("span", "ext-chip-fallback", fallbackLetter));
+        }
+        btn.onclick = () => { invoke("ext.toggleBar", { open: true }).catch(() => {}); };
+        btn.oncontextmenu = (e) => {
+          e.preventDefault();
+          showContextMenu(e.clientX, e.clientY, [
+            { header: extName },
+            { label: "Show Extensions Toolbar", shortcut: "Ctrl+Shift+E", onClick: () => { invoke("ext.toggleBar", { open: true }).catch(() => {}); } },
+            { label: "Manage Extensions", shortcut: "Ctrl+Shift+X", onClick: () => { invoke("ext.openManager").catch(() => {}); } },
+            { label: "Chrome Web Store", onClick: () => { invoke("ext.openWebStore").catch(() => {}); } },
+          ]);
+        };
+        strip.appendChild(btn);
+      }
+      appEl!.appendChild(strip);
+    }
+
+    // 5. Favorites Grid (Arc Essentials)
+    const favGrid = el("div", "fav-grid");
+    favGrid.ondragover = (e) => {
       if (!dragTabId) return;
       e.preventDefault();
-      b.classList.add("drag-over");
+      favGrid.classList.add("drag-over");
     };
-    b.ondragleave = () => b.classList.remove("drag-over");
-    b.ondrop = (e) => {
+    favGrid.ondragleave = () => favGrid.classList.remove("drag-over");
+    favGrid.ondrop = (e) => {
       e.preventDefault();
-      b.classList.remove("drag-over");
+      favGrid.classList.remove("drag-over");
       if (!dragTabId) return;
-      invoke("tab.move", { id: dragTabId, space_id: s.id, folder_id: "", pinned: false });
+      const dragged = tabsList().find((t) => t.id === dragTabId);
+      if (dragged) addSafeFav(dragged.url, dragged.title, dragged.favicon);
     };
-    switcher.appendChild(b);
-  }
-  const addSp = document.createElement("button");
-  addSp.className = "icon-btn";
-  addSp.style.width = "24px";
-  addSp.style.height = "24px";
-  addSp.title = "New Space (Ctrl+Alt+N)";
-  addSp.innerHTML = Icons.plus(13);
-  addSp.onclick = () => { openPopover = { kind: "space" }; render(); };
-  switcher.appendChild(addSp);
-  footer.appendChild(switcher);
+    const favorites = Array.isArray(state.workspace?.favorites)
+      ? state.workspace.favorites.filter((f) => f && typeof f === "object")
+      : [];
+    if (favorites.length > 0) {
+      for (const fav of favorites) {
+        const favUrl = asText(fav.url);
+        const favTitle = asText(fav.title);
+        const favId = asText(fav.id);
+        const tile = el("button", "fav-tile" + (tab && tab.url === favUrl ? " active" : ""));
+        tile.type = "button";
+        tile.title = `${favTitle}\n${favUrl}`;
+        const src = faviconSrc(profile, favUrl, asText(fav.favicon));
+        const letter = initialLetter(favUrl, favTitle);
+        tile.appendChild(createSafeIconImg(src, letter, { fallbackClass: "fav-letter" }));
+        tile.onclick = () => {
+          const safeUrl = sanitizeNavigableUrl(favUrl);
+          if (safeUrl) invoke("fav.open", { url: safeUrl }).catch(() => {});
+        };
+        tile.oncontextmenu = (e) => {
+          e.preventDefault();
+          showContextMenu(e.clientX, e.clientY, [
+            {
+              label: "Open in Peek",
+              onClick: () => {
+                const safeUrl = sanitizeNavigableUrl(favUrl);
+                if (safeUrl) invoke("peek.open", { url: safeUrl }).catch(() => {});
+              },
+            },
+            { label: "Copy URL", onClick: () => { invoke("tab.copyUrl", { url: favUrl }).catch(() => {}); } },
+            { sep: true },
+            { label: "Remove Favorite", danger: true, onClick: () => { invoke("fav.remove", { id: favId }).catch(() => {}); } },
+          ]);
+        };
+        favGrid.appendChild(tile);
+      }
+      appEl!.appendChild(favGrid);
+    }
 
-  const profBtn = document.createElement("button");
-  profBtn.className = "icon-btn";
-  profBtn.title = "Chrome Profiles (Ctrl+Shift+M)";
-  profBtn.innerHTML = Icons.user(15);
-  profBtn.onclick = () => invoke("tab.create", { url: "qi://ui/profiles.html" });
-  footer.appendChild(profBtn);
+    // 6. Active Space Header
+    if (sp) {
+      const sh = el("div", "space-header");
+      const roots = Array.isArray(profiles.roots) ? profiles.roots : [];
+      const activeRoot = roots.find((r) => r && r.active);
+      const profObj = Array.isArray(activeRoot?.profiles)
+        ? activeRoot!.profiles.find((p) => p && p.dir === sp.profile)
+        : undefined;
 
-  const setBtn = document.createElement("button");
-  setBtn.className = "icon-btn";
-  setBtn.title = "Settings (Ctrl+,)";
-  setBtn.innerHTML = Icons.settings(15);
-  setBtn.onclick = () => invoke("tab.create", { url: "qi://ui/settings.html" });
-  footer.appendChild(setBtn);
+      const spTitle = el("div", "space-title");
+      spTitle.appendChild(el("span", "space-dot"));
+      spTitle.appendChild(el("span", "space-name", asText(sp.name)));
+      spTitle.appendChild(el("span", "space-profile-tag", asText(profObj?.name) || asText(sp.profile)));
+      sh.appendChild(spTitle);
 
-  const aiBtn = document.createElement("button");
-  aiBtn.className = "icon-btn" + (state.agent_open ? " active" : "");
-  aiBtn.title = "AI Agent Panel (Ctrl+Shift+A)";
-  aiBtn.innerHTML = Icons.sparkle(15);
-  aiBtn.onclick = () => invoke("agent.toggle");
-  footer.appendChild(aiBtn);
+      const spMenuBtn = el("button", "icon-btn");
+      spMenuBtn.type = "button";
+      spMenuBtn.id = "btn-sp-menu";
+      spMenuBtn.title = "Space options";
+      spMenuBtn.appendChild(createSvgIcon("dots", 14));
+      spMenuBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+        showContextMenu(r.left - 140, r.bottom + 4, [
+          { label: "New Folder", onClick: () => { openPopover = { kind: "folder", spaceId: sp.id }; render(); } },
+          { label: "Edit Space & Profile", onClick: () => { openPopover = { kind: "space", editId: sp.id }; render(); } },
+          { label: "New Space", onClick: () => { openPopover = { kind: "space" }; render(); } },
+          { sep: true },
+          {
+            label: "Bookmark Current Tab to Favorites",
+            onClick: () => {
+              const cur = activeTab();
+              if (cur && isSafeHttpUrl(cur.url)) {
+                invoke("fav.add").catch(() => {});
+              }
+            },
+          },
+          { label: "Clear Today's Tabs", onClick: () => { invoke("tab.clearToday", { space_id: sp.id }).catch(() => {}); } },
+        ]);
+      });
+      sh.appendChild(spMenuBtn);
+      appEl!.appendChild(sh);
+    }
 
-  appEl.appendChild(footer);
+    // 7. Scrollable Tabs (Folders -> Pinned -> Divider + New Tab -> Today)
+    const scroll = el("div", "tab-scroll");
+    const spaceId = asText(sp?.id);
+    const allTabs = tabsList();
 
-  // Popover if open
-  const pop = renderPopover();
-  if (pop) appEl.appendChild(pop);
-
-  // Right-edge resize handle (pinned full mode)
-  if (state.sidebar.pinned && !isIcons) {
-    const handle = document.createElement("div");
-    handle.className = "resize-handle";
-    handle.onmousedown = (e) => {
+    const pinnedZone = el("div", "section-drop");
+    pinnedZone.ondragover = (e) => {
+      if (!dragTabId) return;
       e.preventDefault();
-      resizing = true;
-      const startX = e.screenX;
-      const startW = state!.sidebar.width;
-      const onMove = (ev: MouseEvent) => {
-        const w = Math.max(200, Math.min(420, startW + (ev.screenX - startX)));
-        invoke("sidebar.resize", { width: Math.round(w) });
-      };
-      const onUp = () => {
-        resizing = false;
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+      pinnedZone.classList.add("drag-over");
     };
-    appEl.appendChild(handle);
+    pinnedZone.ondragleave = () => pinnedZone.classList.remove("drag-over");
+    pinnedZone.ondrop = (e) => {
+      e.preventDefault();
+      pinnedZone.classList.remove("drag-over");
+      if (!dragTabId) return;
+      invoke("tab.move", { id: dragTabId, space_id: spaceId, folder_id: "", pinned: true }).catch(() => {});
+    };
+    pinnedZone.appendChild(renderFolderTree(spaceId, "", profile, new Set<string>(), 0));
+    const pinnedTabs = allTabs.filter((t) => asText(t.space_id) === spaceId && t.pinned && !asText(t.folder_id));
+    for (const pt of pinnedTabs) pinnedZone.appendChild(renderTabRow(pt, profile));
+    scroll.appendChild(pinnedZone);
+
+    // Divider + Clear
+    const todayTabs = allTabs.filter((t) => asText(t.space_id) === spaceId && !t.pinned);
+    const divider = el("div", "today-divider");
+    divider.appendChild(el("div", "today-line"));
+    if (todayTabs.length > 1) {
+      const clearBtn = el("button", "clear-btn", "Clear");
+      clearBtn.type = "button";
+      clearBtn.id = "btn-clear";
+      clearBtn.title = "Archive inactive Today tabs";
+      clearBtn.addEventListener("click", () => { invoke("tab.clearToday", { space_id: spaceId }).catch(() => {}); });
+      divider.appendChild(clearBtn);
+    }
+    scroll.appendChild(divider);
+
+    // New Tab Button
+    const newBtn = el("button", "new-tab-btn");
+    newBtn.type = "button";
+    newBtn.appendChild(createSvgIcon("plus", 14));
+    newBtn.appendChild(el("span", undefined, "New Tab"));
+    newBtn.appendChild(el("kbd", undefined, "Ctrl+T"));
+    newBtn.onclick = () => { invoke("palette.open", { mode: "newtab" }).catch(() => {}); };
+    scroll.appendChild(newBtn);
+
+    // Today drop zone
+    const todayZone = el("div", "section-drop");
+    todayZone.style.flex = "1";
+    todayZone.ondragover = (e) => {
+      if (!dragTabId) return;
+      e.preventDefault();
+      todayZone.classList.add("drag-over");
+    };
+    todayZone.ondragleave = () => todayZone.classList.remove("drag-over");
+    todayZone.ondrop = (e) => {
+      e.preventDefault();
+      todayZone.classList.remove("drag-over");
+      if (!dragTabId) return;
+      invoke("tab.move", { id: dragTabId, space_id: spaceId, folder_id: "", pinned: false }).catch(() => {});
+    };
+    for (const tt of todayTabs) todayZone.appendChild(renderTabRow(tt, profile));
+    scroll.appendChild(todayZone);
+    appEl!.appendChild(scroll);
+    scroll.scrollTop = prevScrollTop;
+
+    // 8. Footer: Downloads | Spaces | +Space | Profiles | Settings | Agent
+    const downloads = Array.isArray(state.downloads) ? state.downloads : [];
+    const activeDls = downloads.filter((d) => d && d.state === 0).length;
+    const footer = el("div", "footer");
+
+    const dlBtn = el("button", "icon-btn dl-btn");
+    dlBtn.type = "button";
+    dlBtn.title = "Library: Downloads, History, Bookmarks, Archive";
+    dlBtn.appendChild(createSvgIcon("download", 15));
+    if (activeDls > 0) dlBtn.appendChild(el("span", "dl-dot"));
+    dlBtn.onclick = () => { invoke("tab.create", { url: "qi://ui/library.html#downloads" }).catch(() => {}); };
+    footer.appendChild(dlBtn);
+
+    const switcher = el("div", "space-switcher");
+    for (const s of spacesList()) {
+      const b = el("button", "sp-pill" + (s.id === sp?.id ? " active" : ""));
+      b.type = "button";
+      b.style.setProperty("--sp-c", spaceColorHex(state.theme, asText(s.color_key)));
+      b.title = `${asText(s.name)} (${asText(s.profile)})`;
+      b.textContent = asText(s.icon) || firstGraphemeChar(s.name, "S").toUpperCase();
+      b.onclick = () => { invoke("space.select", { id: s.id }).catch(() => {}); };
+      b.oncontextmenu = (e) => {
+        e.preventDefault();
+        openPopover = { kind: "space", editId: s.id };
+        render();
+      };
+      b.ondragover = (e) => {
+        if (!dragTabId) return;
+        e.preventDefault();
+        b.classList.add("drag-over");
+      };
+      b.ondragleave = () => b.classList.remove("drag-over");
+      b.ondrop = (e) => {
+        e.preventDefault();
+        b.classList.remove("drag-over");
+        if (!dragTabId) return;
+        invoke("tab.move", { id: dragTabId, space_id: s.id, folder_id: "", pinned: false }).catch(() => {});
+      };
+      switcher.appendChild(b);
+    }
+    const addSp = el("button", "icon-btn");
+    addSp.type = "button";
+    addSp.style.width = "24px";
+    addSp.style.height = "24px";
+    addSp.title = "New Space (Ctrl+Alt+N)";
+    addSp.appendChild(createSvgIcon("plus", 13));
+    addSp.onclick = () => { openPopover = { kind: "space" }; render(); };
+    switcher.appendChild(addSp);
+    footer.appendChild(switcher);
+
+    const profBtn = el("button", "icon-btn");
+    profBtn.type = "button";
+    profBtn.title = "Chrome Profiles (Ctrl+Shift+M)";
+    profBtn.appendChild(createSvgIcon("user", 15));
+    profBtn.onclick = () => { invoke("tab.create", { url: "qi://ui/profiles.html" }).catch(() => {}); };
+    footer.appendChild(profBtn);
+
+    const setBtn = el("button", "icon-btn");
+    setBtn.type = "button";
+    setBtn.title = "Settings (Ctrl+,)";
+    setBtn.appendChild(createSvgIcon("settings", 15));
+    setBtn.onclick = () => { invoke("tab.create", { url: "qi://ui/settings.html" }).catch(() => {}); };
+    footer.appendChild(setBtn);
+
+    const aiBtn = el("button", "icon-btn" + (state.agent_open ? " active" : ""));
+    aiBtn.type = "button";
+    aiBtn.title = "AI Agent Panel (Ctrl+Shift+A)";
+    aiBtn.appendChild(createSvgIcon("sparkle", 15));
+    aiBtn.onclick = () => { invoke("agent.toggle").catch(() => {}); };
+    footer.appendChild(aiBtn);
+
+    appEl!.appendChild(footer);
+
+    // Sync Hover URL pill right before footer (shared with "hover" event handler)
+    syncHoverUrlEl(footer);
+
+    // Popover if open
+    const pop = renderPopover();
+    if (pop) appEl!.appendChild(pop);
+
+    // Right-edge resize handle (pinned full mode)
+    if (sidebarState.pinned && !isIcons) {
+      const handle = el("div", "resize-handle");
+      handle.onmousedown = (e) => {
+        e.preventDefault();
+        activeResizeCleanup?.();
+        resizing = true;
+        const startX = e.screenX;
+        const startW = typeof sidebarState.width === "number" && Number.isFinite(sidebarState.width)
+          ? sidebarState.width
+          : 260;
+        const finishResize = () => {
+          resizing = false;
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", finishResize);
+          window.removeEventListener("blur", finishResize);
+          if (activeResizeCleanup === finishResize) activeResizeCleanup = null;
+        };
+        const onMove = (ev: MouseEvent) => {
+          if (ev.buttons === 0) {
+            finishResize();
+            return;
+          }
+          const w = Math.max(200, Math.min(420, startW + (ev.screenX - startX)));
+          invoke("sidebar.resize", { width: Math.round(w) }).catch(() => {});
+        };
+        activeResizeCleanup = finishResize;
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", finishResize);
+        window.addEventListener("blur", finishResize);
+      };
+      appEl!.appendChild(handle);
+    }
   }
-}
 
-async function init() {
-  state = await invoke<BootstrapState>("app.bootstrap");
-  if (state) render();
-
-  onEvent<BootstrapState>("state", (next) => {
-    state = next;
-    render();
-  });
-  onEvent("theme", (t) => {
-    if (state) {
+  const unsubs: Array<() => void> = [
+    onEvent<BootstrapState>("state", (next) => {
+      if (disposed || !next || typeof next !== "object") return;
+      state = next;
+      render();
+    }),
+    onEvent("theme", (t) => {
+      if (disposed || !state || !t || typeof t !== "object") return;
       state.theme = t;
       render();
-    }
-  });
-  onEvent("downloads", (dls) => {
-    if (state) {
+    }),
+    onEvent("downloads", (dls) => {
+      if (disposed || !state || !Array.isArray(dls)) return;
       state.downloads = dls;
       render();
+    }),
+    onEvent<{ url?: string }>("hover", (h) => {
+      if (disposed || !state) return;
+      state.hover_url = h && typeof h === "object" ? asText(h.url) : "";
+      syncHoverUrlEl();
+    }),
+  ];
+
+  (async () => {
+    try {
+      const b = await invoke<BootstrapState>("app.bootstrap");
+      if (!disposed && b && typeof b === "object") {
+        state = b;
+        render();
+      }
+    } catch {
+      // ignore RPC failure on bootstrap
     }
-  });
-  onEvent<{ url: string }>("hover", (h) => {
-    if (state) {
-      state.hover_url = h.url || "";
-      render();
-    }
-  });
+  })();
+
+  return () => {
+    disposed = true;
+    closeMenus();
+    activeResizeCleanup?.();
+    if (copyTimer !== null) clearTimeout(copyTimer);
+    if (leaveTimer !== null) clearTimeout(leaveTimer);
+    if (focusTimer !== null) clearTimeout(focusTimer);
+    document.removeEventListener("click", onDocClick);
+    document.removeEventListener("keydown", onDocKeyDown);
+    document.removeEventListener("mouseenter", onDocMouseEnter);
+    document.removeEventListener("mouseleave", onDocMouseLeave);
+    for (const u of unsubs) u();
+  };
 }
 
-init();
+if (typeof document !== "undefined" && typeof (globalThis as any).Bun === "undefined") {
+  mountSidebar();
+}
