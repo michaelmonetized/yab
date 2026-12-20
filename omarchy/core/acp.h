@@ -81,6 +81,7 @@ std::string ResolveInstalledExecutable(const std::string& bin_name,
 std::vector<AcpHarness> DiscoverAcpHarnesses(const Config& cfg,
                                              const AcpDiscoveryEnv* env_override = nullptr);
 std::vector<std::string> SplitShellArgs(const std::string& raw);
+std::vector<std::string> BuildAcpChildEnv(char* const* parent_env, const std::string& child_path);
 void ParseAcpSessionCapabilities(const JsonValue& result, AcpSessionState* state);
 std::string ExtractAcpRpcError(const JsonValue& err_obj);
 bool LooksLikeAcpAuthError(int64_t code, const std::string& message);

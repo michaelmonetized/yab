@@ -2091,7 +2091,9 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   // ---- Tabs ----
   if (method == "tab.select") { SelectTab(p->GetString("id"), true); ok(); return; }
   if (method == "tab.create") {
-    std::string id = OpenTab(p->GetString("url"), p->GetBool("background"),
+    std::string raw_url = p->GetString("url");
+    std::string url = raw_url.empty() ? "" : NormalizeInputToUrl(raw_url, CurrentConfig());
+    std::string id = OpenTab(url, p->GetBool("background"),
                              p->GetBool("pinned"), p->GetString("folder_id"), p->GetString("space_id"));
     ok("{\"id\":\"" + JsonEscape(id) + "\"}");
     return;
@@ -2464,7 +2466,12 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   }
 
   // ---- Link Peek ----
-  if (method == "peek.open") { OpenPeek(p->GetString("url")); ok(); return; }
+  if (method == "peek.open") {
+    std::string raw_url = p->GetString("url");
+    if (!raw_url.empty()) OpenPeek(NormalizeInputToUrl(raw_url, CurrentConfig()));
+    ok();
+    return;
+  }
   if (method == "peek.close") { ClosePeek(); ok(); return; }
   if (method == "peek.expandToTab") {
     std::string u = peek_url;
@@ -2784,7 +2791,14 @@ void QiWindow::HandlePageEvent(CefRefPtr<CefBrowser> sender,
   }
   if (op == "page.peek") {
     std::string url = p->GetString("url");
-    if (!url.empty()) OpenPeek(url);
+    auto sep = url.find("://");
+    if (sep == 4 || sep == 5) {
+      std::string scheme = url.substr(0, sep);
+      for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if ((scheme == "http" || scheme == "https") && !Blocker::ExtractHost(url).empty()) {
+        OpenPeek(scheme + url.substr(sep));
+      }
+    }
     return;
   }
   if (op == "page.previewReq") {
@@ -2807,7 +2821,10 @@ void QiWindow::HandlePageEvent(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (op == "page.hideElement") {
-    std::string host = p->GetString("host");
+    std::string host;
+    if (sender && sender->GetMainFrame()) {
+      host = Blocker::ExtractHost(sender->GetMainFrame()->GetURL().ToString());
+    }
     std::string sel = p->GetString("selector");
     if (!host.empty() && !sel.empty()) {
       Blocker::Instance().AddHiddenSelector(host, sel);

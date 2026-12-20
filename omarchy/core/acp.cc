@@ -1,5 +1,6 @@
 // Official Agent Client Protocol (ACP) discovery and JSON-RPC 2.0 stdio runtime.
 #include "acp.h"
+#include "paths.h"
 #include "theme.h"
 
 #include <fcntl.h>
@@ -93,21 +94,45 @@ std::string FindExecutableInMiseVersionDir(const fs::path& ver_dir, const std::s
   return "";
 }
 
+bool IsSafeMiseToolName(const std::string& name) {
+  if (name.empty() || name == "." || name == "..") return false;
+  for (unsigned char c : name) {
+    if (c < 0x20 || c == 0x7f || c == '/' || c == '\\') return false;
+  }
+  return true;
+}
+
+bool PathInsideRoot(const fs::path& root, const fs::path& candidate) {
+  std::error_code ec1, ec2;
+  fs::path cr = fs::canonical(root, ec1);
+  fs::path cc = fs::canonical(candidate, ec2);
+  if (ec1 || ec2) return false;
+  std::string rs = cr.string();
+  std::string cs = cc.string();
+  if (cs == rs) return true;
+  if (!rs.empty() && rs.back() != '/') rs.push_back('/');
+  return cs.rfind(rs, 0) == 0;
+}
+
 // Finds a genuinely installed binary under ~/.local/share/mise/installs/<tool>/...
 // Returns "" if <tool> is only configured as lazy and not installed on disk.
 std::string ResolveMiseInstalledBinary(const std::string& mise_installs_dir,
                                        const std::string& tool_name,
                                        const std::string& bin_name) {
-  if (mise_installs_dir.empty() || tool_name.empty()) return "";
+  if (mise_installs_dir.empty() || !IsSafeMiseToolName(tool_name) || !IsSafeMiseToolName(bin_name)) {
+    return "";
+  }
   std::error_code ec;
-  fs::path tool_dir = fs::path(mise_installs_dir) / tool_name;
+  fs::path base_dir(mise_installs_dir);
+  fs::path tool_dir = base_dir / tool_name;
   if (!fs::is_directory(tool_dir, ec)) return "";
+  if (!PathInsideRoot(base_dir, tool_dir)) return "";
 
-  // Prefer "latest" symlink when present.
+  // Prefer "latest" symlink when present, strictly confined inside tool_dir.
   fs::path latest = tool_dir / "latest";
   if (fs::exists(latest, ec)) {
     fs::path resolved = fs::canonical(latest, ec);
-    if (!ec) {
+    if (!ec && PathInsideRoot(tool_dir, resolved)) {
       std::string found = FindExecutableInMiseVersionDir(resolved, bin_name);
       if (!found.empty()) return found;
     }
@@ -116,7 +141,9 @@ std::string ResolveMiseInstalledBinary(const std::string& mise_installs_dir,
   // Otherwise pick the newest version directory (lexicographically last).
   std::vector<fs::path> versions;
   for (const auto& entry : fs::directory_iterator(tool_dir, ec)) {
-    if (entry.is_directory(ec)) versions.push_back(entry.path());
+    if (entry.is_directory(ec) && PathInsideRoot(tool_dir, entry.path())) {
+      versions.push_back(entry.path());
+    }
   }
   std::sort(versions.begin(), versions.end());
   for (auto it = versions.rbegin(); it != versions.rend(); ++it) {
@@ -160,6 +187,12 @@ bool InspectMiseWrapper(const std::string& path,
         pos += 8;
         auto end = body.find('"', pos);
         if (end != std::string::npos && end > pos) tool = body.substr(pos, end - pos);
+      }
+      if (!IsSafeMiseToolName(tool)) {
+        // Fail closed: treat malicious/traversal mise wrapper as an uninstalled wrapper
+        // so ResolveInstalledExecutable never executes the untrusted wrapper itself.
+        resolved_out->clear();
+        return true;
       }
       *resolved_out = ResolveMiseInstalledBinary(mise_installs_dir, tool, bin_name);
       return true;
@@ -516,6 +549,34 @@ std::vector<std::string> SplitShellArgs(const std::string& raw) {
   return out;
 }
 
+std::vector<std::string> BuildAcpChildEnv(char* const* parent_env, const std::string& child_path) {
+  std::vector<std::string> out;
+  auto should_strip = [](const std::string& entry) {
+    static const char* kExactKeys[] = {
+        "ELECTRON_RUN_AS_NODE=",
+        "APPDIR=",
+        "APPIMAGE=",
+        "OWD=",
+        "LD_LIBRARY_PATH=",
+        "LD_PRELOAD=",
+        "PATH=",
+    };
+    for (const char* key : kExactKeys) {
+      if (entry.rfind(key, 0) == 0) return true;
+    }
+    if (entry.rfind("QI_KEYRING_", 0) == 0) return true;
+    return false;
+  };
+  if (parent_env) {
+    for (size_t i = 0; parent_env[i] != nullptr; ++i) {
+      std::string entry(parent_env[i]);
+      if (!should_strip(entry)) out.push_back(std::move(entry));
+    }
+  }
+  out.push_back("PATH=" + child_path);
+  return out;
+}
+
 std::string ResolveInstalledExecutable(const std::string& bin_name,
                                        const AcpDiscoveryEnv* env_override) {
   if (bin_name.empty()) return "";
@@ -523,8 +584,7 @@ std::string ResolveInstalledExecutable(const std::string& bin_name,
     return IsExecutableFile(bin_name) ? bin_name : "";
   }
 
-  std::string home = env_override && !env_override->home_dir.empty() ? env_override->home_dir
-                                                                     : DefaultHomeDir();
+  std::string home = env_override ? env_override->home_dir : DefaultHomeDir();
   std::string path_env;
   if (env_override) {
     path_env = env_override->path_env;
@@ -532,9 +592,16 @@ std::string ResolveInstalledExecutable(const std::string& bin_name,
     const char* pe = std::getenv("PATH");
     if (pe) path_env = pe;
   }
-  std::string mise_dir = env_override && !env_override->mise_installs_dir.empty()
-                             ? env_override->mise_installs_dir
-                             : DefaultMiseInstallsDir(home);
+  std::string mise_dir;
+  if (env_override) {
+    if (!env_override->mise_installs_dir.empty()) {
+      mise_dir = env_override->mise_installs_dir;
+    } else if (!home.empty()) {
+      mise_dir = home + "/.local/share/mise/installs";
+    }
+  } else {
+    mise_dir = DefaultMiseInstallsDir(home);
+  }
 
   std::vector<std::string> dirs = SplitPathList(path_env);
   // Append standard Omarchy / user directories in case Qi was launched with a minimal PATH.
@@ -576,8 +643,7 @@ std::string ResolveInstalledExecutable(const std::string& bin_name,
 
 std::vector<AcpHarness> DiscoverAcpHarnesses(const Config& cfg,
                                              const AcpDiscoveryEnv* env_override) {
-  std::string home = env_override && !env_override->home_dir.empty() ? env_override->home_dir
-                                                                     : DefaultHomeDir();
+  std::string home = env_override ? env_override->home_dir : DefaultHomeDir();
   std::string npx_bin = ResolveInstalledExecutable("npx", env_override);
   std::string bunx_bin = ResolveInstalledExecutable("bunx", env_override);
 
@@ -656,6 +722,9 @@ std::vector<AcpHarness> DiscoverAcpHarnesses(const Config& cfg,
 }
 
 std::string ExtractAcpRpcError(const JsonValue& err_obj) {
+  if (err_obj.IsString()) {
+    return err_obj.str_val.empty() ? "ACP request failed" : err_obj.str_val;
+  }
   if (!err_obj.IsObject()) return "ACP request failed";
   if (const auto* data = err_obj.Find("data"); data && data->IsObject()) {
     std::string dm = data->GetString("message");
@@ -944,9 +1013,9 @@ void AcpManager::SetPrefsPath(const std::string& path) {
 void AcpManager::LoadPrefsLocked() {
   harness_prefs_.clear();
   if (prefs_path_.empty()) return;
-  std::ifstream in(prefs_path_);
-  if (!in) return;
-  std::string body((std::istreambuf_iterator<char>(in)), {});
+  std::string body;
+  bool existed = false;
+  if (!ReadRegularFileNoFollow(prefs_path_, &body, &existed) || !existed) return;
   JsonValue root;
   if (!ParseJson(body, &root) || !root.IsObject()) return;
   for (const auto& [hid, entry] : root.obj_val) {
@@ -957,8 +1026,6 @@ void AcpManager::LoadPrefsLocked() {
 
 void AcpManager::SavePrefsLocked() const {
   if (prefs_path_.empty()) return;
-  std::error_code ec;
-  fs::create_directories(fs::path(prefs_path_).parent_path(), ec);
   std::map<std::string, JsonValue> root;
   for (const auto& [hid, pref] : harness_prefs_) {
     std::map<std::string, JsonValue> entry;
@@ -966,13 +1033,9 @@ void AcpManager::SavePrefsLocked() const {
     entry["effort"] = JsonValue::String(pref.effort);
     root[hid] = JsonValue::Object(std::move(entry));
   }
-  std::string tmp = prefs_path_ + ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::trunc);
-    if (!out) return;
-    out << JsonValue::Object(std::move(root)).Dump() << "\n";
-  }
-  fs::rename(tmp, prefs_path_, ec);
+  std::string body = JsonValue::Object(std::move(root)).Dump();
+  body.push_back('\n');
+  (void)WriteFileAtomicPrivate(prefs_path_, body);
 }
 
 void AcpManager::PersistActiveSelectionLocked() {
@@ -1117,13 +1180,48 @@ bool AcpManager::SpawnProcess(const AcpHarness& harness, std::string* error_out)
     work_dir = cwd_;
   }
 
+  // Resolve executable path and sanitized envp BEFORE fork() so child stays strictly
+  // async-signal-safe (no setenv/unsetenv/heap alloc after fork in a multithreaded process).
+  std::string exec_path = harness.command;
+  if (exec_path.find('/') == std::string::npos) {
+    std::string resolved;
+    for (const auto& dir : SplitPathList(child_path)) {
+      std::string cand = dir + "/" + exec_path;
+      if (IsExecutableFile(cand)) {
+        resolved = std::move(cand);
+        break;
+      }
+    }
+    if (resolved.empty()) {
+      close(in_pipe[0]); close(in_pipe[1]);
+      close(out_pipe[0]); close(out_pipe[1]);
+      close(err_pipe[0]); close(err_pipe[1]);
+      if (error_out) *error_out = "ACP executable not found in child PATH: " + harness.command;
+      return false;
+    }
+    exec_path = std::move(resolved);
+  } else if (exec_path[0] != '/') {
+    std::error_code ec;
+    fs::path abs = fs::absolute(fs::path(exec_path), ec);
+    if (!ec && !abs.empty()) exec_path = abs.lexically_normal().string();
+  }
+
   std::vector<std::string> argv_storage;
-  argv_storage.push_back(harness.command);
+  argv_storage.push_back(exec_path);
   for (const auto& a : harness.args) argv_storage.push_back(a);
   std::vector<char*> argv;
   argv.reserve(argv_storage.size() + 1);
   for (auto& s : argv_storage) argv.push_back(s.data());
   argv.push_back(nullptr);
+
+  std::vector<std::string> env_storage = BuildAcpChildEnv(environ, child_path);
+  std::vector<char*> envp;
+  envp.reserve(env_storage.size() + 1);
+  for (auto& s : env_storage) envp.push_back(s.data());
+  envp.push_back(nullptr);
+
+  const char* exec_cstr = exec_path.c_str();
+  const char* cwd_cstr = work_dir.empty() ? nullptr : work_dir.c_str();
 
   pid_t pid = fork();
   if (pid < 0) {
@@ -1136,25 +1234,36 @@ bool AcpManager::SpawnProcess(const AcpHarness& harness, std::string* error_out)
 
   if (pid == 0) {
     setpgid(0, 0);
-    dup2(in_pipe[0], STDIN_FILENO);
-    dup2(out_pipe[1], STDOUT_FILENO);
-    dup2(err_pipe[1], STDERR_FILENO);
-    // All pipe fds have O_CLOEXEC so they close on exec; close explicitly as well.
-    close(in_pipe[0]); close(in_pipe[1]);
-    close(out_pipe[0]); close(out_pipe[1]);
-    close(err_pipe[0]); close(err_pipe[1]);
-
-    if (!work_dir.empty()) {
-      if (chdir(work_dir.c_str()) != 0) {}
+    signal(SIGPIPE, SIG_DFL);
+    if (in_pipe[0] == STDIN_FILENO) {
+      (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+    } else {
+      dup2(in_pipe[0], STDIN_FILENO);
     }
-    setenv("PATH", child_path.c_str(), 1);
-    unsetenv("ELECTRON_RUN_AS_NODE");
-    unsetenv("APPDIR");
-    unsetenv("APPIMAGE");
+    if (out_pipe[1] == STDOUT_FILENO) {
+      (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
+    } else {
+      dup2(out_pipe[1], STDOUT_FILENO);
+    }
+    if (err_pipe[1] == STDERR_FILENO) {
+      (void)fcntl(STDERR_FILENO, F_SETFD, 0);
+    } else {
+      dup2(err_pipe[1], STDERR_FILENO);
+    }
+    // Close all pipe fds above STDERR_FILENO (never close freshly bound 0/1/2).
+    const int pipe_fds[6] = {
+        in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]};
+    for (int fd : pipe_fds) {
+      if (fd > STDERR_FILENO) close(fd);
+    }
 
-    execvp(argv[0], argv.data());
-    const char* msg = "qi-acp: exec failed\n";
-    if (write(STDERR_FILENO, msg, std::strlen(msg)) < 0) {}
+    if (cwd_cstr) {
+      if (chdir(cwd_cstr) != 0) {}
+    }
+
+    execve(exec_cstr, argv.data(), envp.data());
+    static const char kExecErr[] = "qi-acp: exec failed\n";
+    if (write(STDERR_FILENO, kExecErr, sizeof(kExecErr) - 1) < 0) {}
     _exit(127);
   }
 
@@ -1334,10 +1443,22 @@ bool AcpManager::CallRpc(const std::string& method,
 }
 
 void AcpManager::ReaderLoop(int stdout_fd, int stderr_fd, uint64_t gen) {
+  static constexpr size_t kMaxRpcLineBytes = 4 * 1024 * 1024;
   std::string out_buf;
+  bool discarding_line = false;
   bool out_open = (stdout_fd >= 0);
   bool err_open = (stderr_fd >= 0);
   char chunk[8192];
+
+  auto dispatch_line = [&](std::string line) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    line = Trim(std::move(line));
+    if (line.empty() || line[0] != '{') return;
+    JsonValue parsed;
+    if (ParseJson(line, &parsed) && parsed.IsObject()) {
+      HandleIncomingJson(parsed, gen);
+    }
+  };
 
   while (out_open || err_open) {
     struct pollfd fds[2];
@@ -1362,18 +1483,42 @@ void AcpManager::ReaderLoop(int stdout_fd, int stderr_fd, uint64_t gen) {
     if (out_idx >= 0 && (fds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
       ssize_t n = read(stdout_fd, chunk, sizeof(chunk));
       if (n > 0) {
-        out_buf.append(chunk, static_cast<size_t>(n));
-        size_t nl = 0;
-        while ((nl = out_buf.find('\n')) != std::string::npos) {
-          std::string line = out_buf.substr(0, nl);
-          out_buf.erase(0, nl + 1);
-          if (!line.empty() && line.back() == '\r') line.pop_back();
-          line = Trim(line);
-          if (line.empty() || line[0] != '{') continue;
-          JsonValue parsed;
-          if (ParseJson(line, &parsed) && parsed.IsObject()) {
-            HandleIncomingJson(parsed, gen);
+        size_t len = static_cast<size_t>(n);
+        size_t pos = 0;
+        while (pos < len) {
+          const char* nl_ptr = static_cast<const char*>(std::memchr(chunk + pos, '\n', len - pos));
+          if (discarding_line) {
+            if (!nl_ptr) {
+              pos = len;
+              break;
+            }
+            pos = static_cast<size_t>(nl_ptr - chunk) + 1;
+            discarding_line = false;
+            out_buf.clear();
+            continue;
           }
+          if (!nl_ptr) {
+            size_t rem = len - pos;
+            if (rem > kMaxRpcLineBytes - out_buf.size()) {
+              out_buf.clear();
+              discarding_line = true;
+            } else {
+              out_buf.append(chunk + pos, rem);
+            }
+            pos = len;
+            break;
+          }
+          size_t seg = static_cast<size_t>(nl_ptr - (chunk + pos));
+          if (seg > kMaxRpcLineBytes - out_buf.size()) {
+            out_buf.clear();
+            pos = static_cast<size_t>(nl_ptr - chunk) + 1;
+            continue;
+          }
+          out_buf.append(chunk + pos, seg);
+          pos = static_cast<size_t>(nl_ptr - chunk) + 1;
+          std::string line = std::move(out_buf);
+          out_buf.clear();
+          dispatch_line(std::move(line));
         }
       } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
         out_open = false;
@@ -1434,15 +1579,24 @@ void AcpManager::HandleIncomingJson(const JsonValue& msg, uint64_t gen) {
     std::lock_guard<std::mutex> lock(mu_);
     if (gen_ != gen) return;
   }
-  const bool has_id = msg.Has("id") && !msg.Find("id")->IsNull();
-  const bool has_method = msg.Has("method");
+  const auto* id_val = msg.Find("id");
+  const auto* method_val = msg.Find("method");
 
-  if (has_id && has_method) {
-    HandleServerRequest(msg);
+  if (method_val != nullptr) {
+    // Reject malformed non-string or empty method without falling through to response handling.
+    if (!method_val->IsString() || method_val->str_val.empty()) return;
+    if (id_val != nullptr && !id_val->IsNull()) {
+      // JSON-RPC 2.0 server requests allow integer/number or string ids.
+      if (!id_val->IsNumber() && !id_val->IsString()) return;
+      HandleServerRequest(msg);
+    } else {
+      HandleServerNotification(msg);
+    }
     return;
   }
-  if (has_id) {
-    int64_t id = msg.GetInt("id", -1);
+
+  if (id_val != nullptr && id_val->IsNumber() && id_val->is_int) {
+    int64_t id = id_val->int_val;
     std::shared_ptr<PendingRpc> pending;
     {
       std::lock_guard<std::mutex> lock(rpc_mu_);
@@ -1453,23 +1607,20 @@ void AcpManager::HandleIncomingJson(const JsonValue& msg, uint64_t gen) {
     std::lock_guard<std::mutex> pl(pending->mu);
     if (!pending->done) {
       pending->done = true;
-      if (const auto* err = msg.Find("error"); err && err->IsObject()) {
+      if (const auto* err = msg.Find("error"); err && !err->IsNull()) {
         pending->ok = false;
         pending->error = ExtractAcpRpcError(*err);
-        pending->error_code = err->GetInt("code", -1);
+        pending->error_code = err->IsObject() ? err->GetInt("code", -1) : -1;
       } else if (const auto* res = msg.Find("result")) {
         pending->ok = true;
         pending->result = *res;
       } else {
-        pending->ok = true;
-        pending->result = JsonValue::Object();
+        pending->ok = false;
+        pending->error = "Malformed ACP JSON-RPC response (missing result and error)";
+        pending->error_code = -32600;
       }
     }
     pending->cv.notify_all();
-    return;
-  }
-  if (has_method) {
-    HandleServerNotification(msg);
   }
 }
 
@@ -1506,9 +1657,11 @@ void AcpManager::HandleServerRequest(const JsonValue& msg) {
       if (const auto* opts = params->Find("options"); opts && opts->IsArray()) {
         for (const auto& o : opts->arr_val) {
           if (!o.IsObject()) continue;
+          std::string oid = o.GetString("optionId");
+          if (oid.empty()) continue;
           std::map<std::string, JsonValue> entry;
-          entry["optionId"] = JsonValue::String(o.GetString("optionId"));
-          entry["name"] = JsonValue::String(o.GetString("name", o.GetString("optionId")));
+          entry["optionId"] = JsonValue::String(oid);
+          entry["name"] = JsonValue::String(o.GetString("name", oid));
           entry["kind"] = JsonValue::String(o.GetString("kind"));
           opts_json.push_back(JsonValue::Object(std::move(entry)));
         }
@@ -1790,9 +1943,23 @@ bool AcpManager::ConnectSync(const AcpHarness& harness,
     return false;
   }
 
+  std::string next_sid = sess_res.IsObject() ? sess_res.GetString("sessionId") : "";
+  if (next_sid.empty()) {
+    err = "ACP session/new returned empty sessionId";
+    StopProcess();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      state_.status = "error";
+      state_.error = err;
+    }
+    EmitState();
+    if (error_out) *error_out = err;
+    return false;
+  }
+
   {
     std::lock_guard<std::mutex> lock(mu_);
-    state_.session_id = sess_res.GetString("sessionId");
+    state_.session_id = next_sid;
     ParseAcpSessionCapabilities(sess_res, &state_);
     state_.status = "ready";
     state_.error.clear();
@@ -2134,16 +2301,19 @@ void AcpManager::NewSession(const Config& cfg) {
       JsonValue res;
       std::string err;
       if (CallRpc("session/new", JsonValue::Object(std::move(sp)), 20000, &res, &err)) {
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          state_.session_id = res.GetString("sessionId");
-          ParseAcpSessionCapabilities(res, &state_);
-          state_.error.clear();
-          state_.status = "ready";
+        std::string next_sid = res.IsObject() ? res.GetString("sessionId") : "";
+        if (!next_sid.empty()) {
+          {
+            std::lock_guard<std::mutex> lock(mu_);
+            state_.session_id = next_sid;
+            ParseAcpSessionCapabilities(res, &state_);
+            state_.error.clear();
+            state_.status = "ready";
+          }
+          ApplyPreferredModelAndEffort(pref_model, pref_effort);
+          EmitState();
+          return;
         }
-        ApplyPreferredModelAndEffort(pref_model, pref_effort);
-        EmitState();
-        return;
       }
     }
     // Fallback: reconnect cleanly

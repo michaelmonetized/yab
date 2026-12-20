@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -13,7 +14,7 @@ class Blocker {
   static Blocker& Instance();
 
   void Load(const std::string& data_dir);
-  void Save() const;
+  bool Save() const;
 
   bool ShouldBlock(const std::string& request_url, const std::string& page_host) const;
   bool IsSiteAllowed(const std::string& host) const;
@@ -31,6 +32,7 @@ class Blocker {
 
  private:
   Blocker();
+  mutable std::mutex mu_;
   std::string data_dir_;
   std::set<std::string> blocked_domains_;
   std::set<std::string> allow_hosts_;

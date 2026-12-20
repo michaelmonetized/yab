@@ -309,6 +309,7 @@ inline const char* kPageHelperBootstrap = R"JS(
     if (data.image) {
       const img = document.createElement('img');
       img.className = 'thumb';
+      img.referrerPolicy = 'no-referrer';
       img.src = data.image;
       img.onerror = () => img.remove();
       card.appendChild(img);

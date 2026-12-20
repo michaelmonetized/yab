@@ -3,6 +3,7 @@
 #include "config.h"
 #include "keyring_dbus.h"
 #include "mini_json.h"
+#include "net_preview_parse.h"
 #include "paths.h"
 #include "profile_compat.h"
 #include "qi_features.h"
@@ -76,6 +77,11 @@ struct TestSandbox {
     ::unsetenv("DESKTOP_SESSION");
     ::unsetenv("DBUS_SESSION_BUS_ADDRESS");
     ::unsetenv("GNOME_KEYRING_CONTROL");
+    ::unsetenv("MISE_DATA_DIR");
+    ::unsetenv("QI_AGENT_API_KEY");
+    ::unsetenv("OMAWEB_AGENT_API_KEY");
+    ::unsetenv("OPENAI_API_KEY");
+    ::unsetenv("XAI_API_KEY");
     // Scan environ and unset all QI_KEYRING_* variables.
     std::vector<std::string> keyring_vars;
     for (size_t i = 0; environ && environ[i]; ++i) {
@@ -1447,6 +1453,488 @@ for line in sys.stdin:
     ::unlink(slock.c_str());
     ::symlink("malformed_no_dash", slock.c_str());
     CHECK(qi::LiveLockHolder(lock_dir.string()).empty());
+  }
+
+  // 16. Daily-driver persistence, URL/blocker, link-preview, mini_json & ACP hardening
+  {
+    auto count_tmp_files = [](const fs::path& dir) {
+      int n = 0;
+      std::error_code ec;
+      for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (e.path().filename().string().rfind(".qi.tmp.", 0) == 0) ++n;
+      }
+      return n;
+    };
+
+    // 16a. Atomic symlink-safe SaveConfig, ReadRegularFileNoFollow & TOML round-trip
+    {
+      fs::path cdir = tmp / "cfg-hardening";
+      fs::create_directories(cdir);
+      fs::path cpath = cdir / "config.toml";
+      {
+        std::ofstream out(cpath);
+        out << "# Header comment\r\n"
+            << "sidebar_width = 5000000000\r\n"
+            << "archive_after_hours = 99999999999999999999999999\r\n"
+            << "[agent]\r\n"
+            << "acp_harness = \"codex-acp\"\r\n"
+            << "[custom_section]\r\n"
+            << "keep_me = \"yes\"\r\n";
+      }
+      auto c = qi::LoadConfig(cpath.string());
+      CHECK(c.sidebar_width == 440);       // 64-bit long clamped to hi (no 32-bit int wrap!)
+      CHECK(c.archive_after_hours == 12);  // ERANGE falls back to default 12
+
+      c.agent_acp_custom_args = "  --prompt \"hello \\\\ world\"\nline2\t\x01  ";
+      CHECK(qi::SaveConfig(c, cpath.string()));
+      struct stat st {};
+      CHECK(::lstat(cpath.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+      CHECK(count_tmp_files(cdir) == 0);
+
+      auto c2 = qi::LoadConfig(cpath.string());
+      CHECK(c2.agent_acp_custom_args == c.agent_acp_custom_args);
+      std::string saved_toml = ReadAllStr(cpath);
+      CHECK(saved_toml.find("# Header comment") != std::string::npos);
+      CHECK(saved_toml.find("[custom_section]") != std::string::npos);
+      CHECK(saved_toml.find("keep_me = \"yes\"") != std::string::npos);
+      // Verify agent keys were flushed BEFORE [custom_section], not appended under it.
+      CHECK(saved_toml.find("acp_custom_args") < saved_toml.find("[custom_section]"));
+
+      // Refuse existing-victim symlink target (victim untouched, zero temp files!)
+      fs::path victim = tmp / "cfg-victim.txt";
+      std::ofstream(victim) << "DO_NOT_TOUCH";
+      fs::path sym_cfg = cdir / "sym-config.toml";
+      ::symlink(victim.c_str(), sym_cfg.c_str());
+      CHECK(!qi::SaveConfig(c, sym_cfg.string()));
+      CHECK(ReadAllStr(victim) == "DO_NOT_TOUCH");
+      CHECK(count_tmp_files(cdir) == 0);
+
+      // Refuse dangling symlink target
+      fs::path dang_target = tmp / "never-created.toml";
+      fs::path dang_cfg = cdir / "dang-config.toml";
+      ::symlink(dang_target.c_str(), dang_cfg.c_str());
+      CHECK(!qi::SaveConfig(c, dang_cfg.string()));
+      CHECK(!fs::exists(dang_target));
+      CHECK(count_tmp_files(cdir) == 0);
+
+      // Refuse symlinked parent dir
+      fs::path real_pdir = tmp / "real-pdir";
+      fs::create_directories(real_pdir);
+      fs::path sym_pdir = tmp / "sym-pdir";
+      ::symlink(real_pdir.c_str(), sym_pdir.c_str());
+      CHECK(!qi::SaveConfig(c, (sym_pdir / "config.toml").string()));
+      CHECK(!fs::exists(real_pdir / "config.toml"));
+
+      // ReadRegularFileNoFollow refuses FIFO without hanging and enforces max_bytes without truncation
+      fs::path fifo_p = cdir / "test.fifo";
+      ::mkfifo(fifo_p.c_str(), 0600);
+      std::string dummy;
+      bool existed = false;
+      CHECK(!qi::ReadRegularFileNoFollow(fifo_p.string(), &dummy, &existed));
+      CHECK(!qi::SaveConfig(c, fifo_p.string()));
+      CHECK(!qi::ReadRegularFileNoFollow(cpath.string(), &dummy, &existed, 8));
+    }
+
+    // 16b. URL / host normalization, strict scheme allowlist & HasAgentApiKey
+    {
+      qi::Config ucfg;
+      ucfg.search = "https://kagi.com/search?q={}";
+
+      CHECK(qi::LooksLikeUrl("HTTPS://Example.COM/Path"));
+      CHECK(qi::NormalizeInputToUrl("HTTPS://Example.COM/Path", ucfg) == "https://Example.COM/Path");
+      CHECK(qi::NormalizeInputToUrl("CHROME://Extensions", ucfg) == "chrome://Extensions");
+      CHECK(qi::NormalizeInputToUrl("ABOUT:blank", ucfg) == "about:blank");
+      CHECK(qi::NormalizeInputToUrl("QI://ui/newtab.html", ucfg) == "qi://ui/newtab.html");
+      CHECK(qi::LooksLikeUrl("LOCALHOST:3000"));
+      CHECK(qi::NormalizeInputToUrl("LOCALHOST:3000", ucfg) == "http://LOCALHOST:3000");
+      CHECK(qi::NormalizeInputToUrl("app.localhost:3000", ucfg) == "http://app.localhost:3000");
+      CHECK(qi::NormalizeInputToUrl("LOCALHOST.:8080/api", ucfg) == "http://LOCALHOST.:8080/api");
+      CHECK(qi::LooksLikeUrl("example.com."));
+      CHECK(qi::NormalizeInputToUrl("example.com.", ucfg) == "https://example.com.");
+      CHECK(qi::NormalizeInputToUrl("Example.COM.:8443/p", ucfg) == "https://Example.COM.:8443/p");
+      CHECK(!qi::LooksLikeUrl("e.g."));
+      CHECK(!qi::LooksLikeUrl("foo."));
+      CHECK(!qi::LooksLikeUrl("3.14"));
+      CHECK(!qi::LooksLikeUrl(".hidden"));
+      CHECK(!qi::LooksLikeUrl("a..b.com"));
+      CHECK(!qi::LooksLikeUrl("example.com:99999"));
+      CHECK(!qi::LooksLikeUrl("example.com:abc"));
+      CHECK(!qi::LooksLikeUrl("127.0.0.1foo"));
+      CHECK(qi::NormalizeInputToUrl("127.0.0.1:8000", ucfg) == "http://127.0.0.1:8000");
+      CHECK(qi::NormalizeInputToUrl("[::1]:8080/api", ucfg) == "http://[::1]:8080/api");
+      CHECK(qi::NormalizeInputToUrl("[2001:db8::1]:8443", ucfg) == "https://[2001:db8::1]:8443");
+      CHECK(qi::LooksLikeUrl("youtube.com/@mkbhd"));
+      CHECK(qi::LooksLikeUrl("npmjs.com/package/@scope/pkg"));
+      CHECK(qi::LooksLikeUrl("en.wikipedia.org/wiki/C++:_Title"));
+      CHECK(qi::LooksLikeUrl("http://router/status"));
+      CHECK(qi::LooksLikeUrl("https://user@example.com/path"));
+      CHECK(!qi::LooksLikeUrl("alice@example.com"));
+      CHECK(!qi::LooksLikeUrl("google.com@evil.com"));
+      CHECK(!qi::LooksLikeUrl("what does https:// mean"));
+      CHECK(qi::NormalizeInputToUrl("what does https:// mean", ucfg).rfind("https://kagi.com/search?q=", 0) == 0);
+
+      // Control chars never pass through as raw URLs
+      std::string ctrl_out = qi::NormalizeInputToUrl("https://example.com\r\nX-Hdr: 1", ucfg);
+      CHECK(ctrl_out.rfind("https://kagi.com/search?q=", 0) == 0);
+      CHECK(ctrl_out.find('\r') == std::string::npos && ctrl_out.find('\n') == std::string::npos);
+      CHECK(qi::NormalizeInputToUrl("\x01\x02", ucfg) == "qi://ui/newtab.html");
+
+      // Strict scheme allowlist blocks javascript:, vbscript:, data:, blob:, smb:, empty internal targets
+      for (const char* bad : {"javascript:alert(1)",
+                              "javascript:alert(document.cookie)",
+                              "javascript://%0aalert(1)",
+                              "vbscript:msgbox(1)",
+                              "data:text/html,<script>1</script>",
+                              "blob:https://example.com/id",
+                              "smb://host/share",
+                              "chrome://",
+                              "qi://",
+                              "about:",
+                              "about://blank",
+                              "chrome://user@settings",
+                              "file://evil.com/etc/passwd",
+                              "file://localhost.evil.com/x",
+                              "file://localhost@evil.com/x",
+                              "file:////evil/share",
+                              "file:///\\evil/share"}) {
+        CHECK(!qi::LooksLikeUrl(bad));
+        CHECK(qi::NormalizeInputToUrl(bad, ucfg).rfind("https://kagi.com/search?q=", 0) == 0);
+      }
+      CHECK(qi::NormalizeInputToUrl("FILE:///tmp/a.html", ucfg) == "file:///tmp/a.html");
+      CHECK(qi::NormalizeInputToUrl("FILE://LOCALHOST/tmp/a.html", ucfg) == "file://localhost/tmp/a.html");
+      CHECK(qi::NormalizeInputToUrl("/home/user/My Doc.html", ucfg) == "file:///home/user/My Doc.html");
+      CHECK(qi::NormalizeInputToUrl("//evil.com/x", ucfg).rfind("https://kagi.com/search?q=", 0) == 0);
+      CHECK(qi::NormalizeInputToUrl("/\\evil.com/x", ucfg).rfind("https://kagi.com/search?q=", 0) == 0);
+
+      // HasAgentApiKey host check (zero substring spoofing!)
+      qi::Config kcfg;
+      kcfg.agent_endpoint = "http://localhost:11434/v1";
+      CHECK(qi::HasAgentApiKey(kcfg));
+      kcfg.agent_endpoint = "http://127.0.0.1:8080/v1";
+      CHECK(qi::HasAgentApiKey(kcfg));
+      kcfg.agent_endpoint = "http://[::1]:11434/v1";
+      CHECK(qi::HasAgentApiKey(kcfg));
+      kcfg.agent_endpoint = "https://localhost.evil.com/v1";
+      CHECK(!qi::HasAgentApiKey(kcfg));
+      kcfg.agent_endpoint = "https://evil.com/?x=127.0.0.1";
+      CHECK(!qi::HasAgentApiKey(kcfg));
+    }
+
+    // 16c. Blocker host/scheme/backslash/root-dot/selector/atomic-save hardening
+    {
+      CHECK(qi::Blocker::ExtractHost("HTTPS://AD.DOUBLECLICK.NET.:443/ad.js") == "ad.doubleclick.net");
+      CHECK(qi::Blocker::ExtractHost("https://u:p@doubleclick.net:443/x") == "doubleclick.net");
+      CHECK(qi::Blocker::ExtractHost("https://doubleclick.net\\foo") == "doubleclick.net");
+      CHECK(qi::Blocker::ExtractHost("http://127.0.0.1\\@example.com/") == "127.0.0.1");
+      CHECK(qi::Blocker::ExtractHost("https://doubleclick.net:/ad.js") == "doubleclick.net");
+      CHECK(qi::Blocker::ExtractHost("https://doubleclick.net/ad.js?q=a b") == "doubleclick.net");
+      CHECK(qi::Blocker::ExtractHost("http://[::1]:8080/x") == "[::1]");
+      CHECK(qi::Blocker::ExtractHost("http://[::1").empty());
+      CHECK(qi::Blocker::ExtractHost("http://[::1]junk/").empty());
+      CHECK(qi::Blocker::ExtractHost("http://example.com:99999/").empty());
+      CHECK(qi::Blocker::ExtractHost("://doubleclick.net/").empty());
+      CHECK(qi::Blocker::ExtractHost("https://doubleclick.net/ad.js\n").empty());
+
+      fs::path bdir1 = tmp / "blocker-1";
+      auto& blk = qi::Blocker::Instance();
+      blk.Load(bdir1.string());
+      CHECK(blk.ShouldBlock("HTTPS://doubleclick.net/ad.js", "example.com"));
+      CHECK(blk.ShouldBlock("https://doubleclick.net./ad.js", "example.com"));
+      CHECK(blk.ShouldBlock("https://doubleclick.net\\foo", "example.com"));
+      CHECK(blk.ShouldBlock("https://doubleclick.net/ad.js?q=a b", "example.com"));
+      CHECK(blk.ShouldBlock("https://u:p@pagead2.googlesyndication.com:443/x", "example.com"));
+
+      blk.SetSiteAllowed("WWW.Example.COM.", true);
+      CHECK(blk.IsSiteAllowed("example.com"));
+      CHECK(!blk.ShouldBlock("https://doubleclick.net./ad.js", "www.example.com."));
+      struct stat bst {};
+      CHECK(::lstat((bdir1 / "blocker-allow.txt").c_str(), &bst) == 0 && (bst.st_mode & 0777) == 0600);
+      CHECK(::lstat((bdir1 / "hidden-elements.tsv").c_str(), &bst) == 0 && (bst.st_mode & 0777) == 0600);
+      CHECK(count_tmp_files(bdir1) == 0);
+
+      // Hidden-selector sanitization (TSV & CSS @import/brace/comment/tag injection)
+      blk.AddHiddenSelector("Example.COM.", "  #ad-banner  ");
+      blk.AddHiddenSelector("example.com", ".promo > div:nth-of-type(2)");
+      blk.AddHiddenSelector("example.com", ".\\@container");
+      blk.AddHiddenSelector("example.com", ".ad\nevil.com\tbody");
+      blk.AddHiddenSelector("example.com", ".ad\tcol");
+      blk.AddHiddenSelector("example.com", "@import url(https://evil.com/x.css)");
+      blk.AddHiddenSelector("example.com", ".a { color: red }");
+      blk.AddHiddenSelector("example.com", ".a; .b");
+      blk.AddHiddenSelector("example.com", ".a /* comment */");
+      blk.AddHiddenSelector("example.com", "</STYLE><script>");
+      blk.AddHiddenSelector("example.com", std::string(600, 'a'));
+      auto sels = blk.HiddenSelectorsFor("www.example.com.");
+      CHECK(sels.size() == 3);
+      CHECK(sels[0] == "#ad-banner" && sels[1] == ".promo > div:nth-of-type(2)" && sels[2] == ".\\@container");
+
+      // CRLF Load + dedup + poisoned line filtering
+      fs::path bdir2 = tmp / "blocker-2";
+      fs::create_directories(bdir2);
+      {
+        std::ofstream out(bdir2 / "hidden-elements.tsv");
+        out << "WWW.News.ORG.\t.banner\r\n"
+            << "news.org\t.banner\r\n"
+            << "news.org\t@import url(x)\r\n"
+            << "news.org\t.bad{color:red}\r\n";
+      }
+      blk.Load(bdir2.string());
+      auto loaded_sels = blk.HiddenSelectorsFor("news.org");
+      CHECK(loaded_sels.size() == 1 && loaded_sels[0] == ".banner");
+
+      // Symlink refusal on Blocker::Save (file & parent dir)
+      fs::path bdir3 = tmp / "blocker-sym";
+      fs::create_directories(bdir3);
+      fs::path bvictim = tmp / "blocker-victim.txt";
+      std::ofstream(bvictim) << "KEEP_INTACT";
+      ::symlink(bvictim.c_str(), (bdir3 / "blocker-allow.txt").c_str());
+      blk.Load(bdir3.string());
+      CHECK(!blk.Save());
+      CHECK(ReadAllStr(bvictim) == "KEEP_INTACT");
+      CHECK(count_tmp_files(bdir3) == 0);
+
+      fs::path bsym_dir = tmp / "blocker-sym-dir";
+      ::symlink(bdir2.c_str(), bsym_dir.c_str());
+      blk.Load(bsym_dir.string());
+      CHECK(!blk.Save());
+    }
+
+    // 16d. Link Preview SSRF URL validation, redirect resolution, entity decoding & UTF-8 truncation
+    {
+      CHECK(qi::IsSafeLinkPreviewUrl("https://example.com/article"));
+      CHECK(qi::IsSafeLinkPreviewUrl("HTTPS://GitHub.COM/org/repo"));
+      CHECK(qi::IsSafeLinkPreviewUrl("https://youtube.com/@mkbhd"));
+      CHECK(qi::IsSafeLinkPreviewUrl("https://www.npmjs.com/package/@scope/pkg"));
+      CHECK(qi::IsSafeLinkPreviewUrl("https://example.com./page"));
+      CHECK(qi::IsSafeLinkPreviewUrl("http://[2001:4860:4860::8888]/"));
+
+      for (const char* unsafe : {"file:///etc/passwd",
+                                 "chrome://settings",
+                                 "qi://ui/newtab.html",
+                                 "javascript:alert(1)",
+                                 "data:text/html,hi",
+                                 "https://user:pass@example.com/",
+                                 "http://127.0.0.1\\@example.com/",
+                                 "http://localhost/",
+                                 "http://localhost./",
+                                 "http://sub.localhost/",
+                                 "http://printer.local/",
+                                 "http://metadata.google.internal/",
+                                 "http://metadata/",
+                                 "http://127.0.0.1/",
+                                 "http://127.0.0.1./",
+                                 "http://0.0.0.0/",
+                                 "http://10.0.0.1/",
+                                 "http://172.16.0.1/",
+                                 "http://192.168.1.1/",
+                                 "http://100.64.0.1/",
+                                 "http://169.254.169.254/latest/meta-data/",
+                                 "http://224.0.0.1/",
+                                 "http://2130706433/",
+                                 "http://0x7f000001/",
+                                 "http://0177.0.0.1/",
+                                 "http://127.1/",
+                                 "http://[::1]/",
+                                 "http://[::]/",
+                                 "http://[::127.0.0.1]/",
+                                 "http://[::ffff:127.0.0.1]/",
+                                 "http://[::ffff:7f00:1]/",
+                                 "http://[::ffff:169.254.169.254]/",
+                                 "http://[fd00:ec2::254]/",
+                                 "http://[fe80::1]/",
+                                 "http://[fe80::1%25eth0]/",
+                                 "http://[ff02::1]/",
+                                 "http://[64:ff9b::127.0.0.1]/",
+                                 "https://example.com/a\r\nb",
+                                 "https://example.com/a b"}) {
+        CHECK(!qi::IsSafeLinkPreviewUrl(unsafe));
+      }
+
+      // Redirect resolution (including protocol-relative //127.0.0.1 catch)
+      std::string redir_priv = qi::ResolveRedirectUrl("https://example.com/a/b", "//127.0.0.1/admin");
+      CHECK(redir_priv == "https://127.0.0.1/admin");
+      CHECK(!qi::IsSafeLinkPreviewUrl(redir_priv));
+      CHECK(qi::ResolveRedirectUrl("https://example.com/a/b", "/next") == "https://example.com/next");
+      CHECK(qi::ResolveRedirectUrl("https://example.com/a/b", "c.html") == "https://example.com/a/c.html");
+
+      // Single-pass HTML entity decoding (NO double-decode!)
+      CHECK(qi::DecodeHtmlEntities("&amp;lt;script&amp;gt;") == "&lt;script&gt;");
+      CHECK(qi::DecodeHtmlEntities("&amp;#39;") == "&#39;");
+      CHECK(qi::DecodeHtmlEntities("A&#x27;s &amp; &#66; &#0; &#xD800; &#999999999;") == "A's & B");
+
+      // UTF-8 boundary-safe truncation (never splits multi-byte sequences!)
+      std::string utf8_mix = "abc\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x9A\x80z";  // 3 + 2 + 3 + 4 + 1 = 13 bytes
+      std::string tr1 = qi::TruncateUtf8(utf8_mix, 10, "...");             // limit=7 -> fits "abc"(3)+"é"(2)=5 (next "中" is 3 -> 8>7)
+      CHECK(tr1 == "abc\xC3\xA9...");
+      CHECK(tr1.size() <= 10);
+      std::string tr2 = qi::TruncateUtf8(utf8_mix, 11, "...");             // limit=8 -> fits "abcé中"(8)
+      CHECK(tr2 == "abc\xC3\xA9\xE4\xB8\xAD...");
+      CHECK(tr2.size() <= 11);
+
+      // ParseHtmlMetadata: sequential attr tokenizer, tag boundaries, quote-aware '>', safe og:image
+      std::string html =
+          "<html><head>"
+          "<titlebar>Wrong</titlebar>"
+          "<title>Real &amp;lt;Title&amp;gt;</title>"
+          "<meta data-name=\"bogus\" name = \"description\" content=\"a > b &amp; c\">"
+          "<meta property=\"og:image\" content=\"http://127.0.0.1:8080/internal.png\">"
+          "</head></html>";
+      auto meta1 = qi::ParseHtmlMetadata("https://example.com/p", html);
+      CHECK(meta1.ok);
+      CHECK(meta1.title == "Real &lt;Title&gt;");
+      CHECK(meta1.description == "a > b & c");
+      CHECK(meta1.image.empty());  // unsafe loopback og:image rejected!
+      CHECK(meta1.ToJson().find("Real &lt;Title&gt;") != std::string::npos);
+
+      std::string html2 =
+          "<meta property=\"og:image\" content=\"https://cdn.example.com/img.png\">";
+      auto meta2 = qi::ParseHtmlMetadata("https://example.com/p", html2);
+      CHECK(meta2.image == "https://cdn.example.com/img.png");
+    }
+
+    // 16e. mini_json numeric overflow / IEEE-754 int64 boundary UB guards
+    {
+      qi::JsonValue j;
+      CHECK(qi::ParseJson(R"({"big":1e300,"edge":9223372036854775808,"ok":42})", &j));
+      CHECK(j.GetInt("ok", -7) == 42);
+      CHECK(j.GetInt("big", -7) == -7);
+      CHECK(j.GetInt("edge", -7) == -7);
+      qi::JsonValue ovf;
+      CHECK(!qi::ParseJson("{\"x\":1e400}", &ovf));
+    }
+
+    // 16f. ACP env sanitization, mise traversal/escape, malformed JSON-RPC & >4 MiB line cap
+    {
+      std::string e1 = "HOME=/home/test";
+      std::string e2 = "PATH=/old/bin";
+      std::string e3 = "ELECTRON_RUN_AS_NODE=1";
+      std::string e4 = "APPDIR=/tmp/app";
+      std::string e5 = "APPIMAGE=/tmp/app.AppImage";
+      std::string e6 = "OWD=/tmp";
+      std::string e7 = "LD_LIBRARY_PATH=/evil";
+      std::string e8 = "LD_PRELOAD=/evil.so";
+      std::string e9 = "QI_KEYRING_APP=chrome";
+      std::string e10 = "USER=michael";
+      char* raw_env[] = {e1.data(), e2.data(), e3.data(), e4.data(), e5.data(),
+                         e6.data(), e7.data(), e8.data(), e9.data(), e10.data(), nullptr};
+      auto child_env = qi::BuildAcpChildEnv(raw_env, "/clean/bin");
+      CHECK(child_env.size() == 3);
+      bool saw_home = false, saw_user = false, saw_path = false;
+      for (const auto& s : child_env) {
+        if (s == "HOME=/home/test") saw_home = true;
+        if (s == "USER=michael") saw_user = true;
+        if (s == "PATH=/clean/bin") saw_path = true;
+      }
+      CHECK(saw_home && saw_user && saw_path);
+
+      // ExtractAcpRpcError handles malformed string error
+      CHECK(qi::ExtractAcpRpcError(qi::JsonValue::String("string boom")) == "string boom");
+
+      // mise wrapper path traversal & latest symlink escape fail closed + zero MISE_DATA_DIR leak
+      fs::path mhome = tmp / "mise-sec";
+      fs::path mbin = mhome / "bin";
+      fs::path minstall = mhome / "installs";
+      fs::path moutside = tmp / "mise-outside";
+      fs::create_directories(mbin);
+      fs::create_directories(minstall / "gemini");
+      fs::create_directories(moutside);
+      auto mk_ex = [](const fs::path& p, const std::string& body) {
+        std::ofstream out(p);
+        out << body;
+        out.close();
+        ::chmod(p.c_str(), 0755);
+      };
+      mk_ex(moutside / "claude", "#!/bin/sh\nexit 0\n");
+      mk_ex(moutside / "gemini", "#!/bin/sh\nexit 0\n");
+      mk_ex(mbin / "claude", "#!/bin/bash\nexec mise x \"../../mise-outside\" -- claude \"$@\"\n");
+      ::symlink(moutside.c_str(), (minstall / "gemini" / "latest").c_str());
+
+      qi::AcpDiscoveryEnv menv{mhome.string(), mbin.string(), minstall.string()};
+      CHECK(qi::ResolveInstalledExecutable("claude", &menv).empty());
+      CHECK(qi::ResolveInstalledExecutable("gemini", &menv).empty());
+
+      // Ambient MISE_DATA_DIR must NOT leak when env_override is supplied with empty mise_installs_dir
+      fs::path ambient_mise = tmp / "ambient-mise";
+      fs::create_directories(ambient_mise / "installs" / "opencode" / "1.0");
+      mk_ex(ambient_mise / "installs" / "opencode" / "1.0" / "opencode", "#!/bin/sh\nexit 0\n");
+      ::setenv("MISE_DATA_DIR", ambient_mise.c_str(), 1);
+      qi::AcpDiscoveryEnv iso_env{mhome.string(), "", ""};
+      CHECK(qi::ResolveInstalledExecutable("opencode", &iso_env).empty());
+      ::unsetenv("MISE_DATA_DIR");
+
+      // Mock malformed ACP server: string error, missing result+error, non-string method, >4 MiB line, empty sessionId
+      fs::path bad_acp = tmp / "bad-acp.py";
+      {
+        std::ofstream out(bad_acp);
+        out << R"PY(#!/usr/bin/env python3
+import json, os, sys
+mode = os.environ.get("QI_TEST_ACP_MODE", "normal")
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    try:
+        if m == "initialize":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+        elif m == "session/new":
+            sid = "" if mode == "empty_sid" else "s-ok"
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":sid}}), flush=True)
+        elif m == "session/prompt":
+            text = msg["params"]["prompt"][0]["text"]
+            if text == "str_err":
+                print(json.dumps({"jsonrpc":"2.0","id":mid,"error":"string boom"}), flush=True)
+            elif text == "empty_resp":
+                print(json.dumps({"jsonrpc":"2.0","id":mid}), flush=True)
+            elif text == "oversized":
+                # Emit non-string method noise, then 4 MiB + 16 KiB unbroken line, then valid response.
+                print(json.dumps({"jsonrpc":"2.0","id":mid,"method":123}), flush=True)
+                sys.stdout.write("{" + ("x" * (4 * 1024 * 1024 + 16384)) + "\n")
+                sys.stdout.flush()
+                print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+    except BrokenPipeError:
+        break
+)PY";
+      }
+      ::chmod(bad_acp.c_str(), 0755);
+
+      qi::AcpHarness bh;
+      bh.id = "badmock";
+      bh.name = "BadMock";
+      bh.installed = true;
+      bh.transport = "native";
+      bh.command = bad_acp.string();
+
+      // Symlinked acp-prefs.json must NOT overwrite victim file
+      fs::path pvictim = tmp / "acp-victim.json";
+      std::ofstream(pvictim) << "{\"keep\":true}";
+      fs::path sym_prefs = tmp / "sym-acp-prefs.json";
+      ::symlink(pvictim.c_str(), sym_prefs.c_str());
+
+      {
+        qi::AcpManager mgr(sym_prefs.string(), tmp.string());
+        std::string err, stop;
+        CHECK(mgr.ConnectSync(bh, "", "", &err));
+        CHECK(ReadAllStr(pvictim) == "{\"keep\":true}");
+        CHECK(!mgr.PromptSync("p1", "str_err", &stop, &err));
+        CHECK(err == "string boom");
+        CHECK(!mgr.PromptSync("p2", "empty_resp", &stop, &err));
+        CHECK(err.find("Malformed") != std::string::npos);
+        CHECK(mgr.PromptSync("p3", "oversized", &stop, &err));
+        CHECK(stop == "end_turn");
+        mgr.Shutdown();
+      }
+      {
+        ::setenv("QI_TEST_ACP_MODE", "empty_sid", 1);
+        qi::AcpManager mgr((tmp / "acp-empty-sid.json").string(), tmp.string());
+        std::string err;
+        CHECK(!mgr.ConnectSync(bh, "", "", &err));
+        CHECK(err.find("empty sessionId") != std::string::npos);
+        mgr.Shutdown();
+        ::unsetenv("QI_TEST_ACP_MODE");
+      }
+    }
   }
 }
 

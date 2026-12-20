@@ -47,6 +47,7 @@ set(QI_CORE_SRCS
   core/workspace.cc
   core/chrome_data.cc
   core/blocker.cc
+  core/net_preview_parse.cc
   core/net_preview.cc
   core/scheme.cc
   core/client.cc
@@ -116,6 +117,7 @@ add_executable(qi-tests
   core/acp.cc
   core/qi_features.cc
   core/blocker.cc
+  core/net_preview_parse.cc
   core/theme_parse.cc
   core/config.cc
   core/profile_compat.cc

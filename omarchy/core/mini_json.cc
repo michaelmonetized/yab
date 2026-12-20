@@ -3,6 +3,7 @@
 #include "theme.h"
 
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -29,7 +30,11 @@ JsonValue JsonValue::Number(double v) {
   JsonValue j;
   j.type = Type::Number;
   j.num_val = v;
-  j.int_val = static_cast<int64_t>(v);
+  if (std::isfinite(v) && v >= -9223372036854775808.0 && v < 9223372036854775808.0) {
+    j.int_val = static_cast<int64_t>(v);
+  } else {
+    j.int_val = 0;
+  }
   j.is_int = false;
   return j;
 }
@@ -71,7 +76,12 @@ bool JsonValue::GetBool(const std::string& key, bool fb) const {
 int64_t JsonValue::GetInt(const std::string& key, int64_t fb) const {
   const auto* v = Find(key);
   if (!v || !v->IsNumber()) return fb;
-  return v->is_int ? v->int_val : static_cast<int64_t>(v->num_val);
+  if (v->is_int) return v->int_val;
+  if (std::isfinite(v->num_val) && v->num_val >= -9223372036854775808.0 &&
+      v->num_val < 9223372036854775808.0) {
+    return static_cast<int64_t>(v->num_val);
+  }
+  return fb;
 }
 
 namespace {
@@ -265,16 +275,18 @@ class Parser {
     }
     std::string tok = s_.substr(start, pos_ - start);
     if (!is_float) {
+      errno = 0;
       char* end = nullptr;
       long long iv = std::strtoll(tok.c_str(), &end, 10);
-      if (end && *end == '\0') {
+      if (errno == 0 && end && *end == '\0') {
         *out = JsonValue::Int(static_cast<int64_t>(iv));
         return true;
       }
     }
+    errno = 0;
     char* end = nullptr;
     double dv = std::strtod(tok.c_str(), &end);
-    if (!end || *end != '\0') return Fail("number overflow");
+    if (errno == ERANGE || !end || *end != '\0' || !std::isfinite(dv)) return Fail("number overflow");
     *out = JsonValue::Number(dv);
     return true;
   }

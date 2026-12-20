@@ -1,21 +1,13 @@
 #pragma once
 
+#include "net_preview_parse.h"
+
 #include <functional>
 #include <string>
 
 #include "include/cef_request_context.h"
 
 namespace qi {
-
-struct LinkPreviewData {
-  std::string url;
-  std::string title;
-  std::string description;
-  std::string site_name;
-  std::string image;
-  bool ok = false;
-  std::string ToJson() const;
-};
 
 // Fetches lightweight HTML <head> metadata for Yab's Shift+Hover Link Preview Card.
 // Runs over Chromium's native CefURLRequest; caps download at 64 KB and caches in memory.
