@@ -8,6 +8,8 @@ import {
   invoke,
   isSafeSearchTemplateUrl,
   onEvent,
+  PermissionDecision,
+  PermissionsSnapshot,
   sanitizeCssColor,
 } from "../shared/bridge";
 import { clearChildren, createSafeIconImg, el } from "../shared/dom";
@@ -21,53 +23,75 @@ const SEARCH_PRESETS: Array<{ label: string; url: string }> = [
   { label: "Perplexity", url: "https://www.perplexity.ai/search?q={}" },
 ];
 
-const SHORTCUTS: Array<[string, string]> = [
-  ["Address / Command Bar", "Super+L / Ctrl+L / Alt+D / F6"],
-  ["New Tab / Switch Tab", "Super+T / Ctrl+T"],
-  ["Actions & Commands", "Ctrl+K"],
-  ["Pin / Unpin Sidebar", "Super+S / Ctrl+S"],
-  ["Cycle Sidebar (Full / Icons / Hidden)", "Super+Shift+B / Ctrl+Shift+B"],
-  ["Toggle Chrome Extensions Bar (LastPass)", "Ctrl+Shift+E"],
+const FALLBACK_SHORTCUTS: Array<[string, string]> = [
+  ["Address / Command Bar", "Super+L / F6"],
+  ["New Tab", "Super+T"],
+  ["Actions & Commands", "Super+K"],
+  ["Toggle Sidebar", "Super+S"],
+  ["Cycle Sidebar (Full / Icons / Hidden)", "Super+Shift+B"],
+  ["Toggle Chrome Extensions Bar (LastPass)", "Super+Shift+E"],
   ["Link Peek", "Shift+Click link"],
   ["Link Preview Card", "Shift+Hover link"],
-  ["Toggle Split View", "Ctrl+Alt+S"],
-  ["Toggle Reading Mode", "Ctrl+Alt+R"],
-  ["Hide Element on Page (Zap)", "Ctrl+Shift+H"],
-  ["AI Agent Panel", "Ctrl+Shift+A"],
-  ["Close Tab / Peek", "Super+W / Ctrl+W"],
-  ["Close Window", "Super+Shift+W / Ctrl+Shift+W"],
-  ["Reopen Closed Tab", "Super+Shift+T / Ctrl+Shift+T"],
-  ["Duplicate Tab", "Ctrl+D"],
-  ["Pin / Unpin Tab", "Super+Shift+D / Ctrl+Shift+D"],
+  ["Toggle Split View", "Super+Shift+S"],
+  ["Toggle Reading Mode", "Super+Alt+R"],
+  ["Hide Element on Page (Boost Zap)", "Super+Shift+H"],
+  ["Toggle AI Agent Panel", "Super+Shift+A"],
+  ["Close Tab / Peek", "Super+W"],
+  ["Close Window", "Super+Q / Super+Shift+W"],
+  ["Reopen Closed Tab", "Super+Shift+T"],
+  ["Duplicate Current Tab", "Super+Alt+T"],
+  ["Pin / Unpin Current Tab", "Super+Shift+D"],
   ["Add / Remove Favorite", "Super+D"],
-  ["Mute / Unmute Tab", "Super+M / Ctrl+M"],
-  ["Copy Page URL", "Super+Shift+C / Ctrl+Shift+C"],
-  ["Copy Page URL as Markdown", "Super+Alt+Shift+C / Ctrl+Alt+Shift+C"],
-  ["Previous / Next Tab", "Super+Alt+Up / Down / Ctrl+Shift+Tab / Ctrl+Tab"],
-  ["Tab 1..9 (9 = Last Tab)", "Super+1..9 / Ctrl+1..9 / Alt+1..9"],
-  ["Switch Space 1..9", "Ctrl+Alt+1 .. 9"],
-  ["Next / Previous Space", "Ctrl+Alt+Right / Left"],
-  ["New Space", "Ctrl+Alt+N"],
-  ["Back / Forward", "Super+[ / Super+] / Alt+Left / Alt+Right"],
-  ["Reload / Hard Reload", "Super+R / Super+Shift+R / Ctrl+R / Ctrl+Shift+R"],
-  ["Find in Page", "Super+F / Ctrl+F"],
-  ["Find Next / Previous", "Super+J / Super+K / Ctrl+G / Ctrl+Shift+G"],
-  ["History", "Super+H / Super+Alt+H / Ctrl+H"],
-  ["Downloads", "Super+Shift+E / Ctrl+Shift+J / Ctrl+J"],
-  ["Bookmarks / Archive", "Ctrl+Alt+B / Ctrl+Alt+A"],
-  ["Chrome Profiles", "Ctrl+Shift+M"],
-  ["Chrome Extensions Manager", "Ctrl+Shift+X"],
-  ["Settings", "Ctrl+,"],
-  ["View Page Source", "Super+Alt+J / Ctrl+U"],
-  ["Print Page", "Super+P / Ctrl+P"],
-  ["DevTools", "Super+Shift+I / Ctrl+Shift+I / F12"],
-  ["New Window / Private Window", "Super+N / Super+Shift+N / Ctrl+N / Ctrl+Shift+N"],
-  ["Zoom In / Out / Reset", "Super+= / Super+- / Super+Alt+Shift+0 / Ctrl+= / - / 0"],
-  ["Fullscreen", "F11"],
-  ["Quit Qi", "Ctrl+Q"],
+  ["Mute / Unmute Current Tab", "Super+M"],
+  ["Copy Current URL", "Super+Shift+C"],
+  ["Copy URL as Markdown", "Super+Alt+Shift+C"],
+  ["Next / Previous Tab", "Super+Alt+J / Super+Alt+K"],
+  ["Tab 1..9 (9 = Last Tab)", "Super+1..9"],
+  ["Next / Previous Space", "Super+Alt+Right / Super+Alt+Left"],
+  ["New Space", "Super+Alt+N"],
+  ["Back / Forward", "Super+Delete / Super+\\ (or Super+[ / Super+])"],
+  ["Reload Page", "Super+R"],
+  ["Hard Reload (Bypass Cache)", "Super+Shift+R"],
+  ["Find in Page", "Super+F"],
+  ["Find Next Match", "Super+J"],
+  ["Find Previous Match", "Super+Shift+J"],
+  ["Open History", "Super+H"],
+  ["Open Downloads", "Super+Shift+O"],
+  ["Open Bookmarks", "Super+Alt+B"],
+  ["Open Archived Tabs", "Super+Shift+Y"],
+  ["Switch Chrome Profile", "Super+Shift+M"],
+  ["Manage Chrome Extensions", "Super+Shift+X"],
+  ["Open Settings", "Super+."],
+  ["View Page Source", "Super+U"],
+  ["Print Page", "Super+P"],
+  ["Toggle Developer Tools", "Super+Shift+I / F12"],
+  ["New Window", "Super+N"],
+  ["New Private Window", "Super+Shift+N"],
+  ["Zoom In / Out / Reset", "Super+= / Super+- / Super+Alt+Shift+0"],
+  ["Toggle Fullscreen", "F11"],
 ];
 
-const VALID_SECTIONS = ["general", "peek", "theme", "extensions", "blocking", "agent", "keys"] as const;
+const PERM_DECISIONS = ["ask", "allow", "block"] as const;
+const PERM_CAPABILITIES: Array<{
+  key: "camera" | "microphone" | "notifications" | "screen_share";
+  label: string;
+}> = [
+  { key: "camera", label: "Camera" },
+  { key: "microphone", label: "Microphone" },
+  { key: "notifications", label: "Notifications" },
+  { key: "screen_share", label: "Screen Share" },
+];
+
+const VALID_SECTIONS = [
+  "general",
+  "peek",
+  "theme",
+  "extensions",
+  "blocking",
+  "privacy",
+  "agent",
+  "keys",
+] as const;
 type Section = (typeof VALID_SECTIONS)[number];
 
 export function mountSettings(): () => void {
@@ -77,8 +101,10 @@ export function mountSettings(): () => void {
   let disposed = false;
   let boot: BootstrapState | null = null;
   let acp: AcpSnapshot | null = null;
+  let perms: PermissionsSnapshot | null = null;
   let section: Section = "general";
   let acpReqSeq = 0;
+  let permReqSeq = 0;
 
   async function savePatch(patch: Record<string, any>) {
     try {
@@ -107,6 +133,18 @@ export function mountSettings(): () => void {
           if (disposed || seq !== acpReqSeq || section !== "agent") return;
           if (snap && typeof snap === "object") {
             acp = snap;
+            render();
+          }
+        })
+        .catch(() => {});
+    }
+    if (section === "privacy") {
+      const seq = ++permReqSeq;
+      invoke<PermissionsSnapshot>("permissions.list")
+        .then((snap) => {
+          if (disposed || seq !== permReqSeq || section !== "privacy") return;
+          if (snap && typeof snap === "object") {
+            perms = snap;
             render();
           }
         })
@@ -289,7 +327,7 @@ export function mountSettings(): () => void {
       bar.style.gap = "8px";
       bar.style.marginBottom = "16px";
       bar.style.flexWrap = "wrap";
-      const b1 = el("button", "btn primary", "Toggle Extensions Bar (Ctrl+Shift+E)");
+      const b1 = el("button", "btn primary", "Toggle Extensions Bar (Super+Shift+E)");
       b1.type = "button";
       b1.onclick = () => { invoke("ext.toggleBar", { open: true }).catch(() => {}); };
       const b2 = el("button", "btn", "Open chrome://extensions");
@@ -355,7 +393,7 @@ export function mountSettings(): () => void {
       if (hiddenEntries.length === 0) {
         const emptyRow = el("div", "row");
         emptyRow.appendChild(
-          el("div", "row-data", "No hidden elements (press Ctrl+Shift+H on any page to hide an element)")
+          el("div", "row-data", "No hidden elements (press Super+Shift+H on any page to hide an element)")
         );
         g2.appendChild(emptyRow);
       } else {
@@ -374,6 +412,250 @@ export function mountSettings(): () => void {
         }
       }
       contentEl!.appendChild(g2);
+      return;
+    }
+
+    if (section === "privacy") {
+      const head = el("div", "sec-head");
+      head.appendChild(el("h2", undefined, "Privacy & Security"));
+      const headBtns = el("div", "sec-head-actions");
+      const btnPrivacy = el("button", "btn", "chrome://settings/privacy");
+      btnPrivacy.type = "button";
+      btnPrivacy.onclick = () => {
+        invoke("permissions.openChromeSettings", { page: "privacy" }).catch(() => {});
+      };
+      const btnContent = el("button", "btn", "chrome://settings/content");
+      btnContent.type = "button";
+      btnContent.onclick = () => {
+        invoke("permissions.openChromeSettings", { page: "content" }).catch(() => {});
+      };
+      const btnResetAll = el("button", "btn danger", "Reset All");
+      btnResetAll.type = "button";
+      btnResetAll.onclick = async () => {
+        try {
+          const next = await invoke<PermissionsSnapshot>("permissions.resetAll");
+          if (!disposed && next && typeof next === "object") {
+            perms = next;
+            render();
+          }
+        } catch {
+          // ignore
+        }
+      };
+      headBtns.append(btnPrivacy, btnContent, btnResetAll);
+      head.appendChild(headBtns);
+      contentEl!.appendChild(head);
+
+      const snap: PermissionsSnapshot = perms || {
+        profile: asText(boot.profiles?.active_profile) || "Default",
+        private: Boolean(boot.private),
+        snapshot: Boolean(boot.profiles?.snapshot),
+        wayland: boot.wayland !== false,
+        defaults: { camera: "ask", microphone: "ask", notifications: "ask", screen_share: "ask" },
+        sites: [],
+      };
+
+      const makeDecisionSelect = (
+        value: PermissionDecision,
+        allowAllowOption: boolean,
+        onChange: (next: PermissionDecision) => void
+      ): HTMLSelectElement => {
+        const sel = el("select", "ctrl-select") as HTMLSelectElement;
+        const opts: Array<{ v: PermissionDecision; label: string }> = allowAllowOption
+          ? [
+              { v: "ask", label: "Ask" },
+              { v: "allow", label: "Allow" },
+              { v: "block", label: "Block" },
+            ]
+          : [
+              { v: "ask", label: "Ask" },
+              { v: "block", label: "Block" },
+            ];
+        const safeVal = sanitizeEnum(value, PERM_DECISIONS, "ask");
+        const effectiveVal = !allowAllowOption && safeVal === "allow" ? "ask" : safeVal;
+        for (const o of opts) {
+          const opt = el("option", undefined, o.label) as HTMLOptionElement;
+          opt.value = o.v;
+          opt.selected = o.v === effectiveVal;
+          sel.appendChild(opt);
+        }
+        sel.onchange = () => {
+          onChange(sanitizeEnum(sel.value, PERM_DECISIONS, "ask"));
+        };
+        return sel;
+      };
+
+      // Profile persistence state row (data only)
+      const gMeta = el("div", "group");
+      const rProf = el("div", "row");
+      rProf.appendChild(el("div", "row-label", "Profile"));
+      const modeText = snap.private
+        ? "Private (session only)"
+        : snap.snapshot
+          ? `${asText(snap.profile)} (snapshot, session only)`
+          : asText(snap.profile) || "Default";
+      rProf.appendChild(el("div", "row-data", modeText));
+      gMeta.appendChild(rProf);
+
+      const rCap = el("div", "row");
+      rCap.appendChild(el("div", "row-label", "Screen Capture"));
+      rCap.appendChild(el("div", "row-data", snap.wayland ? "Wayland PipeWire Portal" : "X11"));
+      gMeta.appendChild(rCap);
+      contentEl!.appendChild(gMeta);
+
+      // Default Permissions
+      contentEl!.appendChild(el("h3", "sub-heading", "Default Site Permissions"));
+      const gDef = el("div", "group");
+      for (const cap of PERM_CAPABILITIES) {
+        const row = el("div", "row");
+        row.appendChild(el("div", "row-label", cap.label));
+        const cur = sanitizeEnum(snap.defaults?.[cap.key], PERM_DECISIONS, "ask");
+        const allowOption = cap.key !== "screen_share" || snap.wayland;
+        const sel = makeDecisionSelect(cur, allowOption, async (val) => {
+          try {
+            const next = await invoke<PermissionsSnapshot>("permissions.setDefault", {
+              type: cap.key,
+              value: val,
+            });
+            if (!disposed && next && typeof next === "object") {
+              perms = next;
+              render();
+            }
+          } catch {
+            // ignore
+          }
+        });
+        if (snap.private && cap.key !== "screen_share") sel.disabled = true;
+        row.appendChild(sel);
+        gDef.appendChild(row);
+      }
+      contentEl!.appendChild(gDef);
+
+      // Add site rule
+      contentEl!.appendChild(el("h3", "sub-heading", "Site Permissions"));
+      const gAdd = el("div", "group");
+      const addRow = el("div", "perm-add-row");
+      const origInp = el("input", "ctrl-input") as HTMLInputElement;
+      origInp.id = "perm-add-origin";
+      origInp.placeholder = "https://meet.google.com";
+      const typeSel = el("select", "ctrl-select") as HTMLSelectElement;
+      typeSel.id = "perm-add-type";
+      for (const cap of PERM_CAPABILITIES) {
+        const opt = el("option", undefined, cap.label) as HTMLOptionElement;
+        opt.value = cap.key;
+        typeSel.appendChild(opt);
+      }
+      const valSel = el("select", "ctrl-select") as HTMLSelectElement;
+      valSel.id = "perm-add-value";
+      const rebuildAddValueOptions = () => {
+        const allowAllowed = typeSel.value !== "screen_share" || snap.wayland;
+        const prev = valSel.value;
+        while (valSel.firstChild) valSel.removeChild(valSel.firstChild);
+        const opts: ReadonlyArray<readonly [PermissionDecision, string]> = allowAllowed
+          ? [
+              ["allow", "Allow"],
+              ["block", "Block"],
+              ["ask", "Ask"],
+            ]
+          : [
+              ["block", "Block"],
+              ["ask", "Ask"],
+            ];
+        for (const [v, lbl] of opts) {
+          const opt = el("option", undefined, lbl) as HTMLOptionElement;
+          opt.value = v;
+          if (v === prev) opt.selected = true;
+          valSel.appendChild(opt);
+        }
+      };
+      typeSel.onchange = rebuildAddValueOptions;
+      rebuildAddValueOptions();
+      const addBtn = el("button", "btn primary", "Add Site");
+      addBtn.type = "button";
+      addBtn.id = "perm-add-btn";
+      addBtn.onclick = async () => {
+        const origin = origInp.value.trim();
+        if (!origin) return;
+        try {
+          const next = await invoke<PermissionsSnapshot>("permissions.setSite", {
+            origin,
+            type: typeSel.value,
+            value: valSel.value,
+          });
+          if (!disposed && next && typeof next === "object") {
+            origInp.value = "";
+            perms = next;
+            render();
+          }
+        } catch {
+          // invalid origin rejected by native validator
+        }
+      };
+      addRow.append(origInp, typeSel, valSel, addBtn);
+      gAdd.appendChild(addRow);
+      contentEl!.appendChild(gAdd);
+
+      // Configured sites list
+      const sites = Array.isArray(snap.sites)
+        ? snap.sites.filter((s) => s && typeof s === "object" && asText(s.origin))
+        : [];
+      const gSites = el("div", "group");
+      if (sites.length === 0) {
+        const empty = el("div", "row");
+        empty.appendChild(el("div", "row-data", "No site permission rules"));
+        gSites.appendChild(empty);
+      } else {
+        for (const site of sites) {
+          const origin = asText(site.origin);
+          const sRow = el("div", "perm-site-row");
+          const sHead = el("div", "perm-site-head");
+          sHead.appendChild(el("div", "perm-site-origin", origin));
+          const resetBtn = el("button", "btn danger", "Reset");
+          resetBtn.type = "button";
+          resetBtn.onclick = async () => {
+            try {
+              const next = await invoke<PermissionsSnapshot>("permissions.resetSite", { origin });
+              if (!disposed && next && typeof next === "object") {
+                perms = next;
+                render();
+              }
+            } catch {
+              // ignore
+            }
+          };
+          sHead.appendChild(resetBtn);
+          sRow.appendChild(sHead);
+
+          const grid = el("div", "perm-site-grid");
+          for (const cap of PERM_CAPABILITIES) {
+            const cell = el("div", "perm-cell");
+            cell.appendChild(el("span", "perm-cell-label", cap.label));
+            const cur = sanitizeEnum(site[cap.key], PERM_DECISIONS, "ask");
+            const allowOption = cap.key !== "screen_share" || snap.wayland;
+            cell.appendChild(
+              makeDecisionSelect(cur, allowOption, async (val) => {
+                try {
+                  const next = await invoke<PermissionsSnapshot>("permissions.setSite", {
+                    origin,
+                    type: cap.key,
+                    value: val,
+                  });
+                  if (!disposed && next && typeof next === "object") {
+                    perms = next;
+                    render();
+                  }
+                } catch {
+                  // ignore
+                }
+              })
+            );
+            grid.appendChild(cell);
+          }
+          sRow.appendChild(grid);
+          gSites.appendChild(sRow);
+        }
+      }
+      contentEl!.appendChild(gSites);
       return;
     }
 
@@ -701,7 +983,13 @@ export function mountSettings(): () => void {
       contentEl!.appendChild(el("h2", undefined, "Keyboard Shortcuts"));
       const g = el("div", "group");
       const tbl = el("table", "keys-table");
-      for (const [label, keys] of SHORTCUTS) {
+      const rows: Array<[string, string]> =
+        Array.isArray(boot.shortcuts) && boot.shortcuts.length > 0
+          ? boot.shortcuts
+              .filter((r) => r && typeof r === "object")
+              .map((r) => [asText(r.label), asText(r.keys)])
+          : FALLBACK_SHORTCUTS;
+      for (const [label, keys] of rows) {
         const tr = el("tr");
         tr.appendChild(el("td", undefined, label));
         const tdKeys = el("td");
@@ -726,6 +1014,11 @@ export function mountSettings(): () => void {
       if (disposed || !next || typeof next !== "object") return;
       acp = next;
       if (section === "agent") render();
+    }),
+    onEvent<PermissionsSnapshot>("permissions", (next) => {
+      if (disposed || !next || typeof next !== "object") return;
+      perms = next;
+      if (section === "privacy") render();
     }),
     onEvent("theme", (t) => {
       if (disposed || !t || typeof t !== "object") return;

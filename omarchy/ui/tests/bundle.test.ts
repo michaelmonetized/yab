@@ -16,6 +16,7 @@ const PAGES = [
   "library",
   "settings",
   "profiles",
+  "permission",
 ] as const;
 
 const PAGES_WITH_CSS = [
@@ -27,6 +28,7 @@ const PAGES_WITH_CSS = [
   "library",
   "settings",
   "profiles",
+  "permission",
 ] as const;
 
 const EXPECTED_DIST_FILES = [
@@ -42,7 +44,7 @@ const DANGEROUS_EXEC_SINK_RE = /\b(?:eval|document\.write|insertAdjacentHTML)\s*
 const PAGE_INNER_HTML_WRITE_RE = /\.\s*innerHTML\s*[+]?=/;
 
 describe("WebUI bundle build & static sink regression guard", () => {
-  test("build.mjs compiles all 9 pages into exact 27 isolated artifacts with zero test leakage or sink regressions", () => {
+  test("build.mjs compiles all 10 pages into exact 30 isolated artifacts with zero test leakage or sink regressions", () => {
     const tmpBase = process.env.TMPDIR || tmpdir();
     const scratch = mkdtempSync(join(tmpBase, "qi-ui-bundle-test-"));
     const outDir = join(scratch, "dist");
@@ -74,7 +76,7 @@ describe("WebUI bundle build & static sink regression guard", () => {
 
       const actualFiles = readdirSync(outDir).sort();
       expect(actualFiles).toEqual(EXPECTED_DIST_FILES);
-      expect(actualFiles.length).toBe(27);
+      expect(actualFiles.length).toBe(30);
 
       // Verify zero test files leaked into dist
       for (const f of actualFiles) {
@@ -87,7 +89,7 @@ describe("WebUI bundle build & static sink regression guard", () => {
 
       const transpiler = new Bun.Transpiler({ loader: "js" });
 
-      // Validate all 9 compiled JS bundles
+      // Validate all 10 compiled JS bundles
       for (const page of PAGES) {
         const jsPath = join(outDir, `${page}.js`);
         const code = readFileSync(jsPath, "utf8");
@@ -96,11 +98,13 @@ describe("WebUI bundle build & static sink regression guard", () => {
         expect(INLINE_EVENT_ATTR_RE.test(code)).toBe(false);
         expect(DANGEROUS_EXEC_SINK_RE.test(code)).toBe(false);
         expect(PAGE_INNER_HTML_WRITE_RE.test(code)).toBe(false);
+        expect(code).not.toContain("Ctrl+");
       }
 
-      // Validate all 9 compiled HTML files have strict CSP and zero inline scripts/handlers
+      // Validate all 10 compiled HTML files have strict CSP and zero inline scripts/handlers
       for (const page of PAGES) {
         const html = readFileSync(join(outDir, `${page}.html`), "utf8");
+        expect(html).not.toContain("Ctrl+");
         const cspMatch = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"\s*\/?>/i.exec(html);
         expect(cspMatch).not.toBeNull();
         const csp = cspMatch![1];

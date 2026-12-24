@@ -21,69 +21,69 @@ Qi is a derived work of [Yab](https://github.com/yetanotherbrowser/yab) by Seraf
 ## Features
 
 - **Live Omarchy system theme.** Reads `~/.local/state/omarchy/current/theme/colors.toml` (Omarchy 4) or `~/.config/omarchy/current/theme/colors.toml` (Omarchy 3), with `alacritty.toml` fallback and `omarchy-theme-color` derivations. Detects the system monospace font via fontconfig, Alacritty, or Ghostty. Watches the theme directory with Linux `inotify` and recolors the entire browser and Chrome color scheme live with no restart.
-- **Arc / Yab Sidebar.** Docked full mode, compact icon rail, or hidden edge-to-edge mode (`Ctrl+S` to pin/unpin, `Ctrl+Shift+B` to cycle). Includes quiet URL pill, per-site shield and copy controls, real Chrome extension icon strip, cross-space Favorites grid, Spaces bound to real Chrome profiles with Omarchy palette colors, collapsible Folders, Pinned tabs (closing puts them to sleep and preserves their original pinned URL), Today's tabs with Clear and Auto-Archive, drag-and-drop, and right-click menus.
+- **Arc / Yab Sidebar.** Docked full mode, compact icon rail, or hidden edge-to-edge mode (`Super+S` to pin/unpin, `Super+Shift+B` to cycle). Includes quiet URL pill, per-site shield and copy controls, live camera/microphone indicators, real Chrome extension icon strip, cross-space Favorites grid, Spaces bound to real Chrome profiles with Omarchy palette colors, collapsible Folders, Pinned tabs (closing puts them to sleep and preserves their original pinned URL), Today's tabs with Clear and Auto-Archive, drag-and-drop, and right-click menus.
 - **Yab Peek.**
   - **Link Peek:** `Shift+Click` any link on a webpage, press `Shift+Enter` in the Command Bar, or open an external link from a Pinned tab to load the page in a centered floating modal card with live cookies and logins, plus Back/Forward/Reload, Copy URL, Split, Open as Tab, and `Esc` to dismiss.
   - **Link Preview Card:** `Shift+Hover` any link to fetch `<head>` metadata in the background and show a Shadow-DOM preview card with title, host, description, and preview image.
   - **Sidebar Peek:** When the sidebar is hidden, moving the pointer to the left edge slides the sidebar in as a floating overlay card without reflowing the page.
-- **Arc Command Bar (`Ctrl+L`, `Ctrl+T`, `Ctrl+K`).** Single centered overlay for URLs, web search, open-tab switching, Chrome bookmarks and history, and keyboard-searchable browser actions (`Tab` toggles Actions mode, `Shift+Enter` opens in Peek).
-- **Native Chrome Extensions Bar (`Ctrl+Shift+E`).** Toggles Chrome's native `ToolbarView` across the top of any tab for one-click access to LastPass, pinned extension popups, the Chrome Extensions puzzle menu, and the Chrome Web Store.
-- **Split View (`Ctrl+Alt+S`).** Side-by-side 50/50 split panes with a hairline divider and per-pane focus.
-- **Reading Mode (`Ctrl+Alt+R`).** Shadow-DOM reader view styled with your active Omarchy palette and adjustable font size.
-- **Ad & Tracker Blocker + Element Hider (`Ctrl+Shift+H`).** Network-level request blocking before requests leave the engine, per-site allowlist, and persistent per-site visual element hiding.
-- **AI Agent Panel (`Ctrl+Shift+A`).** Official Agent Client Protocol (ACP) side panel with an installed-ACP selector, live per-harness default model and reasoning effort pickers, streaming responses, thought and tool activity, interactive permission prompts, and optional active-tab context.
-- **Library (`Ctrl+H`, `Ctrl+Alt+B`, `Ctrl+Shift+J`, `Ctrl+Alt+A`).** Real Chrome History (excluding internal `qi://` surfaces), Chrome Bookmarks, Downloads with Mako (`notify-send`) alerts, and Auto-Archived tabs.
-- **Chrome Profiles (`Ctrl+Shift+M`) & Settings (`Ctrl+,`).** Manage real browser profiles, search engine, Peek toggles, live theme inspection, extensions, blocker rules, AI Agent endpoint, and shortcuts. Writes to `~/.config/qi/config.toml` preserve your comments.
+- **Arc Command Bar (`Super+L`, `Super+T`, `Super+K`).** Single centered overlay for URLs, web search, open-tab switching, Chrome bookmarks and history, and keyboard-searchable browser actions (`Tab` toggles Actions mode, `Shift+Enter` opens in Peek).
+- **Native Chrome Extensions Bar (`Super+Shift+E`).** Toggles Chrome's native `ToolbarView` across the top of any tab for one-click access to LastPass, pinned extension popups, the Chrome Extensions puzzle menu, and the Chrome Web Store.
+- **Privacy & Security (`Super+.` -> Privacy & Security).** Per-site and default controls for Camera, Microphone, Notifications, and Wayland PipeWire Screen Share, an interactive permission prompt overlay, live media-in-use indicators, and quick links to `chrome://settings/privacy` and `chrome://settings/content`.
+- **Split View (`Super+Shift+S`).** Side-by-side 50/50 split panes with a hairline divider and per-pane focus.
+- **Reading Mode (`Super+Alt+R`).** Shadow-DOM reader view styled with your active Omarchy palette and adjustable font size.
+- **Ad & Tracker Blocker + Element Hider (`Super+Shift+H`).** Network-level request blocking before requests leave the engine, per-site allowlist, and persistent per-site visual element hiding.
+- **AI Agent Panel (`Super+Shift+A`).** Official Agent Client Protocol (ACP) side panel with an installed-ACP selector, live per-harness default model and reasoning effort pickers, streaming responses, thought and tool activity, interactive permission prompts, and optional active-tab context.
+- **Library (`Super+H`, `Super+Alt+B`, `Super+Shift+O`, `Super+Shift+Y`).** Real Chrome History (excluding internal `qi://` surfaces), Chrome Bookmarks, Downloads with Mako (`notify-send`) alerts, and Auto-Archived tabs.
+- **Chrome Profiles (`Super+Shift+M`) & Settings (`Super+.`).** Manage real browser profiles, search engine, Peek toggles, live theme inspection, extensions, blocker rules, privacy permissions, AI Agent endpoint, and shortcuts. Writes to `~/.config/qi/config.toml` preserve your comments.
 
 ## Keyboard Shortcuts
 
-Qi supports macOS-style `Super` chords natively alongside standard Linux `Ctrl` / `Alt` chords, with no external browser extension or native messaging bridge required.
+Qi uses macOS-style `Super` (Cmd) chords for all browser actions, leaving `Ctrl` chords (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+A`, `Ctrl+Z`, `Ctrl+Y`) to page content and text fields as Omarchy expects.
 
 | Action | Shortcut |
 | --- | --- |
-| Command Bar (URL / Search) | `Super+L`, `Ctrl+L`, `Alt+D`, `F6` |
-| New Tab / Switch Tab | `Super+T`, `Ctrl+T` |
-| Command Bar (Actions) | `Ctrl+K` |
-| Pin / Unpin Sidebar | `Super+S`, `Ctrl+S` |
-| Cycle Sidebar (Full / Icons / Hidden) | `Super+Shift+B`, `Ctrl+Shift+B` |
-| Toggle Chrome Extensions Bar (LastPass) | `Ctrl+Shift+E` |
+| Command Bar (URL / Search) | `Super+L`, `F6` |
+| New Tab / Switch Tab | `Super+T` |
+| Command Bar (Actions) | `Super+K` |
+| Pin / Unpin Sidebar | `Super+S` |
+| Cycle Sidebar (Full / Icons / Hidden) | `Super+Shift+B` |
+| Toggle Chrome Extensions Bar (LastPass) | `Super+Shift+E` |
 | Link Peek | `Shift+Click` link, or `Shift+Enter` in Command Bar |
 | Link Preview Card | `Shift+Hover` link |
-| Toggle Split View | `Ctrl+Alt+S` |
-| Toggle Reading Mode | `Ctrl+Alt+R` |
-| Hide Element on Page (Zap) | `Ctrl+Shift+H` |
-| Toggle AI Agent Panel | `Ctrl+Shift+A` |
-| Close Tab or Peek | `Super+W`, `Ctrl+W` |
-| Close Window | `Super+Shift+W`, `Ctrl+Shift+W` |
-| Reopen Closed Tab | `Super+Shift+T`, `Ctrl+Shift+T` |
-| Duplicate Tab | `Ctrl+D` |
-| Pin / Unpin Tab | `Super+Shift+D`, `Ctrl+Shift+D` |
+| Toggle Split View | `Super+Shift+S` |
+| Toggle Reading Mode | `Super+Alt+R` |
+| Hide Element on Page (Zap) | `Super+Shift+H` |
+| Toggle AI Agent Panel | `Super+Shift+A` |
+| Close Tab or Peek | `Super+W` |
+| Close Window | `Super+Q`, `Super+Shift+W` |
+| Reopen Closed Tab | `Super+Shift+T` |
+| Duplicate Tab | `Super+Alt+T` |
+| Pin / Unpin Tab | `Super+Shift+D` |
 | Add / Remove Favorite | `Super+D` |
-| Mute / Unmute Tab | `Super+M`, `Ctrl+M` |
-| Copy Page URL | `Super+Shift+C`, `Ctrl+Shift+C` |
-| Copy Page URL as Markdown | `Super+Alt+Shift+C`, `Ctrl+Alt+Shift+C` |
-| Previous / Next Tab | `Super+Alt+Up` / `Down`, `Ctrl+Shift+Tab` / `Ctrl+Tab`, `Ctrl+PageUp` / `PageDown` |
-| Tab 1..9 (9 = Last Tab) | `Super+1..9`, `Ctrl+1..9`, `Alt+1..9` |
-| Switch Space 1..9 | `Ctrl+Alt+1` .. `9` |
-| Next / Previous Space | `Ctrl+Alt+Right` / `Left` |
-| New Space | `Ctrl+Alt+N` |
-| Back / Forward | `Super+[` / `Super+]`, `Alt+Left` / `Alt+Right` |
-| Reload / Hard Reload | `Super+R` / `Super+Shift+R`, `Ctrl+R` / `Ctrl+Shift+R` |
-| Find in Page | `Super+F`, `Ctrl+F` |
-| Find Next / Previous | `Super+J` / `Super+K`, `Ctrl+G` / `Ctrl+Shift+G` |
-| History | `Super+H`, `Super+Alt+H`, `Ctrl+H` |
-| Downloads | `Super+Shift+E`, `Ctrl+Shift+J`, `Ctrl+J` |
-| Bookmarks / Archive | `Ctrl+Alt+B` / `Ctrl+Alt+A` |
-| Chrome Profiles | `Ctrl+Shift+M` |
-| Chrome Extensions (`chrome://extensions`) | `Ctrl+Shift+X` |
-| Settings | `Ctrl+,` |
-| View Page Source | `Super+Alt+J`, `Ctrl+U` |
-| Print Page | `Super+P`, `Ctrl+P` |
-| DevTools | `Super+Shift+I`, `Ctrl+Shift+I`, `F12` |
-| New Window / Private Window | `Super+N` / `Super+Shift+N`, `Ctrl+N` / `Ctrl+Shift+N` |
-| Zoom In / Out / Reset | `Super+=` / `Super+-` / `Super+Alt+Shift+0`, `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| Mute / Unmute Tab | `Super+M` |
+| Copy Page URL | `Super+Shift+C` |
+| Copy Page URL as Markdown | `Super+Alt+Shift+C` |
+| Next / Previous Tab | `Super+Alt+J` / `Super+Alt+K`, `Super+Alt+Down` / `Up` |
+| Tab 1..9 (9 = Last Tab) | `Super+1..9` |
+| Next / Previous Space | `Super+Alt+Right` / `Super+Alt+Left` |
+| New Space | `Super+Alt+N` |
+| Back / Forward | `Super+Delete` / `Super+\`, `Super+[` / `Super+]` |
+| Reload / Hard Reload | `Super+R` / `Super+Shift+R` |
+| Find in Page | `Super+F` |
+| Find Next / Previous | `Super+J` / `Super+Shift+J` |
+| History | `Super+H`, `Super+Alt+H` |
+| Downloads | `Super+Shift+O` |
+| Bookmarks / Archive | `Super+Alt+B` / `Super+Shift+Y` |
+| Chrome Profiles | `Super+Shift+M` |
+| Chrome Extensions (`chrome://extensions`) | `Super+Shift+X` |
+| Settings | `Super+.` |
+| View Page Source | `Super+U` |
+| Print Page | `Super+P` |
+| DevTools | `Super+Shift+I`, `F12` |
+| New Window / Private Window | `Super+N` / `Super+Shift+N` |
+| Zoom In / Out / Reset | `Super+=` / `Super+-` / `Super+Alt+Shift+0` |
 | Fullscreen | `F11` |
-| Quit Qi | `Ctrl+Q` |
+| Quit Qi | Command Palette (`Super+K` -> Quit Qi) |
 
 ## Local Build (x86_64 and ARM64)
 

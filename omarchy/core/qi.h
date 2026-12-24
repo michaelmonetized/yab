@@ -10,6 +10,8 @@
 #include "config.h"
 #include "include/cef_browser.h"
 #include "include/cef_command_line.h"
+#include "include/cef_jsdialog_handler.h"
+#include "include/cef_permission_handler.h"
 #include "include/cef_request_context.h"
 #include "include/views/cef_browser_view.h"
 #include "paths.h"
@@ -69,6 +71,8 @@ bool KnownProfileFolder(const ChromeRoot& root, const std::string& dir);
 void RestoreOpenStartupPrefs();
 const std::vector<std::string>& UnpackedExtensionDirs();
 void SetUnpackedExtensionDirs(const std::vector<std::string>& dirs);
+bool IsWaylandSession();
+void SetWaylandSession(bool wayland);
 
 // ---- windows & shell orchestration (shell.cc) ------------------------------
 void InitShellSystem();
@@ -90,11 +94,29 @@ bool HandlePagePopup(CefRefPtr<CefBrowser> opener,
                      const std::string& url,
                      CefLifeSpanHandler::WindowOpenDisposition disp);
 void OnPageCreated(CefRefPtr<CefBrowser> browser);
+bool OnPageDoClose(CefRefPtr<CefBrowser> browser);
 void OnPageClosed(CefRefPtr<CefBrowser> browser);
+void OnPageLoadStart(CefRefPtr<CefBrowser> browser, bool is_main);
 void OnPageTitle(CefRefPtr<CefBrowser> browser, const std::string& title);
 void OnPageAddress(CefRefPtr<CefBrowser> browser, const std::string& url);
 void OnPageFavicon(CefRefPtr<CefBrowser> browser, const std::string& favicon_url);
 void OnPageLoading(CefRefPtr<CefBrowser> browser, bool loading, bool can_back, bool can_fwd);
+void OnPageMediaAccessChange(CefRefPtr<CefBrowser> browser, bool has_video, bool has_audio);
+bool OnPageRequestMediaAccess(CefRefPtr<CefBrowser> browser,
+                              CefRefPtr<CefFrame> frame,
+                              const std::string& requesting_origin,
+                              uint32_t requested_permissions,
+                              CefRefPtr<CefMediaAccessCallback> callback);
+bool OnPageShowPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                                uint64_t prompt_id,
+                                const std::string& requesting_origin,
+                                uint32_t requested_permissions,
+                                CefRefPtr<CefPermissionPromptCallback> callback);
+void OnPageDismissPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                                   uint64_t prompt_id,
+                                   cef_permission_request_result_t result);
+bool OnPageBeforeUnload(CefRefPtr<CefBrowser> browser,
+                        CefRefPtr<CefJSDialogCallback> callback);
 void OnPageFindResult(CefRefPtr<CefBrowser> browser, int count, int active_idx, bool final_update);
 void OnPageStatusMessage(CefRefPtr<CefBrowser> browser, const std::string& url);
 void OnPageBlockedRequest(CefRefPtr<CefBrowser> browser, const std::string& url);
@@ -111,7 +133,12 @@ bool OnUiBridgeMessage(CefRefPtr<CefBrowser> browser,
 bool OnPageHelperMessage(CefRefPtr<CefBrowser> browser,
                          const std::string& name,
                          CefRefPtr<CefListValue> args);
-bool OnGlobalShortcut(CefRefPtr<CefBrowser> browser, int key, uint32_t mods, bool execute = true);
+bool OnGlobalShortcut(CefRefPtr<CefBrowser> browser,
+                      int key,
+                      uint32_t mods,
+                      bool execute = true,
+                      bool focus_on_editable_field = false);
+bool OnChromeCommandAction(CefRefPtr<CefBrowser> browser, int command_id);
 void CloseTabForBrowser(CefRefPtr<CefBrowser> browser);
 void CloseOwningWindow(CefRefPtr<CefBrowser> browser);
 

@@ -162,10 +162,6 @@ class QiApp : public CefApp,
   void OnBeforeCommandLineProcessing(const CefString& process_type,
                                      CefRefPtr<CefCommandLine> cl) override {
     if (!process_type.empty()) return;
-    if (std::getenv("WAYLAND_DISPLAY") && !std::getenv("QI_X11") &&
-        !cl->HasSwitch("ozone-platform")) {
-      cl->AppendSwitchWithValue("ozone-platform", "wayland");
-    }
     // Always normalize --profile-directory to the resolved StartupProfile()
     // folder so it matches CefSettings.cache_path even if a display name was passed.
     cl->RemoveSwitch("profile-directory");
@@ -179,6 +175,19 @@ class QiApp : public CefApp,
     }
     ForwardFlagsFile(ActiveRoot().flags_file, cl, &lists);
 
+    const bool has_wayland = std::getenv("WAYLAND_DISPLAY") != nullptr &&
+                             std::getenv("WAYLAND_DISPLAY")[0] != '\0';
+    const bool force_x11 = std::getenv("QI_X11") != nullptr && std::getenv("QI_X11")[0] != '\0';
+    const std::string explicit_ozone =
+        cl->HasSwitch("ozone-platform") ? cl->GetSwitchValue("ozone-platform").ToString() : "";
+    const std::string resolved_ozone =
+        ResolveOzonePlatform(explicit_ozone, has_wayland, force_x11);
+    const bool is_wayland = (resolved_ozone == "wayland");
+    SetWaylandSession(is_wayland);
+    if (is_wayland && !cl->HasSwitch("ozone-platform")) {
+      cl->AppendSwitchWithValue("ozone-platform", "wayland");
+    }
+
     const LaunchDecision& decision = CurrentLaunchDecision();
     if (!decision.effective_password_store.empty()) {
       cl->RemoveSwitch("password-store");
@@ -190,6 +199,8 @@ class QiApp : public CefApp,
     }
 
     lists["enable-features"] = WithOverlayScrollbars(lists["enable-features"]);
+    lists["enable-features"] =
+        WithWaylandMediaFeatures(lists["enable-features"], lists["disable-features"], is_wayland);
     SetUnpackedExtensionDirs(SplitComma(lists["load-extension"]));
 
     for (auto& [key, value] : lists) {

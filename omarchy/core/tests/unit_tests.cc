@@ -5,9 +5,11 @@
 #include "mini_json.h"
 #include "net_preview_parse.h"
 #include "paths.h"
+#include "permissions.h"
 #include "profile_compat.h"
 #include "qi_features.h"
 #include "safety.h"
+#include "shortcuts.h"
 #include "theme.h"
 #include "workspace.h"
 
@@ -1934,6 +1936,221 @@ for line in sys.stdin:
         mgr.Shutdown();
         ::unsetenv("QI_TEST_ACP_MODE");
       }
+    }
+
+    // 17. Super shortcuts table: zero duplicates, zero Hyprland conflicts, editable guard, Ctrl filters
+    {
+      const auto& bindings = qi::AllShortcutBindings();
+      CHECK(!bindings.empty());
+      std::set<std::tuple<int, bool, bool, bool, bool>> seen;
+      for (const auto& b : bindings) {
+        CHECK(!b.ctrl);  // No Ctrl browser shortcuts remain in Qi's shortcut table
+        auto key = std::make_tuple(b.key, b.super, b.ctrl, b.alt, b.shift);
+        CHECK(seen.insert(key).second);
+      }
+
+      // Required bindings
+      auto match_act = [&](int k, bool su, bool ct, bool al, bool sh, bool ed = false) -> std::string {
+        const auto* d = qi::MatchShortcut(k, su, ct, al, sh, ed);
+        return d ? d->action_id : "";
+      };
+      CHECK(match_act('T', true, false, false, false) == "new-tab");
+      CHECK(match_act('L', true, false, false, false) == "focus-address");
+      CHECK(match_act('W', true, false, false, false) == "close-tab");
+      CHECK(match_act('Q', true, false, false, false) == "close-window");
+      CHECK(match_act('J', true, false, true, false) == "next-tab");
+      CHECK(match_act('K', true, false, true, false) == "prev-tab");
+      CHECK(match_act(0x2E, true, false, false, false, false) == "nav-back");
+      CHECK(match_act(0x08, true, false, false, false, false) == "nav-back");
+      CHECK(match_act(0x2E, true, false, false, false, true).empty());
+      CHECK(match_act(0x08, true, false, false, false, true).empty());
+      CHECK(match_act(0xDB, true, false, false, false, true) == "nav-back");
+      CHECK(match_act(0xDC, true, false, false, false, true) == "nav-forward");
+      CHECK(match_act(0xE2, true, false, false, false, true) == "nav-forward");  // ISO backslash
+      CHECK(match_act(0xDD, true, false, false, false, true) == "nav-forward");
+      CHECK(match_act(0x7A, false, false, false, false) == "fullscreen");  // F11 (0x7A)
+      CHECK(match_act(0xBE, true, false, false, false) == "open-settings");
+
+      // Reserved live Hyprland binds must NOT be claimed by Qi (except Super+Q fallback)
+      const std::vector<std::tuple<int, bool, bool, bool, bool>> hypr_reserved = {
+          {0xBC, true, false, false, false},  // Super+,
+          {'Q', true, false, false, true},    // Super+Shift+Q
+          {'S', true, false, true, false},    // Super+Alt+S
+          {'A', true, false, true, false},    // Super+Alt+A
+          {'2', true, false, true, false},    // Super+Alt+2
+          {'G', true, false, false, false},   // Super+G
+          {'G', true, false, false, true},    // Super+Shift+G
+          {'0', true, false, false, false},   // Super+0
+          {0x09, true, false, false, false},  // Super+Tab
+          {0x09, true, false, false, true},   // Super+Shift+Tab
+          {'C', true, false, false, false},   // Super+C
+          {'V', true, false, false, false},   // Super+V
+          {'X', true, false, false, false},   // Super+X
+          {'A', true, false, false, false},   // Super+A
+          {'I', true, false, false, false},   // Super+I
+          {'O', true, false, false, false},   // Super+O
+          {'F', true, false, false, true},    // Super+Shift+F
+          {'U', true, false, false, true},    // Super+Shift+U
+      };
+      for (const auto& [k, su, ct, al, sh] : hypr_reserved) {
+        CHECK(qi::MatchShortcut(k, su, ct, al, sh, false) == nullptr);
+      }
+
+      // Old Ctrl browser chords no longer match Qi shortcuts
+      CHECK(match_act('T', false, true, false, false).empty());
+      CHECK(match_act('W', false, true, false, false).empty());
+      CHECK(match_act('L', false, true, false, false).empty());
+      CHECK(match_act('Q', false, true, false, false).empty());
+
+      // Chrome PreHandleKeyboardEvent reserved Ctrl browser chords are swallowed
+      CHECK(qi::IsReservedChromeCtrlChord('W', false, true, false, false));
+      CHECK(qi::IsReservedChromeCtrlChord('T', false, true, false, false));
+      CHECK(qi::IsReservedChromeCtrlChord('N', false, true, false, false));
+      CHECK(qi::IsReservedChromeCtrlChord('Q', false, true, false, true));
+      CHECK(!qi::IsReservedChromeCtrlChord('C', false, true, false, false));
+      CHECK(!qi::IsReservedChromeCtrlChord('V', false, true, false, false));
+
+      // Page editing Ctrl chords pass through untouched; other Ctrl browser chords are swallowed
+      CHECK(qi::IsAllowedPageEditingCtrlChord('C', false, true, false, false));
+      CHECK(qi::IsAllowedPageEditingCtrlChord('V', false, true, false, false));
+      CHECK(qi::IsAllowedPageEditingCtrlChord('X', false, true, false, false));
+      CHECK(qi::IsAllowedPageEditingCtrlChord('A', false, true, false, false));
+      CHECK(qi::IsAllowedPageEditingCtrlChord('Z', false, true, false, false));
+      CHECK(qi::IsAllowedPageEditingCtrlChord('Y', false, true, false, false));
+      CHECK(qi::IsAllowedPageEditingCtrlChord(0x2D, false, true, false, false));  // Ctrl+Insert
+      CHECK(!qi::ShouldSwallowUnhandledCtrlChord('C', false, true, false, false));
+      CHECK(!qi::ShouldSwallowUnhandledCtrlChord('V', false, true, false, false));
+      CHECK(qi::ShouldSwallowUnhandledCtrlChord('R', false, true, false, false));
+      CHECK(qi::ShouldSwallowUnhandledCtrlChord('F', false, true, false, false));
+      CHECK(qi::ShouldSwallowUnhandledCtrlChord('P', false, true, false, false));
+      CHECK(!qi::IsAllowedPageEditingCtrlChord('C', false, true, false, true));   // Ctrl+Shift+C != copy
+      CHECK(qi::ShouldSwallowUnhandledCtrlChord('C', false, true, false, true));  // block DevTools inspect
+      CHECK(!qi::ShouldSwallowUnhandledCtrlChord('T', true, false, false, false));
+
+      CHECK(qi::ShortcutsBootstrapJson().find("Ctrl+") == std::string::npos);
+    }
+
+    // 18. Site permissions normalization, Chromium Preferences origin discovery, persistence & X11 guard
+    {
+      CHECK(qi::NormalizePermissionOrigin("https://Meet.Google.com:443/") == "https://meet.google.com");
+      CHECK(qi::NormalizePermissionOrigin("https://meet.google.com/abc-defg-hij?authuser=0") ==
+            "https://meet.google.com");
+      CHECK(qi::NormalizePermissionOrigin("https://app.zoom.us/wc/123?pwd=xyz,1#call") ==
+            "https://app.zoom.us");
+      CHECK(qi::NormalizePermissionOrigin("https://medium.com/@author/post-title") == "https://medium.com");
+      CHECK(qi::NormalizePermissionOrigin("https://meet.google.com/" + std::string(600, 'a') + "?x=1") ==
+            "https://meet.google.com");
+      CHECK(qi::NormalizePermissionOrigin("https://meet.google.com:443,*").empty());
+      CHECK(qi::NormalizePermissionOrigin("http://localhost:80/foo") == "http://localhost");
+      CHECK(qi::NormalizePermissionOrigin("http://localhost:3000/room") == "http://localhost:3000");
+      CHECK(qi::NormalizePermissionOrigin("meet.google.com") == "https://meet.google.com");
+      CHECK(qi::NormalizePermissionOrigin("meet.google.com/abc?authuser=0") == "https://meet.google.com");
+      CHECK(qi::NormalizePermissionOrigin("https://[*.]google.com:443,*").empty());
+      CHECK(qi::NormalizePermissionOrigin("javascript:alert(1)").empty());
+      CHECK(qi::NormalizePermissionOrigin("file:///etc/passwd").empty());
+      CHECK(qi::NormalizePermissionOrigin("https://user:pass@example.com").empty());
+      CHECK(qi::NormalizePermissionOrigin("https://user:pass@example.com/path").empty());
+
+      const std::string prefs = R"({
+        "profile": {
+          "content_settings": {
+            "exceptions": {
+              "media_stream_camera": {
+                "https://meet.google.com:443,*": {"setting": 1},
+                "https://[*.]example.com:443,*": {"setting": 2}
+              },
+              "media_stream_mic": {
+                "https://zoom.us:443,*": {"setting": 1}
+              },
+              "notifications": {
+                "http://localhost:8080,*": {"setting": 2}
+              }
+            }
+          }
+        }
+      })";
+      auto origins = qi::ExtractOriginsFromChromiumPreferencesJson(prefs);
+      CHECK(origins.size() == 3);
+      CHECK(origins[0] == "http://localhost:8080");
+      CHECK(origins[1] == "https://meet.google.com");
+      CHECK(origins[2] == "https://zoom.us");
+
+      fs::path pdir = tmp / "perm-state";
+      fs::create_directories(pdir);
+      CHECK(qi::PermissionStoreFilePath(pdir.string(), "../escape").find("permissions-Default.json") !=
+            std::string::npos);
+
+      qi::PermissionStore st;
+      st.Load(pdir.string(), "Profile 1");
+      CHECK(st.ScreenShareDefault() == qi::PermDecision::Ask);
+      st.SetSiteScreenShare("https://meet.google.com", qi::PermDecision::Allow);
+      CHECK(st.EffectiveScreenShare("https://meet.google.com", true) == qi::PermDecision::Allow);
+      CHECK(st.EffectiveScreenShare("https://meet.google.com", false) == qi::PermDecision::Ask);  // X11 guard
+      st.SetSiteScreenShare("https://evil.example", qi::PermDecision::Block);
+      CHECK(st.EffectiveScreenShare("https://evil.example", false) == qi::PermDecision::Block);
+      // Explicit per-site Ask overrides a global Block default and survives reload.
+      st.SetScreenShareDefault(qi::PermDecision::Block);
+      st.SetSiteScreenShare("https://ask-me.example", qi::PermDecision::Ask);
+      CHECK(st.EffectiveScreenShare("https://ask-me.example", true) == qi::PermDecision::Ask);
+      CHECK(st.EffectiveScreenShare("https://other.example", true) == qi::PermDecision::Block);
+
+      qi::PermissionStore reloaded;
+      reloaded.Load(pdir.string(), "Profile 1");
+      CHECK(reloaded.EffectiveScreenShare("https://meet.google.com", true) == qi::PermDecision::Allow);
+      CHECK(reloaded.EffectiveScreenShare("https://evil.example", true) == qi::PermDecision::Block);
+      CHECK(reloaded.EffectiveScreenShare("https://ask-me.example", true) == qi::PermDecision::Ask);
+      reloaded.ResetSiteScreenShare("https://ask-me.example");
+      CHECK(reloaded.EffectiveScreenShare("https://ask-me.example", true) == qi::PermDecision::Block);
+      struct stat pst{};
+      CHECK(::stat(reloaded.Path().c_str(), &pst) == 0 && (pst.st_mode & 0777) == 0600);
+
+      reloaded.ResetAll();
+      CHECK(reloaded.KnownOrigins().empty());
+      CHECK(reloaded.EffectiveScreenShare("https://meet.google.com", true) == qi::PermDecision::Ask);
+    }
+
+    // 18b. VisibleSpaceTabIds matches sidebar visual order (expanded folders -> loose pinned -> today)
+    {
+      qi::Workspace::ResetStore();
+      qi::Workspace ws;
+      ws.LoadPrivate("Default");
+      std::string sp_id = ws.CreateSpace("Work", "W", "blue", "Default").id;
+      std::string f_root_id = ws.CreateFolder(sp_id, "Root", "").id;
+      std::string f_sub_id = ws.CreateFolder(sp_id, "Sub", f_root_id).id;
+      std::string f_closed_id = ws.CreateFolder(sp_id, "Closed", "").id;
+      ws.ToggleFolder(f_closed_id);
+
+      auto t_today1 = ws.AddTab(sp_id, "https://today1.example", "T1", false, "").id;
+      auto t_pinned_loose = ws.AddTab(sp_id, "https://pin.example", "Pin", true, "").id;
+      auto t_root_tab = ws.AddTab(sp_id, "https://root.example", "RootTab", true, f_root_id).id;
+      auto t_sub_tab = ws.AddTab(sp_id, "https://sub.example", "SubTab", true, f_sub_id).id;
+      auto t_closed_tab = ws.AddTab(sp_id, "https://closed.example", "ClosedTab", true, f_closed_id).id;
+      auto t_today2 = ws.AddTab(sp_id, "https://today2.example", "T2", false, "").id;
+      (void)t_closed_tab;
+
+      auto order = ws.VisibleSpaceTabIds(sp_id);
+      CHECK(order.size() == 5);
+      CHECK(order[0] == t_sub_tab);       // subfolder before parent folder's own tabs
+      CHECK(order[1] == t_root_tab);      // parent folder's tab
+      CHECK(order[2] == t_pinned_loose);  // unfoldered pinned tab
+      CHECK(order[3] == t_today1);        // today tabs
+      CHECK(order[4] == t_today2);
+      qi::Workspace::ResetStore();
+    }
+
+    // 19. Ozone platform resolution & Wayland PipeWire feature flag merge
+    {
+      CHECK(qi::ResolveOzonePlatform("", true, false) == "wayland");
+      CHECK(qi::ResolveOzonePlatform("", true, true) == "x11");
+      CHECK(qi::ResolveOzonePlatform("x11", true, false) == "x11");
+      CHECK(qi::ResolveOzonePlatform("", false, false) == "x11");
+      CHECK(qi::WithWaylandMediaFeatures("OverlayScrollbar", "", true) ==
+            "OverlayScrollbar,WebRTCPipeWireCapturer");
+      CHECK(qi::WithWaylandMediaFeatures("OverlayScrollbar,WebRTCPipeWireCapturer", "", true) ==
+            "OverlayScrollbar,WebRTCPipeWireCapturer");
+      CHECK(qi::WithWaylandMediaFeatures("OverlayScrollbar", "WebRTCPipeWireCapturer", true) ==
+            "OverlayScrollbar");
+      CHECK(qi::WithWaylandMediaFeatures("OverlayScrollbar", "", false) == "OverlayScrollbar");
     }
   }
 }

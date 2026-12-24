@@ -157,6 +157,8 @@ export interface TabModel {
   can_back: boolean;
   can_fwd: boolean;
   sleeping: boolean;
+  media_video?: boolean;
+  media_audio?: boolean;
   blocked_count: number;
   last_active: number;
 }
@@ -236,6 +238,36 @@ export interface DownloadInfo {
   updated_at: number;
 }
 
+export type PermissionDecision = "ask" | "allow" | "block";
+
+export interface SitePermissionsRecord {
+  origin: string;
+  camera: PermissionDecision;
+  microphone: PermissionDecision;
+  notifications: PermissionDecision;
+  screen_share: PermissionDecision;
+}
+
+export interface PermissionsSnapshot {
+  profile: string;
+  private: boolean;
+  snapshot: boolean;
+  wayland: boolean;
+  defaults: {
+    camera: PermissionDecision;
+    microphone: PermissionDecision;
+    notifications: PermissionDecision;
+    screen_share: PermissionDecision;
+  };
+  sites: SitePermissionsRecord[];
+}
+
+export interface ShortcutInfo {
+  id: string;
+  label: string;
+  keys: string;
+}
+
 export interface BootstrapState {
   theme: OmarchyTheme;
   config: QiConfig;
@@ -244,13 +276,24 @@ export interface BootstrapState {
   ext_bar_open: boolean;
   agent_open: boolean;
   private: boolean;
+  wayland?: boolean;
   focused_pane: string;
   hover_url: string;
   profiles: ProfilesPayload;
   extensions: ExtensionInfo[];
   downloads: DownloadInfo[];
-  site: { host: string; blocked: number; allowed: boolean; hidden_count: number };
+  site: {
+    host: string;
+    origin?: string;
+    blocked: number;
+    allowed: boolean;
+    hidden_count: number;
+    media_video?: boolean;
+    media_audio?: boolean;
+    permissions?: SitePermissionsRecord | null;
+  };
   hidden_all: Record<string, string[]>;
+  shortcuts?: ShortcutInfo[];
   acp?: AcpSnapshot;
 }
 

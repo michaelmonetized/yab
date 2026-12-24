@@ -108,6 +108,7 @@ profiles.json
 bookmarks.json
 hidden.json
 passwords.json
+permissions-*.json
 unpacked-extensions.json
 disabled-extensions.json
 extensions-src/

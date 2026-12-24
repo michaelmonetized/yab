@@ -359,8 +359,11 @@ void SetSnapshotMode(bool snap, const std::string& reason) {
 std::string SnapshotReason() { return g_snapshot_reason; }
 void SetStartupProfile(const std::string& dir) { g_startup_profile = dir; }
 const std::string& StartupProfile() { return g_startup_profile; }
+static bool g_wayland_session = false;
 const std::vector<std::string>& UnpackedExtensionDirs() { return g_unpacked_ext_dirs; }
 void SetUnpackedExtensionDirs(const std::vector<std::string>& dirs) { g_unpacked_ext_dirs = dirs; }
+bool IsWaylandSession() { return g_wayland_session; }
+void SetWaylandSession(bool wayland) { g_wayland_session = wayland; }
 
 // ---- profiles ---------------------------------------------------------------
 

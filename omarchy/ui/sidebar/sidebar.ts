@@ -220,6 +220,16 @@ export function mountSidebar(): () => void {
       b.appendChild(createSvgIcon(icon, 12));
       actions.appendChild(b);
     };
+    if (tab.media_video || tab.media_audio) {
+      const dot = el("span", "media-dot");
+      dot.title =
+        tab.media_video && tab.media_audio
+          ? "Camera/screen and microphone active"
+          : tab.media_video
+            ? "Camera or screen share active"
+            : "Microphone active";
+      actions.appendChild(dot);
+    }
     if (tab.muted) addActBtn("mute", "Unmute", "mute", true);
     if (isSplit) addActBtn("unsplit", "Exit Split View", "split", true);
     if (showReset) addActBtn("reset", "Back to pinned address", "reset", true);
@@ -251,19 +261,19 @@ export function mountSidebar(): () => void {
       e.preventDefault();
       const otherSpaces = spacesList().filter((s) => s.id !== tab.space_id);
       const items: ContextMenuItem[] = [
-        { label: tab.pinned ? "Unpin Tab" : "Pin Tab", shortcut: "Ctrl+D", onClick: () => { invoke("tab.pin", { id: tabId }).catch(() => {}); } },
+        { label: tab.pinned ? "Unpin Tab" : "Pin Tab", shortcut: "Super+Shift+D", onClick: () => { invoke("tab.pin", { id: tabId }).catch(() => {}); } },
         ...(showReset
           ? [{ label: "Back to Pinned URL", onClick: () => { invoke("tab.resetPinned", { id: tabId }).catch(() => {}); } }]
           : []),
         { label: "Add to Favorites", onClick: () => addSafeFav(tabUrl, tabTitle, tab.favicon) },
         {
           label: isSplit ? "Close Split View" : "Open in Split View",
-          shortcut: "Ctrl+Alt+S",
+          shortcut: "Super+Shift+S",
           onClick: () => { invoke("split.toggle", { tab_id: tabId }).catch(() => {}); },
         },
-        { label: "Duplicate Tab", onClick: () => { invoke("tab.duplicate", { id: tabId }).catch(() => {}); } },
-        { label: tab.muted ? "Unmute Tab" : "Mute Tab", shortcut: "Ctrl+M", onClick: () => { invoke("tab.mute", { id: tabId }).catch(() => {}); } },
-        { label: "Copy URL", shortcut: "Ctrl+Shift+C", onClick: () => { invoke("tab.copyUrl", { url: tabUrl }).catch(() => {}); } },
+        { label: "Duplicate Tab", shortcut: "Super+Alt+T", onClick: () => { invoke("tab.duplicate", { id: tabId }).catch(() => {}); } },
+        { label: tab.muted ? "Unmute Tab" : "Mute Tab", shortcut: "Super+M", onClick: () => { invoke("tab.mute", { id: tabId }).catch(() => {}); } },
+        { label: "Copy URL", shortcut: "Super+Shift+C", onClick: () => { invoke("tab.copyUrl", { url: tabUrl }).catch(() => {}); } },
         { label: "Open in Chrome Host (Extensions)", onClick: () => { invoke("tab.openInChromeHost", { id: tabId }).catch(() => {}); } },
       ];
       if (otherSpaces.length > 0) {
@@ -283,7 +293,7 @@ export function mountSidebar(): () => void {
         { sep: true },
         {
           label: tab.pinned ? "Unload Tab" : "Close Tab",
-          shortcut: "Ctrl+W",
+          shortcut: "Super+W",
           danger: !tab.pinned,
           onClick: () => { invoke("tab.close", { id: tabId }).catch(() => {}); },
         }
@@ -501,7 +511,15 @@ export function mountSidebar(): () => void {
         render();
         invoke("tab.devtools").catch(() => {});
       });
-      extraRow.append(readerBtn, devBtn);
+      const permBtn = el("button", "btn-ghost", "Site Permissions");
+      permBtn.type = "button";
+      permBtn.id = "pop-permissions";
+      permBtn.addEventListener("click", () => {
+        openPopover = null;
+        render();
+        invoke("tab.create", { url: "qi://ui/settings.html#privacy" }).catch(() => {});
+      });
+      extraRow.append(readerBtn, devBtn, permBtn);
       pop.appendChild(extraRow);
       return pop;
     }
@@ -700,7 +718,7 @@ export function mountSidebar(): () => void {
     const pinBtn = el("button", "icon-btn" + (sidebarState.pinned ? " active" : ""));
     pinBtn.type = "button";
     pinBtn.id = "btn-pin-side";
-    pinBtn.title = sidebarState.pinned ? "Unpin sidebar (Ctrl+S)" : "Pin sidebar (Ctrl+S)";
+    pinBtn.title = sidebarState.pinned ? "Unpin sidebar (Super+S)" : "Pin sidebar (Super+S)";
     pinBtn.appendChild(createSvgIcon("sidebar", 15));
     pinBtn.addEventListener("click", () => { invoke("sidebar.togglePin").catch(() => {}); });
     grpPin.appendChild(pinBtn);
@@ -710,7 +728,7 @@ export function mountSidebar(): () => void {
     backBtn.type = "button";
     backBtn.id = "btn-back";
     backBtn.disabled = !tab?.can_back;
-    backBtn.title = "Back (Alt+Left)";
+    backBtn.title = "Back (Super+Delete / Super+[)";
     backBtn.appendChild(createSvgIcon("back", 15));
     backBtn.addEventListener("click", () => { invoke("tab.back").catch(() => {}); });
 
@@ -718,14 +736,14 @@ export function mountSidebar(): () => void {
     fwdBtn.type = "button";
     fwdBtn.id = "btn-fwd";
     fwdBtn.disabled = !tab?.can_fwd;
-    fwdBtn.title = "Forward (Alt+Right)";
+    fwdBtn.title = "Forward (Super+\\ / Super+])";
     fwdBtn.appendChild(createSvgIcon("forward", 15));
     fwdBtn.addEventListener("click", () => { invoke("tab.forward").catch(() => {}); });
 
     const reloadBtn = el("button", "icon-btn");
     reloadBtn.type = "button";
     reloadBtn.id = "btn-reload";
-    reloadBtn.title = tab?.loading ? "Stop" : "Reload (Ctrl+R)";
+    reloadBtn.title = tab?.loading ? "Stop" : "Reload (Super+R)";
     reloadBtn.appendChild(createSvgIcon(tab?.loading ? "close" : "reload", 14));
     reloadBtn.addEventListener("click", () => {
       invoke(tab?.loading ? "tab.stop" : "tab.reload").catch(() => {});
@@ -740,13 +758,25 @@ export function mountSidebar(): () => void {
     const urlPill = el("div", "url-pill");
     urlPill.id = "url-pill";
     urlPill.title = asText(tab?.url);
-    urlPill.appendChild(el("span", "url-host", hostText));
+    const urlHostEl = el("span", "url-host");
+    if (site.media_video || site.media_audio) {
+      const mdot = el("span", "media-pill-dot");
+      mdot.title =
+        site.media_video && site.media_audio
+          ? "Camera/screen and microphone active"
+          : site.media_video
+            ? "Camera or screen share active"
+            : "Microphone active";
+      urlHostEl.appendChild(mdot);
+    }
+    urlHostEl.appendChild(document.createTextNode(hostText));
+    urlPill.appendChild(urlHostEl);
 
     const pillActions = el("div", "url-pill-actions");
     const copyBtn = el("button", "pill-btn");
     copyBtn.type = "button";
     copyBtn.id = "btn-copy";
-    copyBtn.title = "Copy URL (Ctrl+Shift+C)";
+    copyBtn.title = "Copy URL (Super+Shift+C)";
     copyBtn.appendChild(createSvgIcon(copiedUrl ? "check" : "copy", 13));
     copyBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -779,7 +809,7 @@ export function mountSidebar(): () => void {
     const extBtn = el("button", "pill-btn" + (state.ext_bar_open ? " active" : ""));
     extBtn.type = "button";
     extBtn.id = "btn-ext";
-    extBtn.title = "Chrome Extensions Bar (Ctrl+Shift+E)";
+    extBtn.title = "Chrome Extensions Bar (Super+Shift+E)";
     extBtn.appendChild(createSvgIcon("puzzle", 13));
     extBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -830,8 +860,8 @@ export function mountSidebar(): () => void {
           e.preventDefault();
           showContextMenu(e.clientX, e.clientY, [
             { header: extName },
-            { label: "Show Extensions Toolbar", shortcut: "Ctrl+Shift+E", onClick: () => { invoke("ext.toggleBar", { open: true }).catch(() => {}); } },
-            { label: "Manage Extensions", shortcut: "Ctrl+Shift+X", onClick: () => { invoke("ext.openManager").catch(() => {}); } },
+            { label: "Show Extensions Toolbar", shortcut: "Super+Shift+E", onClick: () => { invoke("ext.toggleBar", { open: true }).catch(() => {}); } },
+            { label: "Manage Extensions", shortcut: "Super+Shift+X", onClick: () => { invoke("ext.openManager").catch(() => {}); } },
             { label: "Chrome Web Store", onClick: () => { invoke("ext.openWebStore").catch(() => {}); } },
           ]);
         };
@@ -979,7 +1009,7 @@ export function mountSidebar(): () => void {
     newBtn.type = "button";
     newBtn.appendChild(createSvgIcon("plus", 14));
     newBtn.appendChild(el("span", undefined, "New Tab"));
-    newBtn.appendChild(el("kbd", undefined, "Ctrl+T"));
+    newBtn.appendChild(el("kbd", undefined, "Super+T"));
     newBtn.onclick = () => { invoke("palette.open", { mode: "newtab" }).catch(() => {}); };
     scroll.appendChild(newBtn);
 
@@ -1047,7 +1077,7 @@ export function mountSidebar(): () => void {
     addSp.type = "button";
     addSp.style.width = "24px";
     addSp.style.height = "24px";
-    addSp.title = "New Space (Ctrl+Alt+N)";
+    addSp.title = "New Space (Super+Alt+N)";
     addSp.appendChild(createSvgIcon("plus", 13));
     addSp.onclick = () => { openPopover = { kind: "space" }; render(); };
     switcher.appendChild(addSp);
@@ -1055,21 +1085,21 @@ export function mountSidebar(): () => void {
 
     const profBtn = el("button", "icon-btn");
     profBtn.type = "button";
-    profBtn.title = "Chrome Profiles (Ctrl+Shift+M)";
+    profBtn.title = "Chrome Profiles (Super+Shift+M)";
     profBtn.appendChild(createSvgIcon("user", 15));
     profBtn.onclick = () => { invoke("tab.create", { url: "qi://ui/profiles.html" }).catch(() => {}); };
     footer.appendChild(profBtn);
 
     const setBtn = el("button", "icon-btn");
     setBtn.type = "button";
-    setBtn.title = "Settings (Ctrl+,)";
+    setBtn.title = "Settings (Super+.)";
     setBtn.appendChild(createSvgIcon("settings", 15));
     setBtn.onclick = () => { invoke("tab.create", { url: "qi://ui/settings.html" }).catch(() => {}); };
     footer.appendChild(setBtn);
 
     const aiBtn = el("button", "icon-btn" + (state.agent_open ? " active" : ""));
     aiBtn.type = "button";
-    aiBtn.title = "AI Agent Panel (Ctrl+Shift+A)";
+    aiBtn.title = "AI Agent Panel (Super+Shift+A)";
     aiBtn.appendChild(createSvgIcon("sparkle", 15));
     aiBtn.onclick = () => { invoke("agent.toggle").catch(() => {}); };
     footer.appendChild(aiBtn);

@@ -403,6 +403,23 @@ html, body {
   background: color-mix(in srgb, var(--fg) 14%, transparent);
   color: var(--fg-bright);
 }
+.media-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--red);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
+}
+.media-pill-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--red);
+  margin-right: 5px;
+  vertical-align: middle;
+}
 
 /* Divider + Clear Today + New Tab */
 .today-divider {

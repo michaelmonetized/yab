@@ -97,15 +97,18 @@ bool WriteAtomic(const std::string& path, const std::string& body) {
   return !ec;
 }
 
-void AppendTabJson(std::ostringstream& o, const TabModel& t) {
+void AppendTabJson(std::ostringstream& o, const TabModel& t, bool include_runtime = false) {
   o << "{\"id\":\"" << JsonEscape(t.id) << "\",\"space_id\":\"" << JsonEscape(t.space_id)
     << "\",\"folder_id\":\"" << JsonEscape(t.folder_id) << "\",\"url\":\"" << JsonEscape(t.url)
     << "\",\"pinned_url\":\"" << JsonEscape(t.pinned_url) << "\",\"title\":\"" << JsonEscape(t.title)
     << "\",\"favicon\":\"" << JsonEscape(t.favicon) << "\",\"pinned\":" << JBool(t.pinned)
     << ",\"muted\":" << JBool(t.muted) << ",\"loading\":" << JBool(t.loading)
     << ",\"can_back\":" << JBool(t.can_back) << ",\"can_fwd\":" << JBool(t.can_fwd)
-    << ",\"sleeping\":" << JBool(t.sleeping) << ",\"blocked_count\":" << t.blocked_count
-    << ",\"last_active\":" << t.last_active << "}";
+    << ",\"sleeping\":" << JBool(t.sleeping);
+  if (include_runtime) {
+    o << ",\"media_video\":" << JBool(t.media_video) << ",\"media_audio\":" << JBool(t.media_audio);
+  }
+  o << ",\"blocked_count\":" << t.blocked_count << ",\"last_active\":" << t.last_active << "}";
 }
 
 TabModel ParseTab(const JsonValue& d) {
@@ -123,6 +126,8 @@ TabModel ParseTab(const JsonValue& d) {
   t.can_back = d.GetBool("can_back");
   t.can_fwd = d.GetBool("can_fwd");
   t.sleeping = true;
+  t.media_video = false;
+  t.media_audio = false;
   t.blocked_count = static_cast<int>(d.GetInt("blocked_count"));
   t.last_active = d.GetInt("last_active");
   if (t.last_active <= 0) t.last_active = NowSec();
@@ -865,6 +870,46 @@ std::string Workspace::ActiveProfileDir() const {
   return "Default";
 }
 
+std::vector<std::string> Workspace::VisibleSpaceTabIds(const std::string& space_id) const {
+  std::vector<std::string> out;
+  if (!store_) return out;
+  const auto* w = Mine();
+  if (!w) return out;
+  const auto& folders = store_->folders;
+  const auto& tabs = w->tabs;
+  std::set<std::string> visited_folders;
+  std::set<std::string> seen_tabs;
+
+  auto append_tab = [&](const TabModel& t) {
+    if (seen_tabs.insert(t.id).second) out.push_back(t.id);
+  };
+
+  auto walk_folders = [&](auto& self, const std::string& parent_id, int depth) -> void {
+    if (depth > 32) return;
+    for (const auto& f : folders) {
+      if (f.id.empty() || f.space_id != space_id || f.parent_id != parent_id) continue;
+      if (!visited_folders.insert(f.id).second) continue;
+      if (!f.collapsed) {
+        self(self, f.id, depth + 1);
+        for (const auto& t : tabs) {
+          if (t.space_id == space_id && t.folder_id == f.id) append_tab(t);
+        }
+      }
+    }
+  };
+
+  // Match sidebar.ts render order: expanded folder tree (subfolders before folder tabs),
+  // then unfoldered pinned tabs, then Today's unpinned tabs.
+  walk_folders(walk_folders, "", 0);
+  for (const auto& t : tabs) {
+    if (t.space_id == space_id && t.pinned && t.folder_id.empty()) append_tab(t);
+  }
+  for (const auto& t : tabs) {
+    if (t.space_id == space_id && !t.pinned) append_tab(t);
+  }
+  return out;
+}
+
 SpaceItem& Workspace::CreateSpace(const std::string& name,
                                   const std::string& icon,
                                   const std::string& color_key,
@@ -1210,7 +1255,7 @@ std::string Workspace::ToJson() const {
   const auto& tabs = Tabs();
   for (size_t i = 0; i < tabs.size(); ++i) {
     if (i) o << ",";
-    AppendTabJson(o, tabs[i]);
+    AppendTabJson(o, tabs[i], true);
   }
   o << "],\"archive\":[";
   const auto& archive = Archive();

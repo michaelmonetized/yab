@@ -36,6 +36,8 @@ struct TabModel {
   bool can_back = false;
   bool can_fwd = false;
   bool sleeping = true;  // true until a CefBrowserView is created for it
+  bool media_video = false;  // runtime-only camera/screen indicator
+  bool media_audio = false;  // runtime-only microphone indicator
   int blocked_count = 0;
   int64_t last_active = 0;
 };
@@ -119,6 +121,10 @@ class Workspace {
   FolderItem* FindFolder(const std::string& id);
   FavoriteItem* FindFavorite(const std::string& id);
   std::string ActiveProfileDir() const;
+  // Tab IDs in top-to-bottom visual sidebar order for a space:
+  // expanded folder tree depth-first (subfolders before folder tabs),
+  // then pinned tabs outside folders, then Today's unpinned tabs.
+  std::vector<std::string> VisibleSpaceTabIds(const std::string& space_id) const;
 
   SpaceItem& CreateSpace(const std::string& name,
                          const std::string& icon,

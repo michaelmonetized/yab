@@ -1,14 +1,14 @@
-// CefClient implementations: PageClient (web tabs + ad blocker + downloads + shortcuts)
+// CefClient implementations: PageClient (web tabs + ad blocker + permissions + downloads + shortcuts)
 // and UiClient (trusted qi:// WebUI panels + IPC bridge).
 #include "blocker.h"
 #include "config.h"
 #include "qi.h"
+#include "shortcuts.h"
 
 #include <filesystem>
 
 #include "include/cef_client.h"
 #include "include/cef_command_handler.h"
-#include "include/cef_id_mappers.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_find_handler.h"
 #if __has_include("include/cef_input_handler.h")
@@ -17,7 +17,9 @@
 #else
 #define QI_HAS_INPUT_HANDLER 0
 #endif
+#include "include/cef_jsdialog_handler.h"
 #include "include/cef_keyboard_handler.h"
+#include "include/cef_permission_handler.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_request_handler.h"
 
@@ -26,33 +28,34 @@ namespace fs = std::filesystem;
 namespace qi {
 namespace {
 
-bool HandleChromeCommand(CefRefPtr<CefBrowser> browser, int command_id) {
-  const int close_tab = cef_id_for_command_id_name("IDC_CLOSE_TAB");
-  const int close_window = cef_id_for_command_id_name("IDC_CLOSE_WINDOW");
-  const int exit_cmd = cef_id_for_command_id_name("IDC_EXIT");
-  if (command_id == close_tab) {
-    CloseTabForBrowser(browser);
-    return true;
-  }
-  if (command_id == close_window) {
-    CloseOwningWindow(browser);
-    return true;
-  }
-  if (command_id == exit_cmd) {
-    CloseAllWindows();
-    return true;
-  }
-  return false;
-}
-
-bool DispatchShortcut(CefRefPtr<CefBrowser> browser, int type, int key, uint32_t mods) {
+bool DispatchShortcut(CefRefPtr<CefBrowser> browser,
+                      int type,
+                      int key,
+                      uint32_t mods,
+                      bool focus_on_editable_field) {
   if (type != KEYEVENT_RAWKEYDOWN) return false;
-  if (key >= 'a' && key <= 'z') key -= ('a' - 'A');
   const bool repeat = (mods & EVENTFLAG_IS_REPEAT) != 0;
   const uint32_t clean = mods & ~static_cast<uint32_t>(EVENTFLAG_IS_REPEAT);
   // A repeat of a chord Qi owns is swallowed and not run again. Anything else
   // still repeats, so text fields keep working.
-  return OnGlobalShortcut(browser, key, clean, !repeat);
+  if (OnGlobalShortcut(browser, key, clean, !repeat, focus_on_editable_field)) return true;
+  // Swallow Chrome's PreHandleKeyboardEvent reserved Ctrl browser chords
+  // (Ctrl+W/T/N/Q/F4/Tab/PageUp/PageDown) before Chrome turns them into
+  // IDC_CLOSE_TAB / IDC_NEW_TAB / IDC_EXIT.
+  const bool super = (clean & EVENTFLAG_COMMAND_DOWN) != 0;
+  const bool ctrl = (clean & EVENTFLAG_CONTROL_DOWN) != 0;
+  const bool alt = (clean & EVENTFLAG_ALT_DOWN) != 0;
+  const bool shift = (clean & EVENTFLAG_SHIFT_DOWN) != 0;
+  return IsReservedChromeCtrlChord(key, super, ctrl, alt, shift);
+}
+
+bool FilterUnhandledCtrlKey(const CefKeyEvent& event) {
+  if (event.type != KEYEVENT_RAWKEYDOWN && event.type != KEYEVENT_KEYDOWN) return false;
+  const bool super = (event.modifiers & EVENTFLAG_COMMAND_DOWN) != 0;
+  const bool ctrl = (event.modifiers & EVENTFLAG_CONTROL_DOWN) != 0;
+  const bool alt = (event.modifiers & EVENTFLAG_ALT_DOWN) != 0;
+  const bool shift = (event.modifiers & EVENTFLAG_SHIFT_DOWN) != 0;
+  return ShouldSwallowUnhandledCtrlChord(event.windows_key_code, super, ctrl, alt, shift);
 }
 
 class BlockerResourceHandler : public CefResourceRequestHandler {
@@ -90,7 +93,9 @@ class PageClientImpl : public CefClient,
 #if QI_HAS_INPUT_HANDLER
                        public CefInputHandler,
 #endif
-                       public CefCommandHandler {
+                       public CefCommandHandler,
+                       public CefPermissionHandler,
+                       public CefJSDialogHandler {
  public:
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
@@ -103,15 +108,24 @@ class PageClientImpl : public CefClient,
   CefRefPtr<CefInputHandler> GetInputHandler() override { return this; }
 #endif
   CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+  CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
 
   bool OnChromeCommand(CefRefPtr<CefBrowser> browser,
                        int command_id,
                        cef_window_open_disposition_t) override {
-    return HandleChromeCommand(browser, command_id);
+    return OnChromeCommandAction(browser, command_id);
   }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override { OnPageCreated(browser); }
+  bool DoClose(CefRefPtr<CefBrowser> browser) override { return OnPageDoClose(browser); }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override { OnPageClosed(browser); }
+
+  void OnLoadStart(CefRefPtr<CefBrowser> browser,
+                   CefRefPtr<CefFrame> frame,
+                   TransitionType) override {
+    if (frame && frame->IsMain()) OnPageLoadStart(browser, true);
+  }
 
   void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) override {
     OnPageTitle(browser, title.ToString());
@@ -133,6 +147,12 @@ class PageClientImpl : public CefClient,
     OnPageStatusMessage(browser, value.ToString());
   }
 
+  void OnMediaAccessChange(CefRefPtr<CefBrowser> browser,
+                           bool has_video_access,
+                           bool has_audio_access) override {
+    OnPageMediaAccessChange(browser, has_video_access, has_audio_access);
+  }
+
   void OnLoadingStateChange(CefRefPtr<CefBrowser> browser,
                             bool isLoading,
                             bool canGoBack,
@@ -147,6 +167,40 @@ class PageClientImpl : public CefClient,
                     int activeMatchOrdinal,
                     bool finalUpdate) override {
     OnPageFindResult(browser, count, activeMatchOrdinal, finalUpdate);
+  }
+
+  bool OnRequestMediaAccessPermission(
+      CefRefPtr<CefBrowser> browser,
+      CefRefPtr<CefFrame> frame,
+      const CefString& requesting_origin,
+      uint32_t requested_permissions,
+      CefRefPtr<CefMediaAccessCallback> callback) override {
+    return OnPageRequestMediaAccess(browser, frame, requesting_origin.ToString(),
+                                    requested_permissions, callback);
+  }
+
+  bool OnShowPermissionPrompt(
+      CefRefPtr<CefBrowser> browser,
+      uint64_t prompt_id,
+      const CefString& requesting_origin,
+      uint32_t requested_permissions,
+      CefRefPtr<CefPermissionPromptCallback> callback) override {
+    return OnPageShowPermissionPrompt(browser, prompt_id, requesting_origin.ToString(),
+                                      requested_permissions, callback);
+  }
+
+  void OnDismissPermissionPrompt(
+      CefRefPtr<CefBrowser> browser,
+      uint64_t prompt_id,
+      cef_permission_request_result_t result) override {
+    OnPageDismissPermissionPrompt(browser, prompt_id, result);
+  }
+
+  bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser,
+                            const CefString&,
+                            bool,
+                            CefRefPtr<CefJSDialogCallback> callback) override {
+    return OnPageBeforeUnload(browser, callback);
   }
 
   CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
@@ -166,7 +220,7 @@ class PageClientImpl : public CefClient,
   }
 
   bool OnBeforeDownload(CefRefPtr<CefBrowser>,
-                        CefRefPtr<CefDownloadItem> item,
+                        CefRefPtr<CefDownloadItem>,
                         const CefString& suggested_name,
                         CefRefPtr<CefBeforeDownloadCallback> callback) override {
     std::string dir = HomeDir() + "/Downloads";
@@ -227,7 +281,14 @@ class PageClientImpl : public CefClient,
                      const CefKeyEvent& event,
                      CefEventHandle,
                      bool*) override {
-    return DispatchShortcut(browser, event.type, event.windows_key_code, event.modifiers);
+    return DispatchShortcut(browser, event.type, event.windows_key_code, event.modifiers,
+                            event.focus_on_editable_field != 0);
+  }
+
+  bool OnKeyEvent(CefRefPtr<CefBrowser>,
+                  const CefKeyEvent& event,
+                  CefEventHandle) override {
+    return FilterUnhandledCtrlKey(event);
   }
 
 #if QI_HAS_INPUT_HANDLER
@@ -236,7 +297,8 @@ class PageClientImpl : public CefClient,
                           const CefInputEventContext&,
                           bool*) override {
     int t = (event.type == CEF_KEY_EVENT_RAWKEYDOWN) ? KEYEVENT_RAWKEYDOWN : KEYEVENT_KEYUP;
-    return DispatchShortcut(browser, t, event.windows_key_code, event.modifiers);
+    // Fail safe: assume editable when CefKeyboardInputEvent does not carry focus_on_editable_field.
+    return DispatchShortcut(browser, t, event.windows_key_code, event.modifiers, true);
   }
 #endif
 
@@ -279,16 +341,25 @@ class UiClientImpl : public CefClient,
   bool OnChromeCommand(CefRefPtr<CefBrowser> browser,
                        int command_id,
                        cef_window_open_disposition_t) override {
-    return HandleChromeCommand(browser, command_id);
+    return OnChromeCommandAction(browser, command_id);
   }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override { OnPageCreated(browser); }
+  bool DoClose(CefRefPtr<CefBrowser> browser) override { return OnPageDoClose(browser); }
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override { OnPageClosed(browser); }
 
   bool OnPreKeyEvent(CefRefPtr<CefBrowser> browser,
                      const CefKeyEvent& event,
                      CefEventHandle,
                      bool*) override {
-    return DispatchShortcut(browser, event.type, event.windows_key_code, event.modifiers);
+    return DispatchShortcut(browser, event.type, event.windows_key_code, event.modifiers,
+                            event.focus_on_editable_field != 0);
+  }
+
+  bool OnKeyEvent(CefRefPtr<CefBrowser>,
+                  const CefKeyEvent& event,
+                  CefEventHandle) override {
+    return FilterUnhandledCtrlKey(event);
   }
 
 #if QI_HAS_INPUT_HANDLER
@@ -297,7 +368,7 @@ class UiClientImpl : public CefClient,
                           const CefInputEventContext&,
                           bool*) override {
     int t = (event.type == CEF_KEY_EVENT_RAWKEYDOWN) ? KEYEVENT_RAWKEYDOWN : KEYEVENT_KEYUP;
-    return DispatchShortcut(browser, t, event.windows_key_code, event.modifiers);
+    return DispatchShortcut(browser, t, event.windows_key_code, event.modifiers, true);
   }
 #endif
 

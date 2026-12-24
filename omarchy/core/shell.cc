@@ -8,8 +8,10 @@
 #include "chrome_data.h"
 #include "config.h"
 #include "net_preview.h"
+#include "permissions.h"
 #include "qi.h"
 #include "scheme.h"
+#include "shortcuts.h"
 #include "theme.h"
 #include "workspace.h"
 
@@ -24,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -35,6 +38,7 @@
 
 #include "include/cef_app.h"
 #include "include/cef_command_ids.h"
+#include "include/cef_id_mappers.h"
 #include "include/cef_parser.h"
 #include "include/cef_task.h"
 #include "include/cef_version.h"
@@ -241,6 +245,12 @@ class SizedBrowserViewDelegate : public CefBrowserViewDelegate {
   IMPLEMENT_REFCOUNTING(SizedBrowserViewDelegate);
 };
 
+bool NeedsChromeHost(const std::string& url) {
+  return url.rfind("chrome://extensions", 0) == 0 ||
+         url.rfind("chrome://settings", 0) == 0 ||
+         url.find("chromewebstore.google.com") != std::string::npos;
+}
+
 std::string FriendlyQiTitle(const std::string& url, const std::string& fallback) {
   if (url.rfind("qi://ui/settings.html", 0) == 0) return "Settings";
   if (url.rfind("qi://ui/profiles.html", 0) == 0) return "Chrome Profiles";
@@ -277,15 +287,12 @@ class QiWindow : public CefBaseRefCounted {
  public:
   bool alive = true;
   bool closing = false;
-  bool user_requested_close_ = false;
   bool priv = false;
   std::string initial_profile;
   std::string initial_url;
   std::string restore_window_id;
   std::string preferred_space_id;
   std::chrono::steady_clock::time_point last_tab_close_{};
-  int last_accel_id_ = 0;
-  std::chrono::steady_clock::time_point last_accel_at_{};
 
   Workspace ws;
   CefRefPtr<CefRequestContext> priv_ctx;
@@ -302,6 +309,7 @@ class QiWindow : public CefBaseRefCounted {
   CefRefPtr<CefBoxLayout> main_col_layout;
   CefRefPtr<CefPanel> ext_bar_panel;
   CefRefPtr<CefView> chrome_toolbar;
+  CefRefPtr<CefView> retired_chrome_toolbar;  // kept alive/hidden alongside retired_chrome_view
   CefRefPtr<CefPanel> page_area;
   CefRefPtr<CefBoxLayout> page_area_layout;
   CefRefPtr<CefPanel> primary_stack;
@@ -310,10 +318,14 @@ class QiWindow : public CefBaseRefCounted {
   CefRefPtr<CefPanel> split_stack;
   CefRefPtr<CefBoxLayout> split_layout;
 
-  // Primary Chrome-style view (hosts Tab 0, Web Store, chrome://extensions, native toolbar!)
+  // Primary Chrome-style view (hosts Web Store, chrome://extensions, chrome://settings, native toolbar!)
   CefRefPtr<CefBrowserView> chrome_view;
+  CefRefPtr<CefBrowserView> retired_chrome_view;  // kept alive/hidden if chrome_view self-closed
   CefRefPtr<CefBrowserViewDelegate> chrome_del;
-  std::string chrome_tab_id;  // which TabModel currently owns chrome_view
+  std::string chrome_tab_id;       // which TabModel currently owns chrome_view
+  std::string chrome_view_profile; // Chrome profile directory bound to chrome_view's RequestContext
+  bool chrome_view_created = false;
+  bool chrome_view_self_closing = false;
   bool ext_bar_open = false;
 
   // Live Alloy views keyed by tab_id
@@ -334,6 +346,7 @@ class QiWindow : public CefBaseRefCounted {
   CefRefPtr<CefPanel> peek_panel;
   CefRefPtr<CefBrowserView> peek_bar_view;
   CefRefPtr<CefBrowserView> peek_page_view;
+  std::string peek_view_profile;
   CefRefPtr<CefOverlayController> peek_overlay;
   bool peek_open = false;
   std::string peek_url;
@@ -341,11 +354,55 @@ class QiWindow : public CefBaseRefCounted {
   bool peek_loading = false;
   bool peek_can_back = false;
   bool peek_can_fwd = false;
+  bool peek_media_video = false;
+  bool peek_media_audio = false;
 
   CefRefPtr<CefBrowserView> find_view;
   CefRefPtr<CefOverlayController> find_overlay;
   bool find_open = false;
   std::string find_query;
+
+  CefRefPtr<CefBrowserView> permission_view;
+  CefRefPtr<CefOverlayController> permission_overlay;
+  struct PendingPermission {
+    uint64_t req_id = 0;
+    bool is_media = false;
+    uint64_t cef_prompt_id = 0;
+    int browser_id = 0;
+    std::string tab_id;
+    bool is_peek = false;
+    std::string profile_dir;
+    CefRefPtr<CefRequestContext> request_context;
+    std::string origin;
+    std::string top_origin;
+    uint32_t requested_mask = 0;
+    std::vector<PermType> managed_types;
+    std::vector<std::string> labels;
+    bool can_allow_once = false;
+    bool can_remember = true;
+    bool is_x11_screen_share = false;
+    CefRefPtr<CefMediaAccessCallback> media_cb;
+    CefRefPtr<CefPermissionPromptCallback> prompt_cb;
+    bool done = false;
+    bool shown = false;
+  };
+  std::deque<PendingPermission> pending_permissions;
+  uint64_t next_perm_req_id = 1;
+  uint64_t active_perm_req_id = 0;
+
+  struct OneShotMediaGrant {
+    int browser_id = 0;
+    std::string origin;
+    PermType type = PermType::Camera;
+    std::chrono::steady_clock::time_point expires{};
+  };
+  std::vector<OneShotMediaGrant> one_shot_grants;
+
+  // Private-window in-memory screen-share overrides (never written to disk)
+  PermDecision priv_screen_share_default = PermDecision::Ask;
+  std::map<std::string, PermDecision> priv_screen_share_sites;
+  std::set<std::string> priv_known_origins;
+  CefRefPtr<CefRegistration> priv_setting_observer_reg;
 
   CefRefPtr<CefBrowserView> agent_view;
   CefRefPtr<SizedBrowserViewDelegate> agent_del;
@@ -365,6 +422,10 @@ class QiWindow : public CefBaseRefCounted {
   int extract_seq = 1;
 
   // ---- Methods ----
+  std::string EffectiveProfileDir() const;
+  void ResolvePermissionScope(CefRefPtr<CefBrowser> browser,
+                              CefRefPtr<CefRequestContext>* out_ctx,
+                              std::string* out_profile);
   CefRefPtr<CefRequestContext> ContextForTab(const TabModel& tab);
   CefRefPtr<CefRequestContext> ActiveContext();
   CefRefPtr<CefBrowser> BrowserForTab(const std::string& tab_id);
@@ -373,6 +434,7 @@ class QiWindow : public CefBaseRefCounted {
   std::string TabIdForBrowser(CefRefPtr<CefBrowser> b);
   bool IsPeekBrowser(CefRefPtr<CefBrowser> b);
   bool OwnsBrowser(CefRefPtr<CefBrowser> b);
+  bool OwnsBrowserExact(CefRefPtr<CefBrowser> b);
 
   void Build(CefRefPtr<CefWindow> created);
   void SyncLayout();
@@ -383,6 +445,7 @@ class QiWindow : public CefBaseRefCounted {
   void BroadcastState();
   void BroadcastTheme();
   void BroadcastDownloads();
+  void BroadcastPermissions();
   void PushPageConfig(CefRefPtr<CefBrowser> b);
 
   CefRefPtr<CefBrowserView> EnsureViewForTab(TabModel& tab);
@@ -393,6 +456,11 @@ class QiWindow : public CefBaseRefCounted {
                       const std::string& folder_id = "",
                       const std::string& space_id = "");
   void CloseTab(const std::string& tab_id);
+  void CloseTabFromDoClose(const std::string& tab_id);
+  void FinishClosedView(int browser_id);
+  void ClosePeekAfterDoClose();
+  void HandleChromeViewDoClose();
+  void HandleChromeViewSelfClose();
   void ReleaseAlloyView(const std::string& tab_id);
   void ParkChromeIfOwned(const std::string& tab_id);
   bool ClaimTabClose();
@@ -421,6 +489,20 @@ class QiWindow : public CefBaseRefCounted {
   void CycleSidebar();
   void ToggleSidebarPin();
   void ReopenLastClosed();
+  bool ExecuteAction(const std::string& action_id);
+
+  // Permissions & media access
+  void RecordOneShotGrant(int browser_id, const std::string& origin, PermType type);
+  bool HasOneShotGrant(int browser_id, const std::string& origin, PermType type);
+  bool IsPermissionTargetVisible(const PendingPermission& p) const;
+  std::string BuildActivePromptJson() const;
+  void SyncPermissionOverlay();
+  void AnswerPermission(uint64_t req_id, const std::string& decision);
+  void DismissPromptByCefId(uint64_t cef_prompt_id);
+  void CancelPermissionsForBrowser(int browser_id, bool media_only = false);
+  void CancelAllPermissions();
+  std::string BuildPermissionsJson();
+  std::string BuildActiveSitePermissionsJson();
 
   void HandleUiRpc(CefRefPtr<CefBrowser> sender,
                    int call_id,
@@ -429,15 +511,17 @@ class QiWindow : public CefBaseRefCounted {
   void HandlePageEvent(CefRefPtr<CefBrowser> sender,
                        const std::string& op,
                        const std::string& payload_json);
-  bool HandleShortcut(CefRefPtr<CefBrowser> sender, int key, uint32_t mods, bool execute = true);
+  bool HandleShortcut(CefRefPtr<CefBrowser> sender,
+                      int key,
+                      uint32_t mods,
+                      bool execute = true,
+                      bool focus_on_editable_field = false);
 
   std::string BuildBootstrapJson();
   std::string BuildPaletteResultsJson(const std::string& query, const std::string& mode);
   std::string BuildProfilesJson(bool refresh_inactive = false);
   std::string BuildPeekStateJson();
 
-  void RegisterAccelerators();
-  bool OnAccel(int id);
   void BeginClose();
   void OnDestroyed();
 
@@ -516,7 +600,12 @@ class NativePopupWinDelegate : public CefWindowDelegate {
   }
   void OnWindowDestroyed(CefRefPtr<CefWindow>) override { view_ = nullptr; }
   bool CanClose(CefRefPtr<CefWindow> window) override {
-    // Same Chrome destructor abort as a main window. Hide the popup.
+    // Same Chrome destructor abort as a main window. Mute, blank, and hide the popup.
+    if (view_ && view_->GetBrowser()) {
+      if (auto h = view_->GetBrowser()->GetHost()) h->SetAudioMuted(true);
+      view_->GetBrowser()->StopLoad();
+      if (auto f = view_->GetBrowser()->GetMainFrame()) f->LoadURL("about:blank");
+    }
     if (window) window->Hide();
     return false;
   }
@@ -555,10 +644,26 @@ class QiWindowDelegate : public CefWindowDelegate {
     if (active && shell_ && shell_->alive) g_focused_window = shell_;
   }
   bool CanClose(CefRefPtr<CefWindow> window) override {
+    // Keep early !alive check: Hyprland may deliver duplicate close events per Super+Q.
     if (!shell_ || !shell_->alive) return false;
-    // Closing an Alloy tab calls CloseBrowser, and Chrome then asks the
-    // top-level window to close. That is not a user window-close.
-    if (!shell_->user_requested_close_) return false;
+    // In Chrome runtime style, DoClose is never called for chrome_view. If a page inside
+    // chrome_view called window.close(), TabStripEmpty() reaches CanClose AFTER
+    // CefBrowserInfo::WebContentsDestroyed() has cleared all frames (!IsValid() / !GetMainFrame()).
+    // Contrast with an alert()/confirm() dialog during a real Super+Q: there IsValid() and
+    // GetMainFrame() remain true, so real user closes still hide/exit normally.
+    if (shell_->chrome_view && shell_->chrome_view_created) {
+      auto b = shell_->chrome_view->GetBrowser();
+      if (!b || !b->IsValid() || !b->GetMainFrame()) {
+        if (!shell_->chrome_view_self_closing) {
+          shell_->chrome_view_self_closing = true;
+          auto s = shell_;
+          PostToUi([s]() {
+            if (s && s->alive) s->HandleChromeViewSelfClose();
+          });
+        }
+        return false;
+      }
+    }
     // Any window except the last is hidden. The last window, and quit, leave
     // through ExitQiProcess so Chrome never force-closes the browser.
     if (LiveWindowCount() > 1) {
@@ -576,17 +681,15 @@ class QiWindowDelegate : public CefWindowDelegate {
       s->OnDestroyed();
     }
   }
-  bool OnAccelerator(CefRefPtr<CefWindow>, int command_id) override {
-    return shell_ && shell_->alive && shell_->OnAccel(command_id);
-  }
   bool OnKeyEvent(CefRefPtr<CefWindow>, const CefKeyEvent& event) override {
     if (!shell_ || !shell_->alive) return false;
     if (event.type != KEYEVENT_RAWKEYDOWN) return false;
-    int k = event.windows_key_code;
-    if (k >= 'a' && k <= 'z') k -= ('a' - 'A');
     const bool repeat = (event.modifiers & EVENTFLAG_IS_REPEAT) != 0;
     const uint32_t mods = event.modifiers & ~static_cast<uint32_t>(EVENTFLAG_IS_REPEAT);
-    return shell_->HandleShortcut(nullptr, k, mods, !repeat);
+    // CefWindowDelegate::OnKeyEvent runs after page/control handlers and does not reliably
+    // populate focus_on_editable_field; pass true so editable-guarded chords (Super+Delete /
+    // Super+BackSpace) never bypass OnPreKeyEvent's guard when a text field is focused.
+    return shell_->HandleShortcut(nullptr, event.windows_key_code, mods, !repeat, true);
   }
   bool IsFrameless(CefRefPtr<CefWindow>) override { return true; }
   cef_runtime_style_t GetWindowRuntimeStyle() override { return CEF_RUNTIME_STYLE_CHROME; }
@@ -625,33 +728,186 @@ class AutoArchiveTask : public CefTask {
   IMPLEMENT_REFCOUNTING(AutoArchiveTask);
 };
 
-CefRefPtr<QiWindow> WindowForBrowser(CefRefPtr<CefBrowser> browser) {
-  if (browser) {
+// ---- Per-profile permissions store & Chromium content-setting observer ------
+
+std::map<std::string, PermissionStore>& ProfilePermissionStores() {
+  static std::map<std::string, PermissionStore> stores;
+  return stores;
+}
+
+PermissionStore& PermissionsForProfile(const std::string& raw_profile) {
+  std::string prof = raw_profile.empty() ? StartupProfile() : raw_profile;
+  auto& stores = ProfilePermissionStores();
+  auto it = stores.find(prof);
+  if (it != stores.end()) return it->second;
+  auto& st = stores[prof];
+  st.Load(WorkspaceStateDir(), prof);
+  if (!ActiveDataDir().empty()) {
+    st.SeedOriginsFromPreferencesFile(ActiveDataDir() + "/" + prof + "/Preferences");
+  }
+  return st;
+}
+
+cef_content_setting_types_t PermTypeToCefContentType(PermType t) {
+  switch (t) {
+    case PermType::Camera: return CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA;
+    case PermType::Microphone: return CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC;
+    case PermType::Notifications: return CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS;
+    case PermType::ScreenShare: return CEF_CONTENT_SETTING_TYPE_NUM_VALUES;
+  }
+  return CEF_CONTENT_SETTING_TYPE_NUM_VALUES;
+}
+
+PermDecision PermDecisionFromCef(cef_content_setting_values_t v) {
+  if (v == CEF_CONTENT_SETTING_VALUE_ALLOW) return PermDecision::Allow;
+  if (v == CEF_CONTENT_SETTING_VALUE_BLOCK) return PermDecision::Block;
+  return PermDecision::Ask;
+}
+
+cef_content_setting_values_t PermDecisionToCef(PermDecision d, bool reset_to_default) {
+  if (d == PermDecision::Allow) return CEF_CONTENT_SETTING_VALUE_ALLOW;
+  if (d == PermDecision::Block) return CEF_CONTENT_SETTING_VALUE_BLOCK;
+  return reset_to_default ? CEF_CONTENT_SETTING_VALUE_DEFAULT : CEF_CONTENT_SETTING_VALUE_ASK;
+}
+
+std::vector<CefRefPtr<CefRegistration>>& SettingObserverRegs() {
+  static std::vector<CefRefPtr<CefRegistration>> regs;
+  return regs;
+}
+
+std::set<std::string>& ObservedContextKeys() {
+  static std::set<std::string> keys;
+  return keys;
+}
+
+int g_suppress_setting_observer_depth = 0;
+
+struct ScopedSuppressSettingObserver {
+  ScopedSuppressSettingObserver() { ++g_suppress_setting_observer_depth; }
+  ~ScopedSuppressSettingObserver() { --g_suppress_setting_observer_depth; }
+};
+
+class QiSettingObserver : public CefSettingObserver {
+ public:
+  explicit QiSettingObserver(std::string profile_dir) : profile_dir_(std::move(profile_dir)) {}
+
+  void OnSettingChanged(const CefString& requesting_url,
+                        const CefString&,
+                        cef_content_setting_types_t content_type) override {
+    if (g_suppress_setting_observer_depth > 0) return;
+    if (content_type != CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA &&
+        content_type != CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC &&
+        content_type != CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS) {
+      return;
+    }
+    std::string norm = NormalizePermissionOrigin(requesting_url.ToString());
+    if (!norm.empty() && !profile_dir_.empty()) {
+      if (auto ctx = ContextFor(profile_dir_)) {
+        auto site_val = ctx->GetContentSetting(norm, norm, content_type);
+        auto def_val = ctx->GetContentSetting("", "", content_type);
+        if (site_val != def_val) {
+          PermissionsForProfile(profile_dir_).AddKnownOrigin(norm);
+        }
+      }
+    }
     for (auto& w : AllWindows()) {
-      if (w && w->alive && w->OwnsBrowser(browser)) return w;
+      if (w && w->alive) w->BroadcastPermissions();
     }
   }
+
+ private:
+  std::string profile_dir_;
+  IMPLEMENT_REFCOUNTING(QiSettingObserver);
+};
+
+void EnsureSettingObserver(CefRefPtr<CefRequestContext> ctx, const std::string& profile_dir) {
+  if (!ctx || profile_dir.empty()) return;
+  std::string key = "prof-" + profile_dir;
+  if (!ObservedContextKeys().insert(key).second) return;
+  if (auto reg = ctx->AddSettingObserver(new QiSettingObserver(profile_dir))) {
+    SettingObserverRegs().push_back(reg);
+  }
+}
+
+CefRefPtr<QiWindow> FindExactOwnerWindow(CefRefPtr<CefBrowser> browser, bool include_hidden) {
+  if (!browser) return nullptr;
+  for (auto& w : AllWindows()) {
+    if (!w) continue;
+    if (!include_hidden && !w->alive) continue;
+    if (w->OwnsBrowserExact(browser)) return w;
+  }
+  return nullptr;
+}
+
+CefRefPtr<QiWindow> WindowForBrowser(CefRefPtr<CefBrowser> browser) {
+  if (browser) {
+    if (auto w = FindExactOwnerWindow(browser, false)) return w;
+    // Never fall back to g_focused_window for a browser owned by a hidden window
+    // or an unowned popup/DevTools window.
+    return nullptr;
+  }
   if (g_focused_window && g_focused_window->alive) return g_focused_window;
-  if (!AllWindows().empty()) return AllWindows().back();
+  for (auto it = AllWindows().rbegin(); it != AllWindows().rend(); ++it) {
+    if (*it && (*it)->alive) return *it;
+  }
   return nullptr;
 }
 
 // ---- QiWindow implementation ------------------------------------------------
 
+std::string QiWindow::EffectiveProfileDir() const {
+  std::string prof = ws.ActiveProfileDir();
+  if (prof.empty()) prof = initial_profile;
+  if (prof.empty()) prof = StartupProfile();
+  return prof;
+}
+
+void QiWindow::ResolvePermissionScope(CefRefPtr<CefBrowser> browser,
+                                      CefRefPtr<CefRequestContext>* out_ctx,
+                                      std::string* out_profile) {
+  std::string prof;
+  if (browser && chrome_view && chrome_view->GetBrowser() &&
+      chrome_view->GetBrowser()->IsSame(browser)) {
+    prof = chrome_view_profile;
+  } else if (browser && IsPeekBrowser(browser)) {
+    prof = peek_view_profile;
+  } else if (browser) {
+    std::string tid = TabIdForBrowser(browser);
+    if (const auto* tab = ws.FindTab(tid)) {
+      if (const auto* sp = ws.FindSpace(tab->space_id)) prof = sp->profile_dir;
+    }
+  }
+  if (prof.empty()) prof = EffectiveProfileDir();
+
+  CefRefPtr<CefRequestContext> ctx;
+  if (priv) {
+    ctx = priv_ctx;
+  } else {
+    if (browser && browser->GetHost()) ctx = browser->GetHost()->GetRequestContext();
+    if (!ctx) ctx = ContextFor(prof);
+    EnsureSettingObserver(ctx, prof);
+  }
+  if (out_ctx) *out_ctx = ctx;
+  if (out_profile) *out_profile = prof;
+}
+
 CefRefPtr<CefRequestContext> QiWindow::ContextForTab(const TabModel& tab) {
   if (priv) return priv_ctx;
-  std::string prof = initial_profile;
-  if (auto* sp = ws.FindSpace(tab.space_id)) {
-    if (!sp->profile_dir.empty()) prof = sp->profile_dir;
-  }
-  return ContextFor(prof);
+  std::string prof;
+  if (auto* sp = ws.FindSpace(tab.space_id)) prof = sp->profile_dir;
+  if (prof.empty()) prof = initial_profile;
+  if (prof.empty()) prof = StartupProfile();
+  auto ctx = ContextFor(prof);
+  EnsureSettingObserver(ctx, prof);
+  return ctx;
 }
 
 CefRefPtr<CefRequestContext> QiWindow::ActiveContext() {
   if (priv) return priv_ctx;
-  std::string prof = ws.ActiveProfileDir();
-  if (prof.empty()) prof = initial_profile;
-  return ContextFor(prof);
+  std::string prof = EffectiveProfileDir();
+  auto ctx = ContextFor(prof);
+  EnsureSettingObserver(ctx, prof);
+  return ctx;
 }
 
 CefRefPtr<CefBrowser> QiWindow::BrowserForTab(const std::string& tab_id) {
@@ -699,11 +955,27 @@ bool QiWindow::OwnsBrowser(CefRefPtr<CefBrowser> b) {
     return v && v->GetBrowser() && v->GetBrowser()->IsSame(b);
   };
   if (match(chrome_view) || match(sidebar_view) || match(palette_view) ||
-      match(peek_bar_view) || match(peek_page_view) || match(find_view) || match(agent_view)) {
+      match(peek_bar_view) || match(peek_page_view) || match(find_view) ||
+      match(agent_view) || match(permission_view)) {
     return true;
   }
   for (const auto& [tid, v] : alloy_views) {
     if (match(v)) return true;
+  }
+  return false;
+}
+
+bool QiWindow::OwnsBrowserExact(CefRefPtr<CefBrowser> b) {
+  if (!b) return false;
+  if (OwnsBrowser(b)) return true;
+  if (retired_chrome_view && retired_chrome_view->GetBrowser() &&
+      retired_chrome_view->GetBrowser()->IsSame(b)) {
+    return true;
+  }
+  const int bid = b->GetIdentifier();
+  for (const auto& [id, v] : pending_closed_views) {
+    if (id == bid) return true;
+    if (v && v->GetBrowser() && v->GetBrowser()->IsSame(b)) return true;
   }
   return false;
 }
@@ -748,8 +1020,13 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
 
   auto* first_tab = ws.FindTab(ws.ActiveTabId());
   if (!first_tab) first_tab = const_cast<TabModel*>(&ws.Tabs().front());
-  first_tab->sleeping = false;
-  chrome_tab_id = first_tab->id;
+  const bool first_needs_chrome = NeedsChromeHost(first_tab->url);
+  if (first_needs_chrome) {
+    first_tab->sleeping = false;
+    chrome_tab_id = first_tab->id;
+  } else {
+    chrome_tab_id.clear();
+  }
 
   // ---- Build CEF View Hierarchy ----
   // CRITICAL: Chrome-style BrowserView MUST be added to the window FIRST!
@@ -798,8 +1075,14 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
   page_bs.background_color = bg;
   auto chrome_del_raw = new ChromeHostDelegate(this);
   chrome_del = chrome_del_raw;
+  chrome_view_profile = initial_profile;
+  if (auto* sp = ws.FindSpace(first_tab->space_id); sp && !sp->profile_dir.empty()) {
+    chrome_view_profile = sp->profile_dir;
+  }
+  if (chrome_view_profile.empty()) chrome_view_profile = StartupProfile();
   chrome_view = CefBrowserView::CreateBrowserView(
-      PageClient(), first_tab->url, page_bs, nullptr, ContextForTab(*first_tab), chrome_del);
+      PageClient(), first_needs_chrome ? first_tab->url : "about:blank",
+      page_bs, nullptr, ContextForTab(*first_tab), chrome_del);
   primary_stack->AddChildView(chrome_view);
   primary_layout->SetFlexForView(chrome_view, 1);
 
@@ -873,6 +1156,7 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
   peek_panel->AddChildView(peek_bar_view);
   peek_layout->SetFlexForView(peek_bar_view, 0);
 
+  peek_view_profile = EffectiveProfileDir();
   peek_page_view = CefBrowserView::CreateBrowserView(
       PageClient(), "about:blank", page_bs, nullptr, ActiveContext(),
       new SizedBrowserViewDelegate({400, 300}, {1, 1}));
@@ -887,7 +1171,13 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
       new SizedBrowserViewDelegate({348, 46}, {220, 46}));
   find_overlay = window->AddOverlayView(find_view, CEF_DOCKING_MODE_CUSTOM, true);
 
-  // Arc Command Bar overlay (Ctrl+L / Ctrl+T / Ctrl+K)
+  // Permission prompt overlay (above peek/find, below command palette; does not request focus on show)
+  permission_view = CefBrowserView::CreateBrowserView(
+      UiClient(), "qi://ui/permission.html", ui_bs, UiExtraInfo(), ActiveContext(),
+      new SizedBrowserViewDelegate({440, 146}, {320, 116}));
+  permission_overlay = window->AddOverlayView(permission_view, CEF_DOCKING_MODE_CUSTOM, true);
+
+  // Arc Command Bar overlay (Super+L / Super+T / Super+K)
   palette_view = CefBrowserView::CreateBrowserView(
       UiClient(), "qi://ui/palette.html", ui_bs, UiExtraInfo(), ActiveContext(),
       new SizedBrowserViewDelegate({680, 460}, {380, 220}));
@@ -897,7 +1187,6 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
   window->CenterWindow({1360, 860});
   SyncViews();
   SyncLayout();
-  RegisterAccelerators();
   window->Show();
   Workspace::InstallCrashHandlers();
 
@@ -996,6 +1285,15 @@ void QiWindow::SyncLayout() {
     find_overlay->SetVisible(find_open);
   }
 
+  if (permission_overlay && permission_overlay->IsValid()) {
+    int pw = std::min(460, std::max(320, cw - 48));
+    int ph = 154;
+    int px = gutter_w + (cw - pw) / 2;
+    int py = 14;
+    permission_overlay->SetBounds({std::max(12, px), py, pw, ph});
+    permission_overlay->SetVisible(active_perm_req_id != 0);
+  }
+
   if (palette_overlay && palette_overlay->IsValid()) {
     int pw = std::min(680, std::max(380, cw - 64));
     int ph = std::min(460, std::max(220, H - 80));
@@ -1017,16 +1315,6 @@ CefRefPtr<CefBrowserView> QiWindow::EnsureViewForTab(TabModel& tab) {
   if (it != alloy_views.end() && it->second) {
     tab.sleeping = false;
     return it->second;
-  }
-  // If chrome_view is currently idle (no tab assigned) or URL needs Chrome UI (Web Store / chrome://extensions),
-  // assign chrome_view!
-  if (chrome_tab_id.empty() && chrome_view) {
-    chrome_tab_id = tab.id;
-    tab.sleeping = false;
-    if (auto b = chrome_view->GetBrowser(); b && b->GetMainFrame()) {
-      b->GetMainFrame()->LoadURL(tab.url);
-    }
-    return chrome_view;
   }
 
   CefBrowserSettings bs;
@@ -1061,8 +1349,8 @@ void QiWindow::SyncViews() {
   if (chrome_view) {
     chrome_view->SetVisible(chrome_is_active);
     primary_layout->SetFlexForView(chrome_view, chrome_is_active ? 1 : 0);
-    ApplyChromeToolbarVisibility();
   }
+  ApplyChromeToolbarVisibility();
 
   // Position all Alloy tab views into primary_stack or split_stack
   bool has_split = false;
@@ -1116,11 +1404,12 @@ void QiWindow::SyncViews() {
     focused_pane = "primary";
   }
 
-  if (chrome_view) chrome_view->SetPreferAccelerators(true);
-  if (sidebar_view) sidebar_view->SetPreferAccelerators(true);
-  if (peek_page_view) peek_page_view->SetPreferAccelerators(true);
+  if (chrome_view) chrome_view->SetPreferAccelerators(false);
+  if (sidebar_view) sidebar_view->SetPreferAccelerators(false);
+  if (peek_page_view) peek_page_view->SetPreferAccelerators(false);
+  if (permission_view) permission_view->SetPreferAccelerators(false);
   for (auto& [tid, v] : alloy_views) {
-    if (v) v->SetPreferAccelerators(true);
+    if (v) v->SetPreferAccelerators(false);
   }
   // Update window title for Hyprland bar
   if (window) {
@@ -1132,6 +1421,7 @@ void QiWindow::SyncViews() {
     window->SetTitle(title + " · Qi (" + who + ")");
     RelayoutAll();
   }
+  SyncPermissionOverlay();
 }
 
 void QiWindow::BroadcastState() {
@@ -1165,7 +1455,7 @@ void QiWindow::BroadcastTheme() {
   if (peek_panel) peek_panel->SetBackgroundColor(t.Argb("accent", 0xFF89B4FAu));
 
   std::string json = t.ToJson();
-  for (auto& v : {sidebar_view, palette_view, peek_bar_view, find_view, agent_view}) {
+  for (auto& v : {sidebar_view, palette_view, peek_bar_view, find_view, agent_view, permission_view}) {
     SendUiEvent(v, "theme", json);
   }
   auto apply_page_or_qi = [&](CefRefPtr<CefBrowserView> view) {
@@ -1188,6 +1478,19 @@ void QiWindow::BroadcastDownloads() {
     std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
     if (u.rfind("qi://", 0) == 0) SendUiEvent(view, "downloads", json);
   }
+}
+
+void QiWindow::BroadcastPermissions() {
+  if (!alive) return;
+  std::string json = BuildPermissionsJson();
+  auto notify_if_settings = [&](CefRefPtr<CefBrowserView> view) {
+    if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) return;
+    std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
+    if (u.rfind("qi://ui/settings.html", 0) == 0) SendUiEvent(view, "permissions", json);
+  };
+  notify_if_settings(chrome_view);
+  for (auto& [tid, view] : alloy_views) notify_if_settings(view);
+  BroadcastState();
 }
 
 void QiWindow::PushPageConfig(CefRefPtr<CefBrowser> b) {
@@ -1252,10 +1555,9 @@ std::string QiWindow::OpenTab(const std::string& raw_url,
   else if (url.rfind("qi://ui/library.html", 0) == 0) title = "Library";
   else if (url.rfind("qi://ui/profiles.html", 0) == 0) title = "Chrome Profiles";
 
-  // Chrome Web Store & chrome://extensions get the Chrome-style view so native
-  // Web Store installs and extension controls work seamlessly!
-  bool needs_chrome = (url.rfind("chrome://extensions", 0) == 0 ||
-                       url.find("chromewebstore.google.com") != std::string::npos);
+  // Chrome Web Store, chrome://extensions, and chrome://settings get the
+  // Chrome-style view so native WebUI and extension controls work seamlessly!
+  bool needs_chrome = NeedsChromeHost(url);
 
   TabModel& t = ws.AddTab(sp, url, title, pinned, folder_id);
   std::string tid = t.id;
@@ -1266,6 +1568,8 @@ std::string QiWindow::OpenTab(const std::string& raw_url,
     if (!chrome_tab_id.empty() && chrome_tab_id != tid) {
       if (auto* prev = ws.FindTab(chrome_tab_id)) {
         prev->sleeping = true;
+        prev->media_video = false;
+        prev->media_audio = false;
       }
       chrome_tab_id.clear();
     }
@@ -1304,21 +1608,188 @@ void QiWindow::ReleaseAlloyView(const std::string& tab_id) {
   if (it == alloy_views.end()) return;
   auto v = it->second;
   alloy_views.erase(it);
+  if (auto* tab = ws.FindTab(tab_id)) {
+    tab->media_video = false;
+    tab->media_audio = false;
+  }
   if (!v) return;
-  // CloseBrowser finishes on a later turn. The view has to stay in the window
-  // until then, or Chrome CHECKs in GetWindowWidget.
+  // CloseBrowser finishes on a later turn. The view stays in pending_closed_views
+  // until DoClose posts FinishClosedView (or OnPageClosed cleans up).
   v->SetVisible(false);
   if (auto b = v->GetBrowser(); b && b->GetHost()) {
+    CancelPermissionsForBrowser(b->GetIdentifier());
+    b->GetHost()->SetAudioMuted(true);
     pending_closed_views.push_back({b->GetIdentifier(), v});
     b->GetHost()->CloseBrowser(true);
+  } else if (auto p = v->GetParentView(); p && p->AsPanel()) {
+    p->AsPanel()->RemoveChildView(v);
   }
 }
 
-void QiWindow::ParkChromeIfOwned(const std::string& tab_id) {
-  if (chrome_tab_id != tab_id) return;
+void QiWindow::FinishClosedView(int browser_id) {
+  for (auto it = pending_closed_views.begin(); it != pending_closed_views.end(); ++it) {
+    if (it->first != browser_id) continue;
+    auto v = it->second;
+    pending_closed_views.erase(it);
+    if (v) {
+      if (auto p = v->GetParentView(); p && p->AsPanel()) p->AsPanel()->RemoveChildView(v);
+    }
+    return;
+  }
+}
+
+void QiWindow::CloseTabFromDoClose(const std::string& tab_id) {
+  auto it = alloy_views.find(tab_id);
+  CefRefPtr<CefBrowserView> v;
+  int bid = 0;
+  if (it != alloy_views.end()) {
+    v = it->second;
+    alloy_views.erase(it);
+    if (v && v->GetBrowser()) {
+      bid = v->GetBrowser()->GetIdentifier();
+      CancelPermissionsForBrowser(bid);
+      if (auto h = v->GetBrowser()->GetHost()) h->SetAudioMuted(true);
+    }
+  }
+  if (auto* tab = ws.FindTab(tab_id)) {
+    tab->media_video = false;
+    tab->media_audio = false;
+    if (tab->pinned) {
+      tab->sleeping = true;
+      if (ws.ActiveTabId() == tab_id) {
+        for (const auto& other : ws.Tabs()) {
+          if (other.id != tab_id && other.space_id == tab->space_id && !other.sleeping) {
+            ws.SetActiveTab(other.id);
+            break;
+          }
+        }
+      }
+    } else {
+      std::string space_id = tab->space_id;
+      if (tab->url.rfind("qi://", 0) != 0 && tab->url != "about:blank") {
+        ws.PushClosedTab(tab->url, tab->title, tab->space_id);
+      }
+      bool was_active = (ws.ActiveTabId() == tab_id);
+      ws.RemoveTab(tab_id, true);
+      if (was_active || ws.ActiveTabId().empty()) {
+        std::string next_id;
+        for (auto rit = ws.Tabs().rbegin(); rit != ws.Tabs().rend(); ++rit) {
+          if (rit->space_id == space_id) {
+            next_id = rit->id;
+            break;
+          }
+        }
+        if (next_id.empty()) {
+          OpenTab("qi://ui/newtab.html", false, false, "", space_id);
+        } else {
+          ws.SetActiveTab(next_id);
+        }
+      }
+    }
+  }
+  if (v) {
+    v->SetVisible(false);
+    if (auto p = v->GetParentView(); p && p->AsPanel()) p->AsPanel()->RemoveChildView(v);
+  }
+  if (alive) {
+    SyncViews();
+    BroadcastState();
+  }
+}
+
+void QiWindow::ClosePeekAfterDoClose() {
+  if (peek_page_view && peek_page_view->GetBrowser()) {
+    CancelPermissionsForBrowser(peek_page_view->GetBrowser()->GetIdentifier());
+  }
+  peek_open = false;
+  peek_url.clear();
+  peek_media_video = false;
+  peek_media_audio = false;
+  if (peek_page_view) {
+    if (auto p = peek_page_view->GetParentView(); p && p->AsPanel()) {
+      p->AsPanel()->RemoveChildView(peek_page_view);
+    }
+    peek_page_view = nullptr;
+  }
+  if (alive) {
+    SyncLayout();
+    SyncPermissionOverlay();
+    if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetFocus(true);
+  }
+}
+
+void QiWindow::HandleChromeViewDoClose() {
+  if (!chrome_tab_id.empty()) {
+    std::string tid = chrome_tab_id;
+    CloseTab(tid);
+  } else {
+    ParkChromeIfOwned("");
+  }
+}
+
+void QiWindow::HandleChromeViewSelfClose() {
+  if (!alive || !primary_stack || !primary_layout) return;
+  auto old_view = chrome_view;
+  auto old_del = chrome_del;
+  std::string old_tid = chrome_tab_id;
+  int old_bid = (old_view && old_view->GetBrowser()) ? old_view->GetBrowser()->GetIdentifier() : 0;
+
+  chrome_view_self_closing = false;
+  chrome_view_created = false;
   chrome_tab_id.clear();
-  if (chrome_view && chrome_view->GetBrowser() && chrome_view->GetBrowser()->GetMainFrame()) {
-    chrome_view->GetBrowser()->GetMainFrame()->LoadURL("about:blank");
+  chrome_view = nullptr;
+  chrome_del = nullptr;
+
+  if (old_del) static_cast<ChromeHostDelegate*>(old_del.get())->ClearOwner();
+  ext_bar_open = false;
+  if (chrome_toolbar) {
+    // Keep the toolbar alive (hidden) alongside retired_chrome_view so
+    // BrowserView::toolbar_ never dangles before OnDestroyed().
+    chrome_toolbar->SetVisible(false);
+    retired_chrome_toolbar = chrome_toolbar;
+    chrome_toolbar = nullptr;
+  }
+  ApplyChromeToolbarVisibility();
+  if (old_bid != 0) CancelPermissionsForBrowser(old_bid);
+  if (old_view && old_view->GetBrowser() && old_view->GetBrowser()->GetHost()) {
+    old_view->GetBrowser()->GetHost()->SetAudioMuted(true);
+  }
+  if (old_view) {
+    // CEF Chrome-runtime invariant: a Chrome-style CefWindow hosts at most one
+    // Chrome-style CefBrowserView, and destroying it while the window stays open
+    // risks ChromeBrowserWidget UAF/CHECK abort. Keep it hidden until OnDestroyed().
+    old_view->SetVisible(false);
+    primary_layout->SetFlexForView(old_view, 0);
+    retired_chrome_view = old_view;
+  }
+
+  if (!old_tid.empty()) {
+    if (auto* t = ws.FindTab(old_tid)) {
+      t->media_video = false;
+      t->media_audio = false;
+    }
+    CloseTab(old_tid);
+  } else {
+    SyncViews();
+    BroadcastState();
+  }
+  SyncLayout();
+}
+
+void QiWindow::ParkChromeIfOwned(const std::string& tab_id) {
+  if (!tab_id.empty() && chrome_tab_id != tab_id) return;
+  if (!tab_id.empty()) {
+    if (auto* tab = ws.FindTab(tab_id)) {
+      tab->media_video = false;
+      tab->media_audio = false;
+    }
+  }
+  chrome_tab_id.clear();
+  if (chrome_view && chrome_view->GetBrowser()) {
+    CancelPermissionsForBrowser(chrome_view->GetBrowser()->GetIdentifier());
+    if (chrome_view->GetBrowser()->GetMainFrame()) {
+      chrome_view->GetBrowser()->GetMainFrame()->LoadURL("about:blank");
+    }
   }
 }
 
@@ -1408,14 +1879,17 @@ void QiWindow::NavigateTab(const std::string& tab_id, const std::string& raw_url
   // recreate the view so UiClient vs PageClient security boundary is strictly maintained!
   bool want_ui = (url.rfind("qi://", 0) == 0);
   bool was_ui = (tab->url.rfind("qi://", 0) == 0);
-  bool needs_chrome = (url.rfind("chrome://extensions", 0) == 0 ||
-                       url.find("chromewebstore.google.com") != std::string::npos);
+  bool needs_chrome = NeedsChromeHost(url);
 
   if (needs_chrome && tab_id != chrome_tab_id && chrome_view) {
     // Move this tab onto chrome_view so Web Store installs work natively
     ReleaseAlloyView(tab_id);
     if (!chrome_tab_id.empty()) {
-      if (auto* prev = ws.FindTab(chrome_tab_id)) prev->sleeping = true;
+      if (auto* prev = ws.FindTab(chrome_tab_id)) {
+        prev->sleeping = true;
+        prev->media_video = false;
+        prev->media_audio = false;
+      }
     }
     chrome_tab_id = tab_id;
     tab->url = url;
@@ -1523,16 +1997,32 @@ void QiWindow::ClosePalette() {
 
 void QiWindow::OpenPeek(const std::string& url) {
   if (url.empty()) return;
+  if (!peek_page_view && peek_panel) {
+    CefBrowserSettings page_bs;
+    page_bs.background_color = CurrentTheme().Argb("background", 0xFF1E1E2Eu);
+    peek_view_profile = EffectiveProfileDir();
+    peek_page_view = CefBrowserView::CreateBrowserView(
+        PageClient(), url, page_bs, nullptr, ActiveContext(),
+        new SizedBrowserViewDelegate({400, 300}, {1, 1}));
+    peek_page_view->SetPreferAccelerators(false);
+    peek_panel->AddChildView(peek_page_view);
+    if (auto layout = peek_panel->GetLayout(); layout && layout->AsBoxLayout()) {
+      layout->AsBoxLayout()->SetFlexForView(peek_page_view, 1);
+    }
+  }
   peek_open = true;
   peek_url = url;
   peek_title = Blocker::ExtractHost(url);
   peek_loading = true;
   peek_can_back = false;
   peek_can_fwd = false;
+  peek_media_video = false;
+  peek_media_audio = false;
   if (peek_page_view && peek_page_view->GetBrowser() && peek_page_view->GetBrowser()->GetMainFrame()) {
     peek_page_view->GetBrowser()->GetMainFrame()->LoadURL(url);
   }
   SyncLayout();
+  SyncPermissionOverlay();
   SendUiEvent(peek_bar_view, "peek", BuildPeekStateJson());
   if (peek_page_view && peek_page_view->GetBrowser() && peek_page_view->GetBrowser()->GetHost()) {
     peek_page_view->GetBrowser()->GetHost()->SetFocus(true);
@@ -1543,10 +2033,16 @@ void QiWindow::ClosePeek() {
   if (!peek_open) return;
   peek_open = false;
   peek_url.clear();
-  if (peek_page_view && peek_page_view->GetBrowser() && peek_page_view->GetBrowser()->GetMainFrame()) {
-    peek_page_view->GetBrowser()->GetMainFrame()->LoadURL("about:blank");
+  peek_media_video = false;
+  peek_media_audio = false;
+  if (peek_page_view && peek_page_view->GetBrowser()) {
+    CancelPermissionsForBrowser(peek_page_view->GetBrowser()->GetIdentifier());
+    if (peek_page_view->GetBrowser()->GetMainFrame()) {
+      peek_page_view->GetBrowser()->GetMainFrame()->LoadURL("about:blank");
+    }
   }
   SyncLayout();
+  SyncPermissionOverlay();
   if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetFocus(true);
 }
 
@@ -1585,14 +2081,7 @@ void QiWindow::FindStep(bool forward) {
 }
 
 void QiWindow::CycleSpaceTab(int delta) {
-  // Match top-to-bottom visual sidebar order: pinned tabs first, then Today's tabs.
-  std::vector<std::string> sp_tabs;
-  for (const auto& t : ws.Tabs()) {
-    if (t.space_id == ws.ActiveSpaceId() && t.pinned) sp_tabs.push_back(t.id);
-  }
-  for (const auto& t : ws.Tabs()) {
-    if (t.space_id == ws.ActiveSpaceId() && !t.pinned) sp_tabs.push_back(t.id);
-  }
+  std::vector<std::string> sp_tabs = ws.VisibleSpaceTabIds(ws.ActiveSpaceId());
   if (sp_tabs.size() <= 1) return;
   size_t cur = 0;
   for (size_t i = 0; i < sp_tabs.size(); ++i) {
@@ -1605,13 +2094,7 @@ void QiWindow::CycleSpaceTab(int delta) {
 
 void QiWindow::SelectSpaceTabByNumber(int num) {
   if (num < 1 || num > 9) return;
-  std::vector<std::string> sp_tabs;
-  for (const auto& t : ws.Tabs()) {
-    if (t.space_id == ws.ActiveSpaceId() && t.pinned) sp_tabs.push_back(t.id);
-  }
-  for (const auto& t : ws.Tabs()) {
-    if (t.space_id == ws.ActiveSpaceId() && !t.pinned) sp_tabs.push_back(t.id);
-  }
+  std::vector<std::string> sp_tabs = ws.VisibleSpaceTabIds(ws.ActiveSpaceId());
   if (sp_tabs.empty()) return;
   size_t idx = (num == 9) ? sp_tabs.size() - 1 : static_cast<size_t>(num - 1);
   if (idx < sp_tabs.size()) SelectTab(sp_tabs[idx], true);
@@ -1647,8 +2130,12 @@ void QiWindow::CopyFocusedUrl(bool as_markdown) {
 }
 
 void QiWindow::ToggleExtBar(int force_state) {
-  bool next = (force_state < 0) ? !ext_bar_open : (force_state != 0);
-  ext_bar_open = next;
+  if (!chrome_view && !chrome_toolbar) {
+    ext_bar_open = false;
+  } else {
+    bool next = (force_state < 0) ? !ext_bar_open : (force_state != 0);
+    ext_bar_open = next;
+  }
   SyncViews();
   BroadcastState();
 }
@@ -1861,14 +2348,20 @@ std::string QiWindow::BuildProfilesJson(bool refresh_inactive) {
 std::string QiWindow::BuildBootstrapJson() {
   std::string prof = ws.ActiveProfileDir();
   std::string host;
+  std::string origin;
   int blocked = 0;
   std::vector<std::string> hidden;
   bool site_allowed = false;
+  bool site_media_video = false;
+  bool site_media_audio = false;
   if (auto* t = FocusedTab()) {
     host = Blocker::ExtractHost(t->url);
+    origin = NormalizePermissionOrigin(t->url);
     blocked = t->blocked_count;
     hidden = Blocker::Instance().HiddenSelectorsFor(host);
     site_allowed = Blocker::Instance().IsSiteAllowed(host);
+    site_media_video = t->media_video;
+    site_media_audio = t->media_audio;
   }
   std::ostringstream o;
   o << "{"
@@ -1882,16 +2375,22 @@ std::string QiWindow::BuildBootstrapJson() {
     << "\"ext_bar_open\":" << (ext_bar_open ? "true" : "false") << ","
     << "\"agent_open\":" << (agent_open ? "true" : "false") << ","
     << "\"private\":" << (priv ? "true" : "false") << ","
+    << "\"wayland\":" << (IsWaylandSession() ? "true" : "false") << ","
     << "\"focused_pane\":\"" << focused_pane << "\","
     << "\"hover_url\":\"" << JsonEscape(hover_status_url) << "\","
     << "\"profiles\":" << BuildProfilesJson() << ","
     << "\"extensions\":" << ChromeExtensionsJson(prof) << ","
     << "\"downloads\":" << DownloadsJson() << ","
     << "\"site\":{\"host\":\"" << JsonEscape(host)
+    << "\",\"origin\":\"" << JsonEscape(origin)
     << "\",\"blocked\":" << blocked
     << ",\"allowed\":" << (site_allowed ? "true" : "false")
-    << ",\"hidden_count\":" << hidden.size() << "},"
+    << ",\"hidden_count\":" << hidden.size()
+    << ",\"media_video\":" << (site_media_video ? "true" : "false")
+    << ",\"media_audio\":" << (site_media_audio ? "true" : "false")
+    << ",\"permissions\":" << BuildActiveSitePermissionsJson() << "},"
     << "\"hidden_all\":" << Blocker::Instance().HiddenAllJson() << ","
+    << "\"shortcuts\":" << ShortcutsBootstrapJson() << ","
     << "\"acp\":" << Acp().SnapshotJson()
     << "}";
   return o.str();
@@ -1919,61 +2418,15 @@ std::string QiWindow::BuildPaletteResultsJson(const std::string& raw_query,
   };
   std::vector<Row> rows;
 
-  struct ActionDef {
-    const char* id;
-    const char* title;
-    const char* keys;
-    const char* aliases;
-  };
-  static const ActionDef kActions[] = {
-      {"new-tab", "New Tab", "Super+T", "open tab"},
-      {"toggle-sidebar", "Toggle Sidebar", "Super+S", "sidebar hide pin"},
-      {"cycle-sidebar", "Cycle Sidebar (Full / Icons / Hidden)", "Super+Shift+B", "compact rail"},
-      {"toggle-ext-bar", "Toggle Chrome Extensions Bar (LastPass)", "Ctrl+Shift+E", "extensions lastpass toolbar"},
-      {"split-toggle", "Toggle Split View", "Ctrl+Alt+S", "side by side"},
-      {"toggle-reader", "Toggle Reading Mode", "Ctrl+Alt+R", "reader article"},
-      {"start-zap", "Hide Element on Page (Boost Zap)", "Ctrl+Shift+H", "zap block hide"},
-      {"toggle-agent", "Toggle AI Agent Panel", "Ctrl+Shift+A", "ai chat assistant acp harness model"},
-      {"open-agent-settings", "Configure AI Agent (ACP)", "", "ai agent acp harness model effort settings"},
-      {"pin-tab", "Pin / Unpin Current Tab", "Super+Shift+D", "pin tab"},
-      {"toggle-favorite", "Add / Remove Favorite", "Super+D", "bookmark star favorite"},
-      {"mute-tab", "Mute / Unmute Current Tab", "Super+M", "audio sound"},
-      {"duplicate-tab", "Duplicate Current Tab", "Ctrl+D", "clone tab"},
-      {"reopen-tab", "Reopen Closed Tab", "Super+Shift+T", "undo close"},
-      {"clear-today", "Clear Today's Tabs to Archive", "", "archive clean"},
-      {"copy-url", "Copy Current URL", "Super+Shift+C", "clipboard link"},
-      {"copy-url-markdown", "Copy URL as Markdown", "Super+Alt+Shift+C", "clipboard markdown link"},
-      {"open-extensions", "Manage Chrome Extensions", "Ctrl+Shift+X", "chrome://extensions"},
-      {"open-webstore", "Open Chrome Web Store", "", "install extensions"},
-      {"open-profiles", "Switch Chrome Profile", "Ctrl+Shift+M", "profiles account"},
-      {"open-settings", "Open Settings", "Ctrl+,", "preferences config"},
-      {"open-history", "Open History", "Super+H", "library"},
-      {"open-bookmarks", "Open Bookmarks", "Ctrl+Alt+B", "library"},
-      {"open-downloads", "Open Downloads", "Super+Shift+E", "library files"},
-      {"open-archive", "Open Archived Tabs", "Ctrl+Alt+A", "library archive"},
-      {"find-in-page", "Find in Page", "Super+F", "search text"},
-      {"find-next", "Find Next Match", "Super+J", "search next"},
-      {"find-prev", "Find Previous Match", "Super+K", "search previous"},
-      {"devtools", "Toggle Developer Tools", "Super+Shift+I", "inspect console"},
-      {"new-window", "New Window", "Super+N", "window"},
-      {"private-window", "New Private Window", "Super+Shift+N", "incognito"},
-      {"close-window", "Close Window", "Super+Shift+W", "window close"},
-      {"reload", "Reload Page", "Super+R", "refresh"},
-      {"reload-hard", "Hard Reload (Bypass Cache)", "Super+Shift+R", "refresh"},
-      {"fullscreen", "Toggle Fullscreen", "F11", "screen"},
-      {"print", "Print Page", "Super+P", "pdf"},
-      {"view-source", "View Page Source", "Super+Alt+J", "html"},
-      {"quit", "Quit Qi", "Ctrl+Q", "exit close"},
-  };
-
   auto add_actions = [&](int base_score) {
-    for (const auto& a : kActions) {
-      bool match = q.empty() || ContainsI(a.title, q) || ContainsI(a.id, q) || ContainsI(a.aliases, q);
+    for (const auto& a : AllUiShortcuts()) {
+      if (!a.show_in_palette) continue;
+      bool match = q.empty() || ContainsI(a.label, q) || ContainsI(a.action_id, q) || ContainsI(a.aliases, q);
       if (!match) continue;
       int sc = base_score;
-      if (!q.empty() && Lower(a.title) == Lower(q)) sc += 500;
-      else if (!q.empty() && Lower(a.title).rfind(Lower(q), 0) == 0) sc += 200;
-      rows.push_back({"action", a.id, a.title, "", "", a.keys, "Action", sc});
+      if (!q.empty() && Lower(a.label) == Lower(q)) sc += 500;
+      else if (!q.empty() && Lower(a.label).rfind(Lower(q), 0) == 0) sc += 200;
+      rows.push_back({"action", a.action_id, a.label, "", "", a.keys, "Action", sc});
     }
   };
 
@@ -2271,7 +2724,11 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
       if (chrome_tab_id != id && chrome_view) {
         ReleaseAlloyView(id);
         if (!chrome_tab_id.empty()) {
-          if (auto* prev = ws.FindTab(chrome_tab_id)) prev->sleeping = true;
+          if (auto* prev = ws.FindTab(chrome_tab_id)) {
+            prev->sleeping = true;
+            prev->media_video = false;
+            prev->media_audio = false;
+          }
         }
         chrome_tab_id = id;
         t->sleeping = false;
@@ -2412,55 +2869,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   if (method == "palette.execAction") {
     std::string a = p->GetString("id");
     ClosePalette();
-    if (a == "new-tab") OpenTab("qi://ui/newtab.html");
-    else if (a == "toggle-sidebar") ToggleSidebarPin();
-    else if (a == "cycle-sidebar") CycleSidebar();
-    else if (a == "toggle-ext-bar") ToggleExtBar();
-    else if (a == "split-toggle") ToggleSplit();
-    else if (a == "toggle-reader") { if (auto b = FocusedPageBrowser()) SendPageCmd(b, "toggleReader", "{}"); }
-    else if (a == "start-zap") { if (auto b = FocusedPageBrowser()) SendPageCmd(b, "startZap", "{}"); }
-    else if (a == "toggle-agent") ToggleAgent();
-    else if (a == "open-agent-settings") OpenTab("qi://ui/settings.html#agent");
-    else if (a == "pin-tab") { ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); }
-    else if (a == "toggle-favorite") ToggleFavoriteFocusedTab();
-    else if (a == "mute-tab") {
-      if (auto* t = FocusedTab()) {
-        t->muted = !t->muted;
-        if (auto b = BrowserForTab(t->id); b && b->GetHost()) b->GetHost()->SetAudioMuted(t->muted);
-        BroadcastState();
-      }
-    }
-    else if (a == "duplicate-tab") DuplicateFocusedTab();
-    else if (a == "reopen-tab") ReopenLastClosed();
-    else if (a == "clear-today") { ws.ClearTodayTabs(ws.ActiveSpaceId()); SyncViews(); BroadcastState(); }
-    else if (a == "copy-url") CopyFocusedUrl(false);
-    else if (a == "copy-url-markdown") CopyFocusedUrl(true);
-    else if (a == "open-extensions") OpenTab("chrome://extensions/");
-    else if (a == "open-webstore") OpenTab("https://chromewebstore.google.com/");
-    else if (a == "open-profiles") OpenTab("qi://ui/profiles.html");
-    else if (a == "open-settings") OpenTab("qi://ui/settings.html");
-    else if (a == "open-history") OpenTab("qi://ui/library.html#history");
-    else if (a == "open-bookmarks") OpenTab("qi://ui/library.html#bookmarks");
-    else if (a == "open-downloads") OpenTab("qi://ui/library.html#downloads");
-    else if (a == "open-archive") OpenTab("qi://ui/library.html#archive");
-    else if (a == "find-in-page") OpenFind();
-    else if (a == "find-next") FindStep(true);
-    else if (a == "find-prev") FindStep(false);
-    else if (a == "devtools") {
-      if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
-        CefWindowInfo wi; CefBrowserSettings bs;
-        b->GetHost()->ShowDevTools(wi, nullptr, bs, {});
-      }
-    }
-    else if (a == "new-window") OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv, "", ws.ActiveSpaceId());
-    else if (a == "private-window") OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true);
-    else if (a == "close-window") RequestUserClose();
-    else if (a == "reload") { if (auto b = FocusedPageBrowser()) b->Reload(); }
-    else if (a == "reload-hard") { if (auto b = FocusedPageBrowser()) b->ReloadIgnoreCache(); }
-    else if (a == "fullscreen") { if (window) window->SetFullscreen(!window->IsFullscreen()); }
-    else if (a == "print") { if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->Print(); }
-    else if (a == "view-source") { if (auto* t = FocusedTab()) OpenTab("view-source:" + t->url); }
-    else if (a == "quit") CloseAllWindows();
+    ExecuteAction(a);
     ok();
     return;
   }
@@ -2765,6 +3174,161 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
 
+  // ---- Permissions & Privacy ----
+  auto is_permission_view_sender = [&]() -> bool {
+    return sender && permission_view && permission_view->GetBrowser() &&
+           permission_view->GetBrowser()->IsSame(sender);
+  };
+  auto is_settings_or_sidebar_sender = [&]() -> bool {
+    if (!sender || !sender->GetMainFrame()) return false;
+    if (sidebar_view && sidebar_view->GetBrowser() && sidebar_view->GetBrowser()->IsSame(sender)) {
+      return true;
+    }
+    std::string u = sender->GetMainFrame()->GetURL().ToString();
+    return u.rfind("qi://ui/settings.html", 0) == 0;
+  };
+  if (method == "permission.current") {
+    if (!is_permission_view_sender()) { fail("Unauthorized"); return; }
+    ok(BuildActivePromptJson());
+    return;
+  }
+  if (method == "permission.respond") {
+    if (!is_permission_view_sender()) { fail("Unauthorized"); return; }
+    uint64_t req_id = static_cast<uint64_t>(std::max(0, p->GetInt("reqId")));
+    if (req_id == 0 || req_id != active_perm_req_id) { fail("Stale permission request"); return; }
+    AnswerPermission(req_id, p->GetString("decision").ToString());
+    ok();
+    return;
+  }
+  if (method == "permissions.list") {
+    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    ok(BuildPermissionsJson());
+    return;
+  }
+  if (method == "permissions.setDefault") {
+    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    PermType pt;
+    PermDecision pd;
+    if (!ParsePermType(p->GetString("type").ToString(), &pt) ||
+        !ParsePermDecision(p->GetString("value").ToString(), &pd)) {
+      fail("Invalid permission type or value");
+      return;
+    }
+    if (pt == PermType::ScreenShare) {
+      if (!IsWaylandSession() && pd == PermDecision::Allow) pd = PermDecision::Ask;
+      if (priv) priv_screen_share_default = pd;
+      else PermissionsForProfile(EffectiveProfileDir()).SetScreenShareDefault(pd);
+    } else if (!priv) {
+      if (auto ctx = ActiveContext()) {
+        ctx->SetContentSetting("", "", PermTypeToCefContentType(pt), PermDecisionToCef(pd, false));
+      }
+    }
+    BroadcastPermissions();
+    ok(BuildPermissionsJson());
+    return;
+  }
+  if (method == "permissions.setSite") {
+    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    std::string orig = NormalizePermissionOrigin(p->GetString("origin").ToString());
+    PermType pt;
+    PermDecision pd;
+    if (orig.empty() || !ParsePermType(p->GetString("type").ToString(), &pt) ||
+        !ParsePermDecision(p->GetString("value").ToString(), &pd)) {
+      fail("Invalid origin, type, or value");
+      return;
+    }
+    if (pt == PermType::ScreenShare) {
+      if (!IsWaylandSession() && pd == PermDecision::Allow) pd = PermDecision::Ask;
+      if (priv) {
+        priv_known_origins.insert(orig);
+        priv_screen_share_sites[orig] = pd;
+      } else {
+        PermissionsForProfile(EffectiveProfileDir()).SetSiteScreenShare(orig, pd);
+      }
+    } else {
+      if (auto ctx = ActiveContext()) {
+        ctx->SetContentSetting(orig, orig, PermTypeToCefContentType(pt),
+                               PermDecisionToCef(pd, false));
+      }
+      if (priv) priv_known_origins.insert(orig);
+      else PermissionsForProfile(EffectiveProfileDir()).AddKnownOrigin(orig);
+    }
+    BroadcastPermissions();
+    ok(BuildPermissionsJson());
+    return;
+  }
+  if (method == "permissions.resetSite") {
+    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    std::string orig = NormalizePermissionOrigin(p->GetString("origin").ToString());
+    if (orig.empty()) { fail("Invalid origin"); return; }
+    {
+      ScopedSuppressSettingObserver guard;
+      if (auto ctx = ActiveContext()) {
+        ctx->SetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+        ctx->SetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+        ctx->SetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+      }
+    }
+    if (priv) {
+      priv_screen_share_sites.erase(orig);
+      priv_known_origins.erase(orig);
+    } else {
+      PermissionsForProfile(EffectiveProfileDir()).RemoveKnownOrigin(orig);
+    }
+    BroadcastPermissions();
+    ok(BuildPermissionsJson());
+    return;
+  }
+  if (method == "permissions.resetAll") {
+    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    auto ctx = ActiveContext();
+    std::vector<std::string> origins;
+    if (priv) {
+      origins.assign(priv_known_origins.begin(), priv_known_origins.end());
+      priv_screen_share_default = PermDecision::Ask;
+      priv_screen_share_sites.clear();
+      priv_known_origins.clear();
+    } else {
+      auto& store = PermissionsForProfile(EffectiveProfileDir());
+      origins = store.KnownOrigins();
+      store.ResetAll();
+    }
+    if (ctx) {
+      ScopedSuppressSettingObserver guard;
+      for (const auto& orig : origins) {
+        ctx->SetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+        ctx->SetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+        ctx->SetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+      }
+      if (!priv) {
+        ctx->SetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+        ctx->SetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+        ctx->SetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS,
+                               CEF_CONTENT_SETTING_VALUE_DEFAULT);
+      }
+    }
+    BroadcastPermissions();
+    ok(BuildPermissionsJson());
+    return;
+  }
+  if (method == "permissions.openChromeSettings") {
+    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    std::string page = p->GetString("page").ToString();
+    if (page == "privacy") OpenTab("chrome://settings/privacy", false);
+    else if (page == "content") OpenTab("chrome://settings/content", false);
+    else { fail("Unknown Chrome settings page"); return; }
+    ok();
+    return;
+  }
+
   // ---- Windows ----
   if (method == "window.new") { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv); ok(); return; }
   if (method == "window.newPrivate") { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true); ok(); return; }
@@ -2845,7 +3409,136 @@ void QiWindow::HandlePageEvent(CefRefPtr<CefBrowser> sender,
   }
 }
 
-bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods, bool execute) {
+bool QiWindow::ExecuteAction(const std::string& a) {
+  if (a == "focus-address") { OpenPalette("url"); return true; }
+  if (a == "new-tab") { OpenPalette("newtab"); return true; }
+  if (a == "open-actions") { OpenPalette("actions"); return true; }
+  if (a == "close-tab") {
+    if (!ClaimTabClose()) return true;
+    if (peek_open) ClosePeek();
+    else CloseTab(FocusedTab() ? FocusedTab()->id : ws.ActiveTabId());
+    return true;
+  }
+  if (a == "toggle-sidebar") { ToggleSidebarPin(); return true; }
+  if (a == "cycle-sidebar") { CycleSidebar(); return true; }
+  if (a == "toggle-ext-bar") { ToggleExtBar(); return true; }
+  if (a == "split-toggle") { ToggleSplit(); return true; }
+  if (a == "toggle-reader") {
+    if (auto b = FocusedPageBrowser()) SendPageCmd(b, "toggleReader", "{}");
+    return true;
+  }
+  if (a == "start-zap") {
+    if (auto b = FocusedPageBrowser()) SendPageCmd(b, "startZap", "{}");
+    return true;
+  }
+  if (a == "toggle-agent") { ToggleAgent(); return true; }
+  if (a == "open-agent-settings") { OpenTab("qi://ui/settings.html#agent"); return true; }
+  if (a == "open-privacy-settings") { OpenTab("qi://ui/settings.html#privacy"); return true; }
+  if (a == "pin-tab") { ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); return true; }
+  if (a == "toggle-favorite") { ToggleFavoriteFocusedTab(); return true; }
+  if (a == "mute-tab") {
+    if (auto* t = FocusedTab()) {
+      t->muted = !t->muted;
+      if (auto b = BrowserForTab(t->id); b && b->GetHost()) b->GetHost()->SetAudioMuted(t->muted);
+      BroadcastState();
+    }
+    return true;
+  }
+  if (a == "duplicate-tab") { DuplicateFocusedTab(); return true; }
+  if (a == "reopen-tab") { ReopenLastClosed(); return true; }
+  if (a == "clear-today") { ws.ClearTodayTabs(ws.ActiveSpaceId()); SyncViews(); BroadcastState(); return true; }
+  if (a == "copy-url") { CopyFocusedUrl(false); return true; }
+  if (a == "copy-url-markdown") { CopyFocusedUrl(true); return true; }
+  if (a == "next-tab") { CycleSpaceTab(1); return true; }
+  if (a == "prev-tab") { CycleSpaceTab(-1); return true; }
+  if (a == "next-space" || a == "prev-space") {
+    auto& sps = ws.Spaces();
+    if (sps.size() > 1) {
+      size_t cur = 0;
+      for (size_t i = 0; i < sps.size(); ++i)
+        if (sps[i].id == ws.ActiveSpaceId()) cur = i;
+      size_t next = (a == "next-space") ? (cur + 1) % sps.size() : (cur + sps.size() - 1) % sps.size();
+      SelectSpace(sps[next].id);
+    }
+    return true;
+  }
+  if (a == "new-space") {
+    auto& sp = ws.CreateSpace("Space " + std::to_string(ws.Spaces().size() + 1), "", "blue",
+                              ws.ActiveProfileDir());
+    SelectSpace(sp.id);
+    return true;
+  }
+  if (a == "nav-back") {
+    if (auto b = FocusedPageBrowser(); b && b->CanGoBack()) b->GoBack();
+    return true;
+  }
+  if (a == "nav-forward") {
+    if (auto b = FocusedPageBrowser(); b && b->CanGoForward()) b->GoForward();
+    return true;
+  }
+  if (a == "open-extensions") { OpenTab("chrome://extensions/"); return true; }
+  if (a == "open-webstore") { OpenTab("https://chromewebstore.google.com/"); return true; }
+  if (a == "open-profiles") { OpenTab("qi://ui/profiles.html"); return true; }
+  if (a == "open-settings") { OpenTab("qi://ui/settings.html"); return true; }
+  if (a == "open-history") { OpenTab("qi://ui/library.html#history"); return true; }
+  if (a == "open-bookmarks") { OpenTab("qi://ui/library.html#bookmarks"); return true; }
+  if (a == "open-downloads") { OpenTab("qi://ui/library.html#downloads"); return true; }
+  if (a == "open-archive") { OpenTab("qi://ui/library.html#archive"); return true; }
+  if (a == "find-in-page") { OpenFind(); return true; }
+  if (a == "find-next") { FindStep(true); return true; }
+  if (a == "find-prev") { FindStep(false); return true; }
+  if (a == "devtools") {
+    if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
+      CefWindowInfo wi;
+      CefBrowserSettings bs;
+      b->GetHost()->ShowDevTools(wi, nullptr, bs, {});
+    }
+    return true;
+  }
+  if (a == "new-window") {
+    OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv, "", ws.ActiveSpaceId());
+    return true;
+  }
+  if (a == "private-window") {
+    OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true);
+    return true;
+  }
+  if (a == "close-window") { RequestUserClose(); return true; }
+  if (a == "reload") { if (auto b = FocusedPageBrowser()) b->Reload(); return true; }
+  if (a == "reload-hard") { if (auto b = FocusedPageBrowser()) b->ReloadIgnoreCache(); return true; }
+  if (a == "fullscreen") { if (window) window->SetFullscreen(!window->IsFullscreen()); return true; }
+  if (a == "print") { if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->Print(); return true; }
+  if (a == "view-source") {
+    if (auto* t = FocusedTab(); t && t->url.rfind("http", 0) == 0) OpenTab("view-source:" + t->url);
+    return true;
+  }
+  if (a == "zoom-in") {
+    if (auto b = FocusedPageBrowser(); b && b->GetHost())
+      b->GetHost()->SetZoomLevel(std::min(5.0, b->GetHost()->GetZoomLevel() + 0.5));
+    return true;
+  }
+  if (a == "zoom-out") {
+    if (auto b = FocusedPageBrowser(); b && b->GetHost())
+      b->GetHost()->SetZoomLevel(std::max(-5.0, b->GetHost()->GetZoomLevel() - 0.5));
+    return true;
+  }
+  if (a == "zoom-reset") {
+    if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetZoomLevel(0.0);
+    return true;
+  }
+  if (a == "quit") { CloseAllWindows(); return true; }
+  if (a.size() == 5 && a.rfind("tab-", 0) == 0 && a[4] >= '1' && a[4] <= '9') {
+    SelectSpaceTabByNumber(a[4] - '0');
+    return true;
+  }
+  return false;
+}
+
+bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser> sender,
+                              int key,
+                              uint32_t mods,
+                              bool execute,
+                              bool focus_on_editable_field) {
   const bool ctrl = (mods & EVENTFLAG_CONTROL_DOWN) != 0;
   const bool shift = (mods & EVENTFLAG_SHIFT_DOWN) != 0;
   const bool alt = (mods & EVENTFLAG_ALT_DOWN) != 0;
@@ -2860,374 +3553,343 @@ bool QiWindow::HandleShortcut(CefRefPtr<CefBrowser>, int key, uint32_t mods, boo
     if (palette_open) return go([&] { ClosePalette(); });
     if (find_open) return go([&] { CloseFind(); });
     if (peek_open) return go([&] { ClosePeek(); });
+    if (active_perm_req_id != 0 && sender && permission_view && permission_view->GetBrowser() &&
+        permission_view->GetBrowser()->IsSame(sender)) {
+      uint64_t rid = active_perm_req_id;
+      return go([&, rid] { AnswerPermission(rid, "dismiss"); });
+    }
     if (sidebar_peeking && !sidebar_pinned) return go([&] { SetSidebarPeek(false); });
     return false;
   }
-  if (!super && !ctrl && !shift && !alt && key == 0x75) return go([&] { OpenPalette("url"); });  // F6
-  if (!super && !ctrl && !shift && !alt && key == 0x7A) {                                        // F11
-    return go([&] {
-      if (window) window->SetFullscreen(!window->IsFullscreen());
-    });
-  }
-  if (!super && !ctrl && !shift && !alt && key == 0x7B) {  // F12
-    return go([&] {
-      if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
-        CefWindowInfo wi;
-        CefBrowserSettings bs;
-        b->GetHost()->ShowDevTools(wi, nullptr, bs, {});
-      }
-    });
-  }
 
-  // ---- Super (Cmd / macOS / Browser Keys) native chords ----
-  if (super && !ctrl) {
-    // Super+Alt+Shift chords
-    if (alt && shift) {
-      if (key == 'C') return go([&] { CopyFocusedUrl(true); });  // Copy URL as Markdown
-      if (key == '0' || key == ')') {                            // Zoom reset
-        return go([&] {
-          if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetZoomLevel(0.0);
-        });
-      }
-      return false;
-    }
-    // Super+Alt chords
-    if (alt && !shift) {
-      if (key == 0x26) return go([&] { CycleSpaceTab(-1); });  // Super+Alt+Up: Previous tab
-      if (key == 0x28) return go([&] { CycleSpaceTab(1); });   // Super+Alt+Down: Next tab
-      if (key == 'H') return go([&] { OpenTab("qi://ui/library.html#history"); });
-      if (key == 'J') {  // View source
-        return go([&] {
-          if (auto* t = FocusedTab()) OpenTab("view-source:" + t->url);
-        });
-      }
-      return false;
-    }
-    // Super+Shift chords
-    if (shift && !alt) {
-      if (key == 'T') return go([&] { ReopenLastClosed(); });
-      if (key == 'R') return go([&] { if (auto b = FocusedPageBrowser()) b->ReloadIgnoreCache(); });
-      if (key == 'N') return go([&] { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true); });
-      if (key == 'W') return go([&] { RequestUserClose(); });
-      if (key == 'D') return go([&] { ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); });
-      if (key == 'C') return go([&] { CopyFocusedUrl(false); });
-      if (key == 'E') return go([&] { OpenTab("qi://ui/library.html#downloads"); });
-      if (key == 'B') return go([&] { CycleSidebar(); });
-      if (key == 'I') {
-        return go([&] {
-          if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
-            CefWindowInfo wi;
-            CefBrowserSettings bs;
-            b->GetHost()->ShowDevTools(wi, nullptr, bs, {});
-          }
-        });
-      }
-      return false;
-    }
-    // Plain Super chords
-    switch (key) {
-      case 'L': return go([&] { OpenPalette("url"); });
-      case 'T': return go([&] { OpenPalette("newtab"); });
-      case 'W':
-        return go([&] {
-          if (!ClaimTabClose()) return;
-          if (peek_open) ClosePeek();
-          else CloseTab(FocusedTab() ? FocusedTab()->id : ws.ActiveTabId());
-        });
-      case 'R': return go([&] { if (auto b = FocusedPageBrowser()) b->Reload(); });
-      case 'N': return go([&] { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv, "", ws.ActiveSpaceId()); });
-      case 'M':
-        return go([&] {
-          if (auto* t = FocusedTab()) {
-            t->muted = !t->muted;
-            if (auto b = BrowserForTab(t->id); b && b->GetHost()) b->GetHost()->SetAudioMuted(t->muted);
-            BroadcastState();
-          }
-        });
-      case 'H': return go([&] { OpenTab("qi://ui/library.html#history"); });
-      case 'F': return go([&] { OpenFind(); });
-      case 'J': return go([&] { FindStep(true); });
-      case 'K': return go([&] { FindStep(false); });
-      case 'D': return go([&] { ToggleFavoriteFocusedTab(); });
-      case 'P': return go([&] { if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->Print(); });
-      case 'S': return go([&] { ToggleSidebarPin(); });
-      case 0xDB:  // Super+[
-      case '[':
-        return go([&] { if (auto b = FocusedPageBrowser(); b && b->CanGoBack()) b->GoBack(); });
-      case 0xDD:  // Super+]
-      case ']':
-        return go([&] { if (auto b = FocusedPageBrowser(); b && b->CanGoForward()) b->GoForward(); });
-      case 0xBB:  // Super+=
-      case '=':
-      case '+':
-        return go([&] {
-          if (auto b = FocusedPageBrowser(); b && b->GetHost())
-            b->GetHost()->SetZoomLevel(std::min(5.0, b->GetHost()->GetZoomLevel() + 0.5));
-        });
-      case 0xBD:  // Super+-
-      case '-':
-        return go([&] {
-          if (auto b = FocusedPageBrowser(); b && b->GetHost())
-            b->GetHost()->SetZoomLevel(std::max(-5.0, b->GetHost()->GetZoomLevel() - 0.5));
-        });
-      case '0':
-        return go([&] { if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetZoomLevel(0.0); });
-      default:
-        if (key >= '1' && key <= '9') return go([&] { SelectSpaceTabByNumber(key - '0'); });
-        return false;
-    }
-  }
-  if (super) return false;
+  const bool in_ui_overlay =
+      palette_open || find_open ||
+      (sender && agent_view && agent_view->GetBrowser() && agent_view->GetBrowser()->IsSame(sender)) ||
+      (sender && sidebar_view && sidebar_view->GetBrowser() && sidebar_view->GetBrowser()->IsSame(sender));
+  const bool effective_editable = focus_on_editable_field || in_ui_overlay;
 
-  // Alt chords
-  if (alt && !ctrl && !shift) {
-    if (key == 'D') return go([&] { OpenPalette("url"); });
-    if (key == 0x25) return go([&] { if (auto b = FocusedPageBrowser(); b && b->CanGoBack()) b->GoBack(); });
-    if (key == 0x27) return go([&] { if (auto b = FocusedPageBrowser(); b && b->CanGoForward()) b->GoForward(); });
-    if (key >= '1' && key <= '9') return go([&] { SelectSpaceTabByNumber(key - '0'); });
-  }
-
-  // Ctrl+Alt+Shift chords
-  if (ctrl && alt && shift) {
-    if (key == 'C') return go([&] { CopyFocusedUrl(true); });
-    return false;
-  }
-
-  // Ctrl+Alt chords (Spaces, Split View, Reading Mode, Library)
-  if (ctrl && alt && !shift) {
-    if (key >= '1' && key <= '9') {
-      return go([&] {
-        size_t idx = static_cast<size_t>(key - '1');
-        if (idx < ws.Spaces().size()) SelectSpace(ws.Spaces()[idx].id);
-      });
-    }
-    if (key == 0x25 || key == 0x27) {  // Ctrl+Alt+Left / Right
-      return go([&] {
-        auto& sps = ws.Spaces();
-        if (sps.size() > 1) {
-          size_t cur = 0;
-          for (size_t i = 0; i < sps.size(); ++i)
-            if (sps[i].id == ws.ActiveSpaceId()) cur = i;
-          size_t next = (key == 0x27) ? (cur + 1) % sps.size() : (cur + sps.size() - 1) % sps.size();
-          SelectSpace(sps[next].id);
-        }
-      });
-    }
-    if (key == 'S') return go([&] { ToggleSplit(); });
-    if (key == 'R') return go([&] { if (auto b = FocusedPageBrowser()) SendPageCmd(b, "toggleReader", "{}"); });
-    if (key == 'B') return go([&] { OpenTab("qi://ui/library.html#bookmarks"); });
-    if (key == 'A') return go([&] { OpenTab("qi://ui/library.html#archive"); });
-    if (key == 'N') {
-      return go([&] {
-        auto& sp = ws.CreateSpace("Space " + std::to_string(ws.Spaces().size() + 1), "", "blue",
-                                  ws.ActiveProfileDir());
-        SelectSpace(sp.id);
-      });
-    }
-  }
-
-  if (!ctrl || alt) return false;
-
-  // Ctrl+Shift chords
-  if (shift) {
-    if (key == 'B' || key == 'L') return go([&] { CycleSidebar(); });
-    if (key == 'E' || key == 'U') return go([&] { ToggleExtBar(); });
-    if (key == 'T') return go([&] { ReopenLastClosed(); });
-    if (key == 'N') return go([&] { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", true); });
-    if (key == 'W') return go([&] { RequestUserClose(); });
-    if (key == 'D') return go([&] { ws.TogglePinTab(ws.ActiveTabId()); BroadcastState(); });
-    if (key == 'G') return go([&] { FindStep(false); });
-    if (key == 'A') return go([&] { ToggleAgent(); });
-    if (key == 'H') return go([&] { if (auto b = FocusedPageBrowser()) SendPageCmd(b, "startZap", "{}"); });
-    if (key == 'M') return go([&] { OpenTab("qi://ui/profiles.html"); });
-    if (key == 'X') return go([&] { OpenTab("chrome://extensions/"); });
-    if (key == 'J') return go([&] { OpenTab("qi://ui/library.html#downloads"); });
-    if (key == 'C') return go([&] { CopyFocusedUrl(false); });
-    if (key == 'R') return go([&] { if (auto b = FocusedPageBrowser()) b->ReloadIgnoreCache(); });
-    if (key == 'I') {
-      return go([&] {
-        if (auto b = FocusedPageBrowser(); b && b->GetHost()) {
-          CefWindowInfo wi;
-          CefBrowserSettings bs;
-          b->GetHost()->ShowDevTools(wi, nullptr, bs, {});
-        }
-      });
-    }
-    if (key == 0x09) return go([&] { CycleSpaceTab(-1); });  // Ctrl+Shift+Tab
-    return false;
-  }
-
-  // Plain Ctrl chords
-  switch (key) {
-    case 'L': return go([&] { OpenPalette("url"); });
-    case 'T': return go([&] { OpenPalette("newtab"); });
-    case 'K': return go([&] { OpenPalette("actions"); });
-    case 'S': return go([&] { ToggleSidebarPin(); });
-    case 'W':
-      return go([&] {
-        if (!ClaimTabClose()) return;
-        if (peek_open) ClosePeek();
-        else CloseTab(FocusedTab() ? FocusedTab()->id : ws.ActiveTabId());
-      });
-    case 'N': return go([&] { OpenNewWindow(ws.ActiveProfileDir(), "qi://ui/newtab.html", priv); });
-    case 'D': return go([&] { DuplicateFocusedTab(); });
-    case 'G': return go([&] { FindStep(true); });
-    case 'M':
-      return go([&] {
-        if (auto* t = FocusedTab()) {
-          t->muted = !t->muted;
-          if (auto b = BrowserForTab(t->id); b && b->GetHost()) b->GetHost()->SetAudioMuted(t->muted);
-          BroadcastState();
-        }
-      });
-    case 'F': return go([&] { OpenFind(); });
-    case 'H': return go([&] { OpenTab("qi://ui/library.html#history"); });
-    case 'J': return go([&] { OpenTab("qi://ui/library.html#downloads"); });
-    case 'R': return go([&] { if (auto b = FocusedPageBrowser()) b->Reload(); });
-    case 'U': return go([&] { if (auto* t = FocusedTab()) OpenTab("view-source:" + t->url); });
-    case 'P': return go([&] { if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->Print(); });
-    case 'Q': return go([&] { CloseAllWindows(); });
-    case 0xBC:
-    case ',':
-      return go([&] { OpenTab("qi://ui/settings.html"); });
-    case 0xBB:
-    case '=':
-    case '+':  // Ctrl+=
-      return go([&] {
-        if (auto b = FocusedPageBrowser(); b && b->GetHost())
-          b->GetHost()->SetZoomLevel(std::min(5.0, b->GetHost()->GetZoomLevel() + 0.5));
-      });
-    case 0xBD:
-    case '-':  // Ctrl+-
-      return go([&] {
-        if (auto b = FocusedPageBrowser(); b && b->GetHost())
-          b->GetHost()->SetZoomLevel(std::max(-5.0, b->GetHost()->GetZoomLevel() - 0.5));
-      });
-    case '0':
-      return go([&] { if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetZoomLevel(0.0); });
-    case 0x09:  // Ctrl+Tab
-    case 0x22:  // Ctrl+PageDown
-      return go([&] { CycleSpaceTab(1); });
-    case 0x21:  // Ctrl+PageUp
-      return go([&] { CycleSpaceTab(-1); });
-    default:
-      if (key >= '1' && key <= '9') return go([&] { SelectSpaceTabByNumber(key - '0'); });
-      return false;
-  }
+  const ShortcutDef* def = MatchShortcut(key, super, ctrl, alt, shift, effective_editable);
+  if (!def) return false;
+  if (execute) ExecuteAction(def->action_id);
+  return true;
 }
 
-struct AccelBinding {
-  int id;
-  int key;
-  bool shift;
-  bool ctrl;
-  bool alt;
-  bool high;
-};
+// ---- Permissions & Media Access ---------------------------------------------
 
-static const AccelBinding kWindowAccels[] = {
-    {4001, 'L', false, true, false, true},
-    {4002, 'T', false, true, false, true},
-    {4003, 'K', false, true, false, true},
-    {4004, 'S', false, true, false, true},
-    {4005, 'W', false, true, false, true},
-    {4006, 'N', false, true, false, true},
-    {4007, 'D', false, true, false, true},
-    {4008, 'M', false, true, false, true},
-    {4009, 'F', false, true, false, true},
-    {4010, 'H', false, true, false, true},
-    {4011, 'J', false, true, false, true},
-    {4012, 'R', false, true, false, true},
-    {4013, 'Q', false, true, false, true},
-    {4014, 0xBC, false, true, false, true},  // Ctrl+,
-    {4015, 'B', true, true, false, true},    // Ctrl+Shift+B
-    {4016, 'E', true, true, false, true},    // Ctrl+Shift+E
-    {4017, 'T', true, true, false, true},    // Ctrl+Shift+T
-    {4018, 'N', true, true, false, true},    // Ctrl+Shift+N
-    {4019, 'A', true, true, false, true},    // Ctrl+Shift+A
-    {4020, 'H', true, true, false, true},    // Ctrl+Shift+H
-    {4021, 'M', true, true, false, true},    // Ctrl+Shift+M
-    {4022, 'X', true, true, false, true},    // Ctrl+Shift+X
-    {4023, 'J', true, true, false, true},    // Ctrl+Shift+J
-    {4024, 'C', true, true, false, true},    // Ctrl+Shift+C
-    {4025, 'R', true, true, false, true},    // Ctrl+Shift+R
-    {4026, 'I', true, true, false, true},    // Ctrl+Shift+I
-    {4027, 'S', false, true, true, true},    // Ctrl+Alt+S (Split)
-    {4028, 'R', false, true, true, true},    // Ctrl+Alt+R (Reader)
-    {4029, 'B', false, true, true, true},    // Ctrl+Alt+B (Bookmarks)
-    {4030, 'A', false, true, true, true},    // Ctrl+Alt+A (Archive)
-    {4031, 'N', false, true, true, true},    // Ctrl+Alt+N (New Space)
-    {4032, 'D', false, false, true, true},   // Alt+D
-    {4033, 0x25, false, false, true, false}, // Alt+Left
-    {4034, 0x27, false, false, true, false}, // Alt+Right
-    {4035, 0x7A, false, false, false, true}, // F11
-    {4036, 0x7B, false, false, false, true}, // F12
-    {4037, 0x09, false, true, false, true},  // Ctrl+Tab
-    {4038, 0x09, true, true, false, true},   // Ctrl+Shift+Tab
-    {4043, 0xBB, false, true, false, true},  // Ctrl+= (VKEY_OEM_PLUS)
-    {4044, 0xBD, false, true, false, true},  // Ctrl+- (VKEY_OEM_MINUS)
-    {4045, '0', false, true, false, true},   // Ctrl+0
-    {4046, 0x75, false, false, false, true}, // F6
-    {4047, 'G', false, true, false, false},  // Ctrl+G (Find Next)
-    {4048, 'G', true, true, false, false},   // Ctrl+Shift+G (Find Previous)
-    {4049, 'D', true, true, false, true},    // Ctrl+Shift+D (Pin Tab)
-    {4050, 'W', true, true, false, true},    // Ctrl+Shift+W (Close Window)
-    {4051, 'C', true, true, true, true},     // Ctrl+Alt+Shift+C (Copy URL as Markdown)
-    {4052, 'P', false, true, false, false},  // Ctrl+P (Print)
-    {4053, 'U', false, true, false, false},  // Ctrl+U (View Source)
-    {4054, 0x21, false, true, false, true},  // Ctrl+PageUp (Previous Tab)
-    {4055, 0x22, false, true, false, true},  // Ctrl+PageDown (Next Tab)
-};
-
-void QiWindow::RegisterAccelerators() {
-  if (!window) return;
-  window->RemoveAllAccelerators();
-  for (const auto& a : kWindowAccels) {
-    window->SetAccelerator(a.id, a.key, a.shift, a.ctrl, a.alt, a.high);
-  }
-  for (int i = 0; i < 9; ++i) {
-    window->SetAccelerator(4100 + i, '1' + i, false, true, true, true);   // Ctrl+Alt+1..9
-    window->SetAccelerator(4110 + i, '1' + i, false, true, false, true);  // Ctrl+1..9
-    window->SetAccelerator(4120 + i, '1' + i, false, false, true, true);  // Alt+1..9
-  }
-}
-
-bool QiWindow::OnAccel(int id) {
-  // Accelerators repeat for as long as the key is held, and they do not carry
-  // EVENTFLAG_IS_REPEAT. CloseTab writes the session, so a repeat can land
-  // more than one key-repeat interval after the previous call started. Stamp
-  // the time when the call finishes so the rest of the hold is swallowed.
+void QiWindow::RecordOneShotGrant(int browser_id, const std::string& origin, PermType type) {
   const auto now = std::chrono::steady_clock::now();
-  const bool swallow = id == last_accel_id_ && last_accel_at_.time_since_epoch().count() != 0 &&
-                       now - last_accel_at_ < std::chrono::milliseconds(200);
-  if (swallow) {
-    last_accel_at_ = now;
-    return true;
+  one_shot_grants.erase(
+      std::remove_if(one_shot_grants.begin(), one_shot_grants.end(),
+                     [&](const OneShotMediaGrant& g) { return g.expires <= now; }),
+      one_shot_grants.end());
+  one_shot_grants.push_back({browser_id, origin, type, now + std::chrono::seconds(15)});
+}
+
+bool QiWindow::HasOneShotGrant(int browser_id, const std::string& origin, PermType type) {
+  const auto now = std::chrono::steady_clock::now();
+  for (const auto& g : one_shot_grants) {
+    if (g.expires > now && g.browser_id == browser_id && g.origin == origin && g.type == type) {
+      return true;
+    }
   }
-  last_accel_id_ = id;
-  bool handled = false;
-  for (const auto& a : kWindowAccels) {
-    if (a.id == id) {
-      uint32_t mods = (a.ctrl ? EVENTFLAG_CONTROL_DOWN : 0) |
-                      (a.shift ? EVENTFLAG_SHIFT_DOWN : 0) |
-                      (a.alt ? EVENTFLAG_ALT_DOWN : 0);
-      handled = HandleShortcut(nullptr, a.key, mods);
+  return false;
+}
+
+bool QiWindow::IsPermissionTargetVisible(const PendingPermission& p) const {
+  if (p.done) return false;
+  if (p.is_peek) return peek_open;
+  if (p.tab_id.empty()) return false;
+  if (p.tab_id == ws.ActiveTabId()) return true;
+  if (!ws.SplitTabId().empty() && p.tab_id == ws.SplitTabId()) return true;
+  return false;
+}
+
+std::string QiWindow::BuildActivePromptJson() const {
+  for (const auto& p : pending_permissions) {
+    if (p.req_id != active_perm_req_id || p.done) continue;
+    std::ostringstream o;
+    o << "{\"open\":true,\"reqId\":" << p.req_id
+      << ",\"origin\":\"" << JsonEscape(p.origin)
+      << "\",\"topOrigin\":\"" << JsonEscape(p.top_origin)
+      << "\",\"isMedia\":" << (p.is_media ? "true" : "false")
+      << ",\"canAllowOnce\":" << (p.can_allow_once ? "true" : "false")
+      << ",\"canRemember\":" << (p.can_remember ? "true" : "false")
+      << ",\"isX11ScreenShare\":" << (p.is_x11_screen_share ? "true" : "false")
+      << ",\"labels\":[";
+    for (size_t i = 0; i < p.labels.size(); ++i) {
+      if (i) o << ",";
+      o << "\"" << JsonEscape(p.labels[i]) << "\"";
+    }
+    o << "]}";
+    return o.str();
+  }
+  return "{\"open\":false}";
+}
+
+void QiWindow::SyncPermissionOverlay() {
+  if (!alive) return;
+  uint64_t next_id = 0;
+  for (auto& p : pending_permissions) {
+    if (IsPermissionTargetVisible(p)) {
+      p.shown = true;
+      next_id = p.req_id;
       break;
     }
   }
-  if (!handled && id >= 4100 && id < 4109) {
-    handled = HandleShortcut(nullptr, '1' + (id - 4100), EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN);
-  } else if (!handled && id >= 4110 && id < 4119) {
-    handled = HandleShortcut(nullptr, '1' + (id - 4110), EVENTFLAG_CONTROL_DOWN);
-  } else if (!handled && id >= 4120 && id < 4129) {
-    handled = HandleShortcut(nullptr, '1' + (id - 4120), EVENTFLAG_ALT_DOWN);
+  const bool changed = (next_id != active_perm_req_id);
+  active_perm_req_id = next_id;
+  if (permission_overlay && permission_overlay->IsValid()) {
+    permission_overlay->SetVisible(active_perm_req_id != 0);
   }
-  last_accel_at_ = std::chrono::steady_clock::now();
-  return handled;
+  if (changed || active_perm_req_id != 0) {
+    SendUiEvent(permission_view, "prompt", BuildActivePromptJson());
+  }
+  if (changed) SyncLayout();
+}
+
+void QiWindow::AnswerPermission(uint64_t req_id, const std::string& decision) {
+  auto it = std::find_if(pending_permissions.begin(), pending_permissions.end(),
+                         [&](const PendingPermission& p) { return p.req_id == req_id; });
+  if (it == pending_permissions.end()) return;
+  PendingPermission item = std::move(*it);
+  pending_permissions.erase(it);
+  if (item.done) {
+    SyncPermissionOverlay();
+    return;
+  }
+  item.done = true;
+
+  auto ctx = item.request_context ? item.request_context : ActiveContext();
+  const std::string prof = item.profile_dir.empty() ? EffectiveProfileDir() : item.profile_dir;
+  const bool allow_persist = (decision == "allow");
+  const bool allow_once = (decision == "allow_once");
+  const bool block = (decision == "block");
+
+  if (item.is_media) {
+    if (allow_persist || block) {
+      const PermDecision pd = allow_persist ? PermDecision::Allow : PermDecision::Block;
+      for (PermType pt : item.managed_types) {
+        if (pt == PermType::ScreenShare) {
+          // On X11 never persist Allow (only Block or Ask).
+          if (allow_persist && !IsWaylandSession()) continue;
+          if (priv) {
+            priv_known_origins.insert(item.origin);
+            priv_screen_share_sites[item.origin] = pd;
+          } else {
+            PermissionsForProfile(prof).SetSiteScreenShare(item.origin, pd);
+          }
+        } else {
+          if (ctx) {
+            ctx->SetContentSetting(item.origin, item.origin, PermTypeToCefContentType(pt),
+                                   PermDecisionToCef(pd, false));
+          }
+          if (priv) priv_known_origins.insert(item.origin);
+          else PermissionsForProfile(prof).AddKnownOrigin(item.origin);
+        }
+      }
+      BroadcastPermissions();
+    } else if (allow_once) {
+      for (PermType pt : item.managed_types) {
+        if (pt == PermType::Camera || pt == PermType::Microphone) {
+          RecordOneShotGrant(item.browser_id, item.origin, pt);
+        }
+      }
+    }
+    if (item.media_cb) {
+      if (allow_persist || allow_once) item.media_cb->Continue(item.requested_mask);
+      else item.media_cb->Cancel();
+    }
+  } else {
+    if (allow_persist || block) {
+      const PermDecision pd = allow_persist ? PermDecision::Allow : PermDecision::Block;
+      for (PermType pt : item.managed_types) {
+        if (pt == PermType::ScreenShare) continue;
+        if (ctx) {
+          ctx->SetContentSetting(item.origin, item.origin, PermTypeToCefContentType(pt),
+                                 PermDecisionToCef(pd, false));
+        }
+        if (priv) priv_known_origins.insert(item.origin);
+        else PermissionsForProfile(prof).AddKnownOrigin(item.origin);
+      }
+      if (!item.managed_types.empty()) BroadcastPermissions();
+    }
+    if (item.prompt_cb) {
+      if (allow_persist || allow_once) item.prompt_cb->Continue(CEF_PERMISSION_RESULT_ACCEPT);
+      else if (block) item.prompt_cb->Continue(CEF_PERMISSION_RESULT_DENY);
+      else item.prompt_cb->Continue(CEF_PERMISSION_RESULT_DISMISS);
+    }
+  }
+
+  SyncPermissionOverlay();
+}
+
+void QiWindow::DismissPromptByCefId(uint64_t cef_prompt_id) {
+  auto it = std::find_if(pending_permissions.begin(), pending_permissions.end(),
+                         [&](const PendingPermission& p) {
+                           return !p.is_media && p.cef_prompt_id == cef_prompt_id;
+                         });
+  if (it == pending_permissions.end()) return;
+  // Do NOT re-invoke prompt_cb on OnDismissPermissionPrompt.
+  it->done = true;
+  it->prompt_cb = nullptr;
+  pending_permissions.erase(it);
+  SyncPermissionOverlay();
+}
+
+void QiWindow::CancelPermissionsForBrowser(int browser_id, bool media_only) {
+  // Move matching entries out of pending_permissions BEFORE invoking CEF callbacks,
+  // because prompt_cb->Continue(...) synchronously invokes OnDismissPermissionPrompt
+  // -> DismissPromptByCefId -> pending_permissions.erase(...).
+  std::vector<PendingPermission> to_cancel;
+  for (auto it = pending_permissions.begin(); it != pending_permissions.end();) {
+    if (it->browser_id == browser_id && (!media_only || it->is_media)) {
+      to_cancel.push_back(std::move(*it));
+      it = pending_permissions.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  one_shot_grants.erase(
+      std::remove_if(one_shot_grants.begin(), one_shot_grants.end(),
+                     [&](const OneShotMediaGrant& g) { return g.browser_id == browser_id; }),
+      one_shot_grants.end());
+  if (!to_cancel.empty()) SyncPermissionOverlay();
+  for (auto& p : to_cancel) {
+    if (p.done) continue;
+    p.done = true;
+    if (p.is_media && p.media_cb) p.media_cb->Cancel();
+    else if (!p.is_media && p.prompt_cb) p.prompt_cb->Continue(CEF_PERMISSION_RESULT_IGNORE);
+  }
+}
+
+void QiWindow::CancelAllPermissions() {
+  std::deque<PendingPermission> to_cancel;
+  to_cancel.swap(pending_permissions);
+  one_shot_grants.clear();
+  active_perm_req_id = 0;
+  if (permission_overlay && permission_overlay->IsValid()) permission_overlay->SetVisible(false);
+  for (auto& p : to_cancel) {
+    if (p.done) continue;
+    p.done = true;
+    if (p.is_media && p.media_cb) p.media_cb->Cancel();
+    else if (!p.is_media && p.prompt_cb) p.prompt_cb->Continue(CEF_PERMISSION_RESULT_IGNORE);
+  }
+}
+
+std::string QiWindow::BuildActiveSitePermissionsJson() {
+  std::string orig;
+  CefRefPtr<CefRequestContext> ctx;
+  std::string prof = EffectiveProfileDir();
+  if (auto* t = FocusedTab()) {
+    orig = NormalizePermissionOrigin(t->url);
+    if (auto b = BrowserForTab(t->id)) {
+      ResolvePermissionScope(b, &ctx, &prof);
+    } else {
+      ctx = ContextForTab(*t);
+      if (const auto* sp = ws.FindSpace(t->space_id); sp && !sp->profile_dir.empty()) {
+        prof = sp->profile_dir;
+      }
+    }
+  }
+  if (orig.empty()) return "null";
+  if (!ctx) ctx = ActiveContext();
+  PermDecision cam = PermDecision::Ask;
+  PermDecision mic = PermDecision::Ask;
+  PermDecision notif = PermDecision::Ask;
+  if (ctx) {
+    cam = PermDecisionFromCef(
+        ctx->GetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA));
+    mic = PermDecisionFromCef(
+        ctx->GetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC));
+    notif = PermDecisionFromCef(
+        ctx->GetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS));
+  }
+  PermDecision ss = PermDecision::Ask;
+  if (priv) {
+    ss = priv_screen_share_default;
+    if (auto it = priv_screen_share_sites.find(orig); it != priv_screen_share_sites.end()) {
+      ss = it->second;
+    }
+    if (!IsWaylandSession() && ss == PermDecision::Allow) ss = PermDecision::Ask;
+  } else {
+    ss = PermissionsForProfile(prof).EffectiveScreenShare(orig, IsWaylandSession());
+  }
+  std::ostringstream o;
+  o << "{\"origin\":\"" << JsonEscape(orig)
+    << "\",\"camera\":\"" << PermDecisionKey(cam)
+    << "\",\"microphone\":\"" << PermDecisionKey(mic)
+    << "\",\"notifications\":\"" << PermDecisionKey(notif)
+    << "\",\"screen_share\":\"" << PermDecisionKey(ss) << "\"}";
+  return o.str();
+}
+
+std::string QiWindow::BuildPermissionsJson() {
+  auto ctx = ActiveContext();
+  const std::string prof = EffectiveProfileDir();
+  PermDecision def_cam = PermDecision::Ask;
+  PermDecision def_mic = PermDecision::Ask;
+  PermDecision def_notif = PermDecision::Ask;
+  if (ctx) {
+    def_cam = PermDecisionFromCef(
+        ctx->GetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA));
+    def_mic = PermDecisionFromCef(
+        ctx->GetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC));
+    def_notif = PermDecisionFromCef(
+        ctx->GetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS));
+  }
+  PermDecision def_ss = priv ? priv_screen_share_default
+                             : PermissionsForProfile(prof).ScreenShareDefault();
+  if (!IsWaylandSession() && def_ss == PermDecision::Allow) def_ss = PermDecision::Ask;
+
+  std::vector<std::string> origins =
+      priv ? std::vector<std::string>(priv_known_origins.begin(), priv_known_origins.end())
+           : PermissionsForProfile(prof).KnownOrigins();
+
+  std::ostringstream o;
+  o << "{\"profile\":\"" << JsonEscape(prof)
+    << "\",\"private\":" << (priv ? "true" : "false")
+    << ",\"snapshot\":" << (IsSnapshotMode() ? "true" : "false")
+    << ",\"wayland\":" << (IsWaylandSession() ? "true" : "false")
+    << ",\"defaults\":{\"camera\":\"" << PermDecisionKey(def_cam)
+    << "\",\"microphone\":\"" << PermDecisionKey(def_mic)
+    << "\",\"notifications\":\"" << PermDecisionKey(def_notif)
+    << "\",\"screen_share\":\"" << PermDecisionKey(def_ss)
+    << "\"},\"sites\":[";
+  bool first = true;
+  for (const auto& orig : origins) {
+    PermDecision cam = PermDecision::Ask;
+    PermDecision mic = PermDecision::Ask;
+    PermDecision notif = PermDecision::Ask;
+    if (ctx) {
+      cam = PermDecisionFromCef(
+          ctx->GetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA));
+      mic = PermDecisionFromCef(
+          ctx->GetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC));
+      notif = PermDecisionFromCef(
+          ctx->GetContentSetting(orig, orig, CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS));
+    }
+    PermDecision ss = def_ss;
+    if (priv) {
+      if (auto it = priv_screen_share_sites.find(orig); it != priv_screen_share_sites.end()) {
+        ss = it->second;
+      }
+      if (!IsWaylandSession() && ss == PermDecision::Allow) ss = PermDecision::Ask;
+    } else {
+      ss = PermissionsForProfile(prof).EffectiveScreenShare(orig, IsWaylandSession());
+    }
+    if (!first) o << ",";
+    first = false;
+    o << "{\"origin\":\"" << JsonEscape(orig)
+      << "\",\"camera\":\"" << PermDecisionKey(cam)
+      << "\",\"microphone\":\"" << PermDecisionKey(mic)
+      << "\",\"notifications\":\"" << PermDecisionKey(notif)
+      << "\",\"screen_share\":\"" << PermDecisionKey(ss) << "\"}";
+  }
+  o << "]}";
+  return o.str();
 }
 
 void QiWindow::RequestUserClose() {
-  user_requested_close_ = true;
   if (window) window->Close();
 }
 
@@ -3237,8 +3899,37 @@ void QiWindow::HideInsteadOfDestroy(CefRefPtr<CefWindow> win) {
     return;
   }
   alive = false;
-  if (!priv) ws.DropWindow();
+  bool other_normal = false;
+  for (auto& other : AllWindows()) {
+    if (other && other->alive && !other->priv && other.get() != this) {
+      other_normal = true;
+      break;
+    }
+  }
+  if (!priv && other_normal) ws.DropWindow();
   BeginClose();
+  CancelAllPermissions();
+  if (peek_open) {
+    peek_open = false;
+    peek_url.clear();
+    peek_media_video = false;
+    peek_media_audio = false;
+    if (peek_page_view && peek_page_view->GetBrowser()) {
+      if (auto h = peek_page_view->GetBrowser()->GetHost()) h->SetAudioMuted(true);
+      peek_page_view->GetBrowser()->StopLoad();
+      if (auto f = peek_page_view->GetBrowser()->GetMainFrame()) f->LoadURL("about:blank");
+    }
+  }
+  std::vector<std::string> alloy_ids;
+  alloy_ids.reserve(alloy_views.size());
+  for (const auto& [tid, v] : alloy_views) alloy_ids.push_back(tid);
+  for (const auto& tid : alloy_ids) ReleaseAlloyView(tid);
+  chrome_tab_id.clear();
+  if (chrome_view && chrome_view->GetBrowser()) {
+    if (auto h = chrome_view->GetBrowser()->GetHost()) h->SetAudioMuted(true);
+    chrome_view->GetBrowser()->StopLoad();
+    if (auto f = chrome_view->GetBrowser()->GetMainFrame()) f->LoadURL("about:blank");
+  }
   if (win) win->Hide();
   if (g_focused_window.get() == this) {
     g_focused_window = nullptr;
@@ -3258,11 +3949,13 @@ void QiWindow::BeginClose() {
   // caller still reaches this.
   if (closing) return;
   closing = true;
+  CancelAllPermissions();
   if (!priv) ws.Save();
 }
 
 void QiWindow::OnDestroyed() {
   alive = false;
+  CancelAllPermissions();
   if (chrome_del) {
     static_cast<ChromeHostDelegate*>(chrome_del.get())->ClearOwner();
     chrome_del = nullptr;
@@ -3276,6 +3969,7 @@ void QiWindow::OnDestroyed() {
   palette_overlay = nullptr;
   peek_overlay = nullptr;
   find_overlay = nullptr;
+  permission_overlay = nullptr;
   sidebar_view = nullptr;
   edge_btn = nullptr;
   palette_view = nullptr;
@@ -3283,14 +3977,19 @@ void QiWindow::OnDestroyed() {
   peek_page_view = nullptr;
   peek_panel = nullptr;
   find_view = nullptr;
+  permission_view = nullptr;
   agent_view = nullptr;
   agent_del = nullptr;
   chrome_toolbar = nullptr;
+  retired_chrome_toolbar = nullptr;
   ext_bar_panel = nullptr;
   main_col = nullptr;
   split_divider = nullptr;
   chrome_view = nullptr;
+  retired_chrome_view = nullptr;
   alloy_views.clear();
+  pending_closed_views.clear();
+  priv_setting_observer_reg = nullptr;
   window = nullptr;
 
   if (g_focused_window.get() == this) g_focused_window = nullptr;
@@ -3386,6 +4085,8 @@ void ShutdownShellSystem() {
     ptr->Shutdown();
     ptr.reset();
   }
+  SettingObserverRegs().clear();
+  ObservedContextKeys().clear();
   AllWindows().clear();
   g_focused_window = nullptr;
 }
@@ -3405,6 +4106,9 @@ void OpenNewWindow(const std::string& profile_dir, const std::string& url, bool 
     w->priv_ctx = CefRequestContext::CreateContext(s, nullptr);
     RegisterQiSchemeHandlers(w->priv_ctx);
     ApplyTheme(w->priv_ctx);
+    if (w->priv_ctx) {
+      w->priv_setting_observer_reg = w->priv_ctx->AddSettingObserver(new QiSettingObserver(""));
+    }
   }
   AllWindows().push_back(w);
   CefWindow::CreateTopLevelWindow(new QiWindowDelegate(w));
@@ -3514,7 +4218,16 @@ void HandleCommandLine(CefRefPtr<CefCommandLine> cl) {
   if (!AllWindows().empty() && !priv && (!args.empty() || open_agent)) {
     CefRefPtr<QiWindow> target;
     if (!explicit_profile) {
-      target = (g_focused_window && g_focused_window->alive) ? g_focused_window : AllWindows().back();
+      if (g_focused_window && g_focused_window->alive) {
+        target = g_focused_window;
+      } else {
+        for (auto it = AllWindows().rbegin(); it != AllWindows().rend(); ++it) {
+          if (*it && (*it)->alive) {
+            target = *it;
+            break;
+          }
+        }
+      }
     } else {
       if (g_focused_window && g_focused_window->alive &&
           g_focused_window->ws.ActiveProfileDir() == dir) {
@@ -3630,28 +4343,351 @@ bool HandlePagePopup(CefRefPtr<CefBrowser> opener,
 void OnPageCreated(CefRefPtr<CefBrowser> browser) {
   auto w = WindowForBrowser(browser);
   if (!w || !w->alive || !browser) return;
+  if (w->chrome_view && w->chrome_view->GetBrowser() &&
+      w->chrome_view->GetBrowser()->IsSame(browser)) {
+    w->chrome_view_created = true;
+  }
   std::string tid = w->TabIdForBrowser(browser);
   if (!tid.empty() && tid == w->ws.ActiveTabId() && !w->palette_open && !w->peek_open && !w->find_open) {
     if (auto bv = CefBrowserView::GetForBrowser(browser)) bv->RequestFocus();
     if (auto host = browser->GetHost()) host->SetFocus(true);
   }
 }
+bool OnPageDoClose(CefRefPtr<CefBrowser> browser) {
+  if (!browser) return false;
+  auto w = FindExactOwnerWindow(browser, true);
+  if (!w) return false;
+
+  const int bid = browser->GetIdentifier();
+  for (const auto& [id, v] : w->pending_closed_views) {
+    if (id == bid || (v && v->GetBrowser() && v->GetBrowser()->IsSame(browser))) {
+      PostToUi([w, bid]() { w->FinishClosedView(bid); });
+      return true;
+    }
+  }
+  for (const auto& [tid, v] : w->alloy_views) {
+    if (v && v->GetBrowser() && v->GetBrowser()->IsSame(browser)) {
+      std::string tab_id = tid;
+      PostToUi([w, tab_id]() {
+        if (w) w->CloseTabFromDoClose(tab_id);
+      });
+      return true;
+    }
+  }
+  if (w->peek_page_view && w->peek_page_view->GetBrowser() &&
+      w->peek_page_view->GetBrowser()->IsSame(browser)) {
+    PostToUi([w]() {
+      if (w) w->ClosePeekAfterDoClose();
+    });
+    return true;
+  }
+  if (w->chrome_view && w->chrome_view->GetBrowser() &&
+      w->chrome_view->GetBrowser()->IsSame(browser)) {
+    PostToUi([w]() {
+      if (w && w->alive) w->HandleChromeViewDoClose();
+    });
+    return true;
+  }
+  // Never let internal UI overlays close the top-level window.
+  auto match = [&](CefRefPtr<CefBrowserView> v) {
+    return v && v->GetBrowser() && v->GetBrowser()->IsSame(browser);
+  };
+  if (match(w->sidebar_view) || match(w->palette_view) || match(w->peek_bar_view) ||
+      match(w->find_view) || match(w->agent_view) || match(w->permission_view)) {
+    return true;
+  }
+  return false;
+}
+
 void OnPageClosed(CefRefPtr<CefBrowser> browser) {
   if (!browser) return;
   const int id = browser->GetIdentifier();
   for (auto& w : AllWindows()) {
     if (!w) continue;
-    auto& pending = w->pending_closed_views;
-    for (auto it = pending.begin(); it != pending.end(); ++it) {
-      if (it->first != id) continue;
-      auto v = it->second;
-      pending.erase(it);
-      if (v) {
-        if (auto p = v->GetParentView(); p && p->AsPanel()) p->AsPanel()->RemoveChildView(v);
-      }
-      return;
+    w->CancelPermissionsForBrowser(id);
+    w->FinishClosedView(id);
+  }
+}
+
+void OnPageLoadStart(CefRefPtr<CefBrowser> browser, bool is_main) {
+  if (!browser || !is_main) return;
+  auto w = FindExactOwnerWindow(browser, false);
+  if (!w) return;
+  w->CancelPermissionsForBrowser(browser->GetIdentifier(), true);
+  if (w->IsPeekBrowser(browser)) {
+    w->peek_media_video = false;
+    w->peek_media_audio = false;
+    return;
+  }
+  std::string tid = w->TabIdForBrowser(browser);
+  if (auto* t = w->ws.FindTab(tid)) {
+    if (t->media_video || t->media_audio) {
+      t->media_video = false;
+      t->media_audio = false;
+      w->BroadcastState();
     }
   }
+}
+
+void OnPageMediaAccessChange(CefRefPtr<CefBrowser> browser, bool has_video, bool has_audio) {
+  auto w = FindExactOwnerWindow(browser, false);
+  if (!w) return;
+  if (w->IsPeekBrowser(browser)) {
+    w->peek_media_video = has_video;
+    w->peek_media_audio = has_audio;
+    return;
+  }
+  std::string tid = w->TabIdForBrowser(browser);
+  if (auto* t = w->ws.FindTab(tid)) {
+    if (t->media_video != has_video || t->media_audio != has_audio) {
+      t->media_video = has_video;
+      t->media_audio = has_audio;
+      w->BroadcastState();
+    }
+  }
+}
+
+bool OnPageRequestMediaAccess(CefRefPtr<CefBrowser> browser,
+                              CefRefPtr<CefFrame>,
+                              const std::string& requesting_origin,
+                              uint32_t requested_permissions,
+                              CefRefPtr<CefMediaAccessCallback> callback) {
+  if (!browser || !callback) return false;
+  auto w = FindExactOwnerWindow(browser, false);
+  if (!w) return false;  // Unowned popups/DevTools use Chrome's default handling.
+
+  std::string orig = NormalizePermissionOrigin(requesting_origin);
+  if (orig.empty() && browser->GetMainFrame()) {
+    orig = NormalizePermissionOrigin(browser->GetMainFrame()->GetURL().ToString());
+  }
+  if (orig.empty()) {
+    callback->Cancel();
+    return true;
+  }
+  std::string top_orig;
+  if (browser->GetMainFrame()) {
+    std::string main_orig = NormalizePermissionOrigin(browser->GetMainFrame()->GetURL().ToString());
+    if (!main_orig.empty() && main_orig != orig) top_orig = main_orig;
+  }
+
+  const bool req_audio = (requested_permissions & CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE) != 0;
+  const bool req_video = (requested_permissions & CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE) != 0;
+  const bool req_desk_video =
+      (requested_permissions & CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE) != 0;
+  const bool req_desk_audio =
+      (requested_permissions & CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE) != 0;
+  const bool is_screen = req_desk_video || req_desk_audio;
+  const bool is_gum = req_audio || req_video;
+
+  if (!is_gum && !is_screen) {
+    callback->Cancel();
+    return true;
+  }
+
+  CefRefPtr<CefRequestContext> ctx;
+  std::string prof;
+  w->ResolvePermissionScope(browser, &ctx, &prof);
+  if (!w->priv) PermissionsForProfile(prof).AddKnownOrigin(orig);
+  else w->priv_known_origins.insert(orig);
+
+  std::vector<PermType> types;
+  std::vector<std::string> labels;
+  bool any_block = false;
+  bool any_ask = false;
+
+  if (req_video) {
+    types.push_back(PermType::Camera);
+    labels.push_back("Camera");
+    PermDecision d = ctx ? PermDecisionFromCef(ctx->GetContentSetting(
+                               orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA))
+                         : PermDecision::Ask;
+    if (d == PermDecision::Block) any_block = true;
+    else if (d != PermDecision::Allow && !w->HasOneShotGrant(browser->GetIdentifier(), orig, PermType::Camera))
+      any_ask = true;
+  }
+  if (req_audio) {
+    types.push_back(PermType::Microphone);
+    labels.push_back("Microphone");
+    PermDecision d = ctx ? PermDecisionFromCef(ctx->GetContentSetting(
+                               orig, orig, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC))
+                         : PermDecision::Ask;
+    if (d == PermDecision::Block) any_block = true;
+    else if (d != PermDecision::Allow && !w->HasOneShotGrant(browser->GetIdentifier(), orig, PermType::Microphone))
+      any_ask = true;
+  }
+  if (is_screen) {
+    types.push_back(PermType::ScreenShare);
+    labels.push_back(IsWaylandSession() ? "Screen Share (choose window or screen next)"
+                                        : "Share Entire Screen");
+    PermDecision d = PermDecision::Ask;
+    if (w->priv) {
+      d = w->priv_screen_share_default;
+      if (auto it = w->priv_screen_share_sites.find(orig); it != w->priv_screen_share_sites.end()) {
+        d = it->second;
+      }
+      if (!IsWaylandSession() && d == PermDecision::Allow) d = PermDecision::Ask;
+    } else {
+      d = PermissionsForProfile(prof).EffectiveScreenShare(orig, IsWaylandSession());
+    }
+    if (d == PermDecision::Block) any_block = true;
+    else if (d != PermDecision::Allow) any_ask = true;
+  }
+
+  if (any_block) {
+    callback->Cancel();
+    return true;
+  }
+  if (!any_ask) {
+    callback->Continue(requested_permissions);
+    return true;
+  }
+
+  QiWindow::PendingPermission req;
+  req.req_id = w->next_perm_req_id++;
+  req.is_media = true;
+  req.browser_id = browser->GetIdentifier();
+  req.is_peek = w->IsPeekBrowser(browser);
+  req.tab_id = req.is_peek ? "" : w->TabIdForBrowser(browser);
+  req.profile_dir = prof;
+  req.request_context = ctx;
+  req.origin = orig;
+  req.top_origin = top_orig;
+  req.requested_mask = requested_permissions;
+  req.managed_types = std::move(types);
+  req.labels = std::move(labels);
+  req.can_allow_once = true;
+  req.can_remember = !(is_screen && !IsWaylandSession());
+  req.is_x11_screen_share = is_screen && !IsWaylandSession();
+  req.media_cb = callback;
+  w->pending_permissions.push_back(std::move(req));
+  w->SyncPermissionOverlay();
+  return true;
+}
+
+bool OnPageShowPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                                uint64_t prompt_id,
+                                const std::string& requesting_origin,
+                                uint32_t requested_permissions,
+                                CefRefPtr<CefPermissionPromptCallback> callback) {
+  if (!browser || !callback) return false;
+  auto w = FindExactOwnerWindow(browser, false);
+  if (!w) return false;
+
+  std::string orig = NormalizePermissionOrigin(requesting_origin);
+  if (orig.empty() && browser->GetMainFrame()) {
+    orig = NormalizePermissionOrigin(browser->GetMainFrame()->GetURL().ToString());
+  }
+  if (orig.empty()) {
+    callback->Continue(CEF_PERMISSION_RESULT_DENY);
+    return true;
+  }
+  std::string top_orig;
+  if (browser->GetMainFrame()) {
+    std::string main_orig = NormalizePermissionOrigin(browser->GetMainFrame()->GetURL().ToString());
+    if (!main_orig.empty() && main_orig != orig) top_orig = main_orig;
+  }
+
+  CefRefPtr<CefRequestContext> ctx;
+  std::string prof;
+  w->ResolvePermissionScope(browser, &ctx, &prof);
+  std::vector<PermType> managed;
+  std::vector<std::string> labels;
+  bool any_block = false;
+  bool any_ask = false;
+
+  auto check_managed = [&](PermType pt, const char* label) {
+    managed.push_back(pt);
+    labels.push_back(label);
+    if (!w->priv) PermissionsForProfile(prof).AddKnownOrigin(orig);
+    else w->priv_known_origins.insert(orig);
+    PermDecision d = ctx ? PermDecisionFromCef(ctx->GetContentSetting(
+                               orig, orig, PermTypeToCefContentType(pt)))
+                         : PermDecision::Ask;
+    if (d == PermDecision::Block) any_block = true;
+    else if (d != PermDecision::Allow && !w->HasOneShotGrant(browser->GetIdentifier(), orig, pt))
+      any_ask = true;
+  };
+
+  if (requested_permissions & CEF_PERMISSION_TYPE_CAMERA_STREAM) check_managed(PermType::Camera, "Camera");
+  if (requested_permissions & CEF_PERMISSION_TYPE_MIC_STREAM) check_managed(PermType::Microphone, "Microphone");
+  if (requested_permissions & CEF_PERMISSION_TYPE_NOTIFICATIONS) {
+    check_managed(PermType::Notifications, "Notifications");
+  }
+  if (requested_permissions & CEF_PERMISSION_TYPE_GEOLOCATION) {
+    labels.push_back("Location");
+    any_ask = true;
+  }
+  if (requested_permissions & CEF_PERMISSION_TYPE_CLIPBOARD) {
+    labels.push_back("Clipboard");
+    any_ask = true;
+  }
+  if (requested_permissions & CEF_PERMISSION_TYPE_POINTER_LOCK) {
+    labels.push_back("Pointer Lock");
+    any_ask = true;
+  }
+  if (requested_permissions & CEF_PERMISSION_TYPE_KEYBOARD_LOCK) {
+    labels.push_back("Keyboard Lock");
+    any_ask = true;
+  }
+  if (requested_permissions & CEF_PERMISSION_TYPE_MIDI_SYSEX) {
+    labels.push_back("MIDI Devices");
+    any_ask = true;
+  }
+  if (requested_permissions & CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT) {
+    labels.push_back("Window Management");
+    any_ask = true;
+  }
+  if (labels.empty()) {
+    labels.push_back("Site Permission");
+    any_ask = true;
+  }
+
+  if (any_block) {
+    callback->Continue(CEF_PERMISSION_RESULT_DENY);
+    return true;
+  }
+  if (!any_ask && !managed.empty()) {
+    callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);
+    return true;
+  }
+
+  QiWindow::PendingPermission req;
+  req.req_id = w->next_perm_req_id++;
+  req.is_media = false;
+  req.cef_prompt_id = prompt_id;
+  req.browser_id = browser->GetIdentifier();
+  req.is_peek = w->IsPeekBrowser(browser);
+  req.tab_id = req.is_peek ? "" : w->TabIdForBrowser(browser);
+  req.profile_dir = prof;
+  req.request_context = ctx;
+  req.origin = orig;
+  req.top_origin = top_orig;
+  req.requested_mask = requested_permissions;
+  req.managed_types = std::move(managed);
+  req.labels = std::move(labels);
+  req.can_allow_once = false;
+  req.can_remember = true;
+  req.prompt_cb = callback;
+  w->pending_permissions.push_back(std::move(req));
+  w->SyncPermissionOverlay();
+  return true;
+}
+
+void OnPageDismissPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                                   uint64_t prompt_id,
+                                   cef_permission_request_result_t) {
+  auto w = FindExactOwnerWindow(browser, true);
+  if (!w) return;
+  w->DismissPromptByCefId(prompt_id);
+}
+
+bool OnPageBeforeUnload(CefRefPtr<CefBrowser> browser, CefRefPtr<CefJSDialogCallback> callback) {
+  auto w = FindExactOwnerWindow(browser, true);
+  if (w && !w->alive && callback) {
+    callback->Continue(true, "");
+    return true;
+  }
+  return false;
 }
 
 void OnPageTitle(CefRefPtr<CefBrowser> browser, const std::string& title) {
@@ -3803,13 +4839,74 @@ bool OnPageHelperMessage(CefRefPtr<CefBrowser> browser,
   return true;
 }
 
-bool OnGlobalShortcut(CefRefPtr<CefBrowser> browser, int key, uint32_t mods, bool execute) {
+bool OnGlobalShortcut(CefRefPtr<CefBrowser> browser,
+                      int key,
+                      uint32_t mods,
+                      bool execute,
+                      bool focus_on_editable_field) {
   auto w = WindowForBrowser(browser);
-  return w && w->HandleShortcut(browser, key, mods, execute);
+  return w && w->HandleShortcut(browser, key, mods, execute, focus_on_editable_field);
+}
+
+bool OnChromeCommandAction(CefRefPtr<CefBrowser> browser, int command_id) {
+  auto w = FindExactOwnerWindow(browser, false);
+  const int close_tab = cef_id_for_command_id_name("IDC_CLOSE_TAB");
+  const int close_window = cef_id_for_command_id_name("IDC_CLOSE_WINDOW");
+  const int exit_cmd = cef_id_for_command_id_name("IDC_EXIT");
+
+  if (!w) {
+    // Unowned popup window: close/hide that popup itself, never a Qi main tab.
+    if (command_id == close_tab || command_id == close_window) {
+      if (browser) {
+        if (auto bv = CefBrowserView::GetForBrowser(browser); bv && bv->GetWindow()) {
+          bv->GetWindow()->Close();
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  if (command_id == close_tab) { CloseTabForBrowser(browser); return true; }
+  if (command_id == close_window) { w->RequestUserClose(); return true; }
+  if (command_id == exit_cmd) { return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_NEW_TAB")) { w->ExecuteAction("new-tab"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_NEW_WINDOW")) { w->ExecuteAction("new-window"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_NEW_INCOGNITO_WINDOW")) { w->ExecuteAction("private-window"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_RESTORE_TAB")) { w->ExecuteAction("reopen-tab"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_DUPLICATE_TAB")) { w->ExecuteAction("duplicate-tab"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_SHOW_HISTORY")) { w->ExecuteAction("open-history"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_SHOW_DOWNLOADS")) { w->ExecuteAction("open-downloads"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_SHOW_BOOKMARK_MANAGER")) { w->ExecuteAction("open-bookmarks"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_BOOKMARK_THIS_TAB")) { w->ExecuteAction("toggle-favorite"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_OPTIONS")) { w->ExecuteAction("open-settings"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_FIND")) { w->ExecuteAction("find-in-page"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_FIND_NEXT")) { w->ExecuteAction("find-next"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_FIND_PREVIOUS")) { w->ExecuteAction("find-prev"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_FULLSCREEN")) { w->ExecuteAction("fullscreen"); return true; }
+  if (command_id == cef_id_for_command_id_name("IDC_FOCUS_LOCATION") ||
+      command_id == cef_id_for_command_id_name("IDC_FOCUS_SEARCH") ||
+      command_id == cef_id_for_command_id_name("IDC_SEARCH")) {
+    w->ExecuteAction("focus-address");
+    return true;
+  }
+  if (command_id == cef_id_for_command_id_name("IDC_SELECT_NEXT_TAB") ||
+      command_id == cef_id_for_command_id_name("IDC_CYCLE_TO_NEXT_TAB")) {
+    w->ExecuteAction("next-tab");
+    return true;
+  }
+  if (command_id == cef_id_for_command_id_name("IDC_SELECT_PREVIOUS_TAB") ||
+      command_id == cef_id_for_command_id_name("IDC_CYCLE_TO_PREV_TAB")) {
+    w->ExecuteAction("prev-tab");
+    return true;
+  }
+  // Leave IDC_BACK, IDC_FORWARD, IDC_RELOAD*, IDC_PRINT, IDC_VIEW_SOURCE,
+  // IDC_SAVE_PAGE, IDC_DEV_TOOLS, editing, and extension commands untouched.
+  return false;
 }
 
 void CloseTabForBrowser(CefRefPtr<CefBrowser> browser) {
-  auto w = WindowForBrowser(browser);
+  auto w = FindExactOwnerWindow(browser, false);
   if (!w || !w->alive) return;
   if (!w->ClaimTabClose()) return;
   std::string id = w->TabIdForBrowser(browser);
@@ -3821,7 +4918,7 @@ void CloseTabForBrowser(CefRefPtr<CefBrowser> browser) {
 }
 
 void CloseOwningWindow(CefRefPtr<CefBrowser> browser) {
-  auto w = WindowForBrowser(browser);
+  auto w = FindExactOwnerWindow(browser, false);
   if (!w || !w->alive || !w->window) return;
   w->RequestUserClose();
 }

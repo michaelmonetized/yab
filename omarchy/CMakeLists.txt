@@ -44,6 +44,8 @@ set(QI_CORE_SRCS
   core/profiles.cc
   core/safety.cc
   core/qi_features.cc
+  core/permissions.cc
+  core/shortcuts.cc
   core/workspace.cc
   core/chrome_data.cc
   core/blocker.cc
@@ -116,6 +118,8 @@ add_executable(qi-tests
   core/mini_json.cc
   core/acp.cc
   core/qi_features.cc
+  core/permissions.cc
+  core/shortcuts.cc
   core/blocker.cc
   core/net_preview_parse.cc
   core/theme_parse.cc

@@ -299,3 +299,57 @@ h2 {
 }
 .keys-table tr:last-child td { border-bottom: none; }
 .keys-table td:last-child { text-align: right; }
+
+.perm-site-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+.perm-site-row:last-child { border-bottom: none; }
+.perm-site-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.perm-site-origin {
+  font-size: 13px;
+  font-family: var(--font-mono);
+  color: var(--fg-bright);
+  word-break: break-all;
+}
+.perm-site-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.perm-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.perm-cell-label {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.perm-cell .ctrl-select {
+  min-width: 0;
+  width: 100%;
+  height: 29px;
+}
+.perm-add-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 16px;
+  flex-wrap: wrap;
+}
+.perm-add-row .ctrl-input {
+  flex: 1;
+  min-width: 200px;
+}
+.perm-add-row .ctrl-select {
+  min-width: 125px;
+}

@@ -6,6 +6,7 @@ import { mountLibrary } from "../library/library";
 import { mountNewtab } from "../newtab/newtab";
 import { mountPalette } from "../palette/palette";
 import { mountPeek } from "../peek/peek";
+import { CLICK_GUARD_MS, mountPermission } from "../permission/permission";
 import { mountProfiles } from "../profiles/profiles";
 import { mountSettings } from "../settings/settings";
 import { mountSidebar } from "../sidebar/sidebar";
@@ -562,9 +563,31 @@ describe("All 9 privileged qi:// WebUI pages — XSS, scheme, CSS & robustness r
     }
   });
 
-  test("7. settings.ts: rejects dangerous search templates, clamps numbers, sanitizes theme swatches", async () => {
+  test("7. settings.ts: rejects dangerous search templates, clamps numbers, sanitizes theme swatches & privacy tab", async () => {
     const h = createTestHarness("settings");
-    h.setInvokeHandler((method) => (method === "app.bootstrap" ? makeBaseBoot() : null));
+    const mockPerms = {
+      profile: `Default ${XSS}`,
+      private: false,
+      snapshot: false,
+      wayland: true,
+      defaults: { camera: "ask", microphone: "ask", notifications: "ask", screen_share: "ask" },
+      sites: [
+        {
+          origin: `https://meet.google.com`,
+          camera: "allow",
+          microphone: "allow",
+          notifications: "ask",
+          screen_share: "ask",
+        },
+      ],
+    };
+    h.setInvokeHandler((method) => {
+      if (method === "app.bootstrap") return makeBaseBoot();
+      if (method === "permissions.list" || method === "permissions.setSite" || method === "permissions.setDefault") {
+        return mockPerms;
+      }
+      return null;
+    });
 
     const unmount = mountSettings();
     try {
@@ -599,6 +622,16 @@ describe("All 9 privileged qi:// WebUI pages — XSS, scheme, CSS & robustness r
       h.doc.querySelectorAll(".nav-btn").find((b) => b.dataset.sec === "extensions")!.dispatchEvent({ type: "click" });
       h.doc.querySelectorAll(".nav-btn").find((b) => b.dataset.sec === "blocking")!.dispatchEvent({ type: "click" });
       assertDomHardened(h);
+
+      // Privacy & Security tab loads permissions, escapes XSS, and handles add site RPC
+      h.doc.querySelectorAll(".nav-btn").find((b) => b.dataset.sec === "privacy")!.dispatchEvent({ type: "click" });
+      await flushMicrotasks();
+      assertDomHardened(h);
+      const addOrigin = h.doc.getElementById("perm-add-origin")! as any;
+      addOrigin.value = "https://webcamtests.com";
+      h.doc.getElementById("perm-add-btn")!.dispatchEvent({ type: "click" });
+      await flushMicrotasks();
+      expect(h.invokes.some((c) => c.method === "permissions.setSite" && c.params?.origin === "https://webcamtests.com")).toBe(true);
     } finally {
       unmount();
       h.cleanup();
@@ -639,6 +672,50 @@ describe("All 9 privileged qi:// WebUI pages — XSS, scheme, CSS & robustness r
       h.emit("result", { active: 2.9, count: 7.4 });
       expect(h.doc.getElementById("count")!.textContent).toBe("2/7");
       assertDomHardened(h);
+    } finally {
+      unmount();
+      h.cleanup();
+    }
+  });
+
+  test("10. permission.ts: escapes XSS, pulls permission.current on mount, enforces 500ms clickjacking guard", async () => {
+    const h = createTestHarness("permission");
+    let fakeNow = 1000;
+    const promptPayload = {
+      open: true,
+      reqId: 42,
+      origin: `https://meet.google.com/${XSS}`,
+      topOrigin: `https://host.example/${XSS}`,
+      isMedia: true,
+      canAllowOnce: true,
+      canRemember: true,
+      labels: [`Camera ${XSS}`, "Microphone"],
+    };
+    h.setInvokeHandler((method) => {
+      if (method === "permission.current") return promptPayload;
+      return null;
+    });
+
+    const unmount = mountPermission(() => fakeNow);
+    try {
+      await flushMicrotasks();
+      assertDomHardened(h);
+      expect(h.doc.querySelector(".perm-origin")!.textContent).toBe(promptPayload.origin);
+
+      // Early click within CLICK_GUARD_MS is ignored
+      fakeNow += CLICK_GUARD_MS - 10;
+      h.doc.getElementById("perm-allow")!.dispatchEvent({ type: "click" });
+      await flushMicrotasks();
+      expect(h.invokes.some((c) => c.method === "permission.respond")).toBe(false);
+
+      // After CLICK_GUARD_MS, click succeeds
+      fakeNow += 20;
+      h.doc.getElementById("perm-allow")!.dispatchEvent({ type: "click" });
+      await flushMicrotasks();
+      expect(h.invokes.find((c) => c.method === "permission.respond")?.params).toEqual({
+        reqId: 42,
+        decision: "allow",
+      });
     } finally {
       unmount();
       h.cleanup();

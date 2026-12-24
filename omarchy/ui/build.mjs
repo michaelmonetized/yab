@@ -51,6 +51,7 @@ const pages = [
   "library",
   "settings",
   "profiles",
+  "permission",
 ];
 
 // Copy shared tokens CSS
