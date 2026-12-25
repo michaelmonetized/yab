@@ -4,16 +4,20 @@
 // quit from a crash.
 #include "workspace.h"
 
+#include "config.h"
 #include "mini_json.h"
+#include "paths.h"
+#include "profile_compat.h"
 #include "theme.h"
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <csignal>
 #include <ctime>
 #include <filesystem>
-#include <fstream>
+#include <limits>
 #include <list>
 #include <set>
 #include <sstream>
@@ -25,18 +29,15 @@ namespace {
 
 int64_t NowSec() { return static_cast<int64_t>(std::time(nullptr)); }
 
-std::string ReadAllText(const std::string& path) {
-  std::ifstream in(path);
-  if (!in) return "";
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
-
 double JsonNum(const JsonValue& obj, const char* key, double fallback) {
   const JsonValue* v = obj.Find(key);
-  if (!v || !v->IsNumber()) return fallback;
+  if (!v || !v->IsNumber() || !std::isfinite(v->num_val)) return fallback;
   return v->num_val;
+}
+
+double SafeSplitRatio(double r) {
+  if (!std::isfinite(r)) return 0.5;
+  return std::clamp(r, 0.2, 0.8);
 }
 
 const char* JBool(bool v) { return v ? "true" : "false"; }
@@ -78,23 +79,10 @@ std::string FirstUtf8Char(const std::string& s, const char* fallback = "P") {
 }
 
 bool WriteAtomic(const std::string& path, const std::string& body) {
-  std::error_code ec;
-  fs::create_directories(fs::path(path).parent_path(), ec);
-  const std::string tmp = path + "." + std::to_string(static_cast<long long>(::getpid())) + ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::trunc);
-    if (!out) return false;
-    out << body;
-    if (!body.empty() && body.back() != '\n') out << '\n';
-    out.flush();
-    if (!out) return false;
+  if (!body.empty() && body.back() != '\n') {
+    return WriteFileAtomicPrivate(path, body + "\n");
   }
-  fs::rename(tmp, path, ec);
-  if (ec) {
-    std::error_code rem_ec;
-    fs::remove(tmp, rem_ec);
-  }
-  return !ec;
+  return WriteFileAtomicPrivate(path, body);
 }
 
 void AppendTabJson(std::ostringstream& o, const TabModel& t, bool include_runtime = false) {
@@ -116,10 +104,16 @@ TabModel ParseTab(const JsonValue& d) {
   t.id = d.GetString("id");
   t.space_id = d.GetString("space_id");
   t.folder_id = d.GetString("folder_id");
-  t.url = d.GetString("url");
-  t.pinned_url = d.GetString("pinned_url");
+  std::string raw_url = d.GetString("url");
+  std::string norm_url;
+  t.url = NormalizeTabUrl(raw_url, &norm_url) ? norm_url : "qi://ui/newtab.html";
+  std::string raw_pinned = d.GetString("pinned_url");
+  std::string norm_pinned;
+  if (!raw_pinned.empty() && NormalizeTabUrl(raw_pinned, &norm_pinned)) {
+    t.pinned_url = std::move(norm_pinned);
+  }
   t.title = d.GetString("title");
-  t.favicon = d.GetString("favicon");
+  t.favicon = SanitizeFaviconUrl(d.GetString("favicon"));
   t.pinned = d.GetBool("pinned");
   t.muted = d.GetBool("muted");
   t.loading = false;
@@ -128,18 +122,23 @@ TabModel ParseTab(const JsonValue& d) {
   t.sleeping = true;
   t.media_video = false;
   t.media_audio = false;
-  t.blocked_count = static_cast<int>(d.GetInt("blocked_count"));
+  int64_t bc = std::clamp<int64_t>(d.GetInt("blocked_count"), 0,
+                                   static_cast<int64_t>(std::numeric_limits<int>::max()));
+  t.blocked_count = static_cast<int>(bc);
   t.last_active = d.GetInt("last_active");
   if (t.last_active <= 0) t.last_active = NowSec();
-  if (t.url.empty()) t.url = "qi://ui/newtab.html";
   if (t.pinned && t.pinned_url.empty()) t.pinned_url = t.url;
   if (t.title.empty()) t.title = t.url;
   return t;
 }
 
 void QiCrashSignal(int sig) {
+  static volatile sig_atomic_t in_sig = 0;
+  const int code = 128 + (sig > 0 ? sig : 1);
+  if (in_sig) _exit(code);
+  in_sig = 1;
   Workspace::SaveKeepingSession();
-  _exit(128 + (sig > 0 ? sig : 1));
+  _exit(code);
 }
 
 }  // namespace
@@ -295,20 +294,27 @@ struct Workspace::Store {
         if (s.name.empty()) s.name = "Personal";
         if (s.icon.empty()) s.icon = s.name.substr(0, 1);
         if (s.color_key.empty()) s.color_key = "accent";
-        if (s.profile_dir.empty()) s.profile_dir = "Default";
+        if (s.profile_dir.empty() || !ValidateProfileFolderName(s.profile_dir)) {
+          s.profile_dir = "Default";
+        }
         spaces.push_back(std::move(s));
       }
     }
     if (const JsonValue* flist = root.Find("favorites"); flist && flist->IsArray()) {
       for (const auto& item : flist->arr_val) {
         if (!item.IsObject()) continue;
+        std::string norm_url;
+        if (!NormalizeWebUrl(item.GetString("url"), &norm_url, /*allow_userinfo=*/false)) {
+          continue;
+        }
         FavoriteItem f;
         f.id = item.GetString("id");
-        f.url = item.GetString("url");
+        f.url = std::move(norm_url);
         f.title = item.GetString("title");
-        f.favicon = item.GetString("favicon");
+        if (f.title.empty()) f.title = f.url;
+        f.favicon = SanitizeFaviconUrl(item.GetString("favicon"));
         if (f.id.empty()) f.id = NextId("fav");
-        if (!f.url.empty()) favorites.push_back(std::move(f));
+        favorites.push_back(std::move(f));
       }
     }
     if (const JsonValue* flist = root.Find("folders"); flist && flist->IsArray()) {
@@ -328,25 +334,33 @@ struct Workspace::Store {
     if (const JsonValue* alist = root.Find("archive"); alist && alist->IsArray()) {
       for (const auto& item : alist->arr_val) {
         if (!item.IsObject()) continue;
+        std::string norm_url;
+        if (!NormalizeTabUrl(item.GetString("url"), &norm_url) ||
+            IsSafeInternalQiUrl(norm_url) || IsSafeAboutUrl(norm_url)) {
+          continue;
+        }
         ArchivedTab a;
         a.id = item.GetString("id");
-        a.url = item.GetString("url");
+        a.url = std::move(norm_url);
         a.title = item.GetString("title");
+        if (a.title.empty()) a.title = a.url;
         a.space_id = item.GetString("space_id");
         a.space_name = item.GetString("space_name");
         a.archived_at = item.GetInt("archived_at");
         if (a.id.empty()) a.id = NextId("arc");
-        if (!a.url.empty()) archive.push_back(std::move(a));
+        archive.push_back(std::move(a));
       }
     }
     if (const JsonValue* clist = root.Find("closed_stack"); clist && clist->IsArray()) {
       for (const auto& item : clist->arr_val) {
         if (!item.IsObject()) continue;
+        std::string norm_url;
+        if (!NormalizeTabUrl(item.GetString("url"), &norm_url)) continue;
         ClosedTab c;
-        c.url = item.GetString("url");
+        c.url = std::move(norm_url);
         c.title = item.GetString("title");
         c.space_id = item.GetString("space_id");
-        if (!c.url.empty()) closed_stack.push_back(std::move(c));
+        closed_stack.push_back(std::move(c));
       }
       if (closed_stack.size() > 30) closed_stack.erase(closed_stack.begin(), closed_stack.end() - 30);
     }
@@ -446,16 +460,22 @@ struct Workspace::Store {
       for (const auto& t : w.tabs)
         if (t.id == w.split_tab_id) split_ok = true;
       if (!split_ok || w.split_tab_id == w.active_tab_id) w.split_tab_id.clear();
-      w.split_ratio = std::clamp(w.split_ratio, 0.2, 0.8);
+      w.split_ratio = SafeSplitRatio(w.split_ratio);
     }
   }
 
   void Read(const std::string& profile) {
-    file_existed = fs::exists(path);
-    const bool marker = fs::exists(state_dir + "/clean-exit");
-    crash_recovery = file_existed && !marker;
-    const std::string raw = ReadAllText(path);
-    if (!raw.empty()) {
+    std::string raw;
+    bool existed = false;
+    bool read_ok = ReadRegularFileNoFollow(path, &raw, &existed);
+    file_existed = read_ok && existed;
+
+    std::string marker_raw;
+    bool marker = false;
+    bool marker_ok = ReadRegularFileNoFollow(state_dir + "/clean-exit", &marker_raw, &marker, 64);
+    crash_recovery = file_existed && !(marker_ok && marker);
+
+    if (read_ok && !raw.empty()) {
       JsonValue root;
       std::string err;
       if (ParseJson(raw, &root, &err) && root.IsObject()) Ingest(root);
@@ -480,7 +500,7 @@ struct Workspace::Store {
     o << "\"active_space_id\":\"" << JsonEscape(first ? first->active_space_id : "") << "\",";
     o << "\"active_tab_id\":\"" << JsonEscape(first ? first->active_tab_id : "") << "\",";
     o << "\"split_tab_id\":\"" << JsonEscape(first ? first->split_tab_id : "") << "\",";
-    o << "\"split_ratio\":" << (first ? first->split_ratio : 0.5) << ",";
+    o << "\"split_ratio\":" << (first ? SafeSplitRatio(first->split_ratio) : 0.5) << ",";
 
     o << "\"windows\":[";
     bool first_w = true;
@@ -490,7 +510,7 @@ struct Workspace::Store {
       o << "{\"id\":\"" << JsonEscape(w.id) << "\",\"active_space_id\":\""
         << JsonEscape(w.active_space_id) << "\",\"active_tab_id\":\"" << JsonEscape(w.active_tab_id)
         << "\",\"split_tab_id\":\"" << JsonEscape(w.split_tab_id)
-        << "\",\"split_ratio\":" << w.split_ratio << ",\"tab_ids\":[";
+        << "\",\"split_ratio\":" << SafeSplitRatio(w.split_ratio) << ",\"tab_ids\":[";
       for (size_t i = 0; i < w.tabs.size(); ++i) {
         if (i) o << ",";
         o << "\"" << JsonEscape(w.tabs[i].id) << "\"";
@@ -565,9 +585,12 @@ struct Workspace::Store {
   void Write() {
     if (path.empty() || detached) return;
     Store disk;
-    const std::string raw = ReadAllText(path);
+    std::string raw;
+    bool existed = false;
+    // Fail closed if the target or parent is a symlink, FIFO, oversized, or unreadable.
+    if (!ReadRegularFileNoFollow(path, &raw, &existed)) return;
     bool have_disk = false;
-    if (!raw.empty()) {
+    if (existed && !raw.empty()) {
       JsonValue root;
       std::string err;
       if (ParseJson(raw, &root, &err) && root.IsObject()) {
@@ -575,6 +598,10 @@ struct Workspace::Store {
         have_disk = true;
         if (disk.seq > seq) seq = disk.seq;
       }
+    }
+    if (ephemeral_windows && existed && !have_disk) {
+      // Do not overwrite an unreadable/corrupt workspace.json with empty snapshot windows.
+      return;
     }
 
     std::list<WindowState> merged;
@@ -615,9 +642,8 @@ struct Workspace::Store {
                                    closed_stack, out_clean, seq))) {
       // If a root's very first run is a snapshot, also create clean-exit so the
       // next live launch does not trigger a false crash-recovery notification.
-      if (ephemeral_windows && !have_disk && !state_dir.empty()) {
-        std::ofstream out(state_dir + "/clean-exit", std::ios::trunc);
-        out << "1\n";
+      if (ephemeral_windows && !existed && !state_dir.empty()) {
+        WriteFileAtomicPrivate(state_dir + "/clean-exit", "1\n");
       }
     }
   }
@@ -705,9 +731,7 @@ void Workspace::MarkCleanExit() {
   g->clean_exit = true;
   g->Write();
   if (g->state_dir.empty()) return;
-  std::ofstream out(g->state_dir + "/clean-exit", std::ios::trunc);
-  out << "1\n";
-  out.flush();
+  WriteFileAtomicPrivate(g->state_dir + "/clean-exit", "1\n");
 }
 
 void Workspace::SaveKeepingSession() {
@@ -770,8 +794,10 @@ std::string Workspace::NextId(const std::string& prefix) {
 }
 
 void Workspace::PushClosedTab(const std::string& url, const std::string& title, const std::string& space_id) {
-  if (!store_ || url.empty()) return;
-  store_->closed_stack.push_back(ClosedTab{url, title, space_id});
+  if (!store_) return;
+  std::string norm_url;
+  if (!NormalizeTabUrl(url, &norm_url)) return;
+  store_->closed_stack.push_back(ClosedTab{std::move(norm_url), title, space_id});
   if (store_->closed_stack.size() > 30) store_->closed_stack.erase(store_->closed_stack.begin());
 }
 
@@ -920,7 +946,9 @@ SpaceItem& Workspace::CreateSpace(const std::string& name,
   s.name = name.empty() ? "Space" : name;
   s.icon = icon.empty() ? s.name.substr(0, 1) : icon;
   s.color_key = color_key.empty() ? "blue" : color_key;
-  s.profile_dir = profile_dir.empty() ? ActiveProfileDir() : profile_dir;
+  s.profile_dir =
+      (!profile_dir.empty() && ValidateProfileFolderName(profile_dir)) ? profile_dir
+                                                                       : ActiveProfileDir();
   store_->spaces.push_back(std::move(s));
   if (auto* w = Mine(); w && w->active_space_id.empty()) w->active_space_id = store_->spaces.back().id;
   Save();
@@ -937,7 +965,7 @@ bool Workspace::UpdateSpace(const std::string& id,
   if (!name.empty()) s->name = name;
   if (!icon.empty()) s->icon = icon;
   if (!color_key.empty()) s->color_key = color_key;
-  if (!profile_dir.empty()) s->profile_dir = profile_dir;
+  if (!profile_dir.empty() && ValidateProfileFolderName(profile_dir)) s->profile_dir = profile_dir;
   Save();
   return true;
 }
@@ -1026,7 +1054,12 @@ TabModel& Workspace::AddTab(const std::string& space_id,
   t.id = store_->NextId("tab");
   t.space_id = FindSpace(space_id) ? space_id : w->active_space_id;
   t.folder_id = folder_id;
-  t.url = url.empty() ? "qi://ui/newtab.html" : url;
+  std::string norm_url;
+  if (!url.empty() && NormalizeTabUrl(url, &norm_url)) {
+    t.url = std::move(norm_url);
+  } else {
+    t.url = "qi://ui/newtab.html";
+  }
   t.pinned = pinned || !folder_id.empty();
   if (t.pinned) t.pinned_url = t.url;
   t.title = title.empty() ? (t.url == "qi://ui/newtab.html" ? "New Tab" : t.url) : title;
@@ -1042,12 +1075,13 @@ bool Workspace::RemoveTab(const std::string& id, bool archive_if_today) {
   if (!w || !store_) return false;
   auto it = std::find_if(w->tabs.begin(), w->tabs.end(), [&](const TabModel& t) { return t.id == id; });
   if (it == w->tabs.end()) return false;
-  if (archive_if_today && !it->pinned && it->url.rfind("qi://", 0) != 0 &&
-      it->url.rfind("about:", 0) != 0 && it->url.rfind("data:", 0) != 0) {
+  std::string norm_url;
+  if (archive_if_today && !it->pinned && NormalizeTabUrl(it->url, &norm_url) &&
+      !IsSafeInternalQiUrl(norm_url) && !IsSafeAboutUrl(norm_url)) {
     ArchivedTab a;
     a.id = store_->NextId("arc");
-    a.url = it->url;
-    a.title = it->title.empty() ? it->url : it->title;
+    a.url = std::move(norm_url);
+    a.title = it->title.empty() ? a.url : it->title;
     a.space_id = it->space_id;
     if (auto* sp = FindSpace(it->space_id)) a.space_name = sp->name;
     a.archived_at = NowSec();
@@ -1083,7 +1117,7 @@ void Workspace::SetSplitTab(const std::string& id) {
 void Workspace::SetSplitRatio(double ratio) {
   auto* w = Mine();
   if (!w) return;
-  w->split_ratio = std::clamp(ratio, 0.2, 0.8);
+  w->split_ratio = SafeSplitRatio(ratio);
   Save();
 }
 
@@ -1153,14 +1187,20 @@ int Workspace::SweepAutoArchive(int hours) {
 }
 
 TabModel* Workspace::RestoreArchived(const std::string& archive_id) {
-  if (!store_) return nullptr;
+  if (!store_ || !Mine()) return nullptr;
   auto it = std::find_if(store_->archive.begin(), store_->archive.end(),
                          [&](const ArchivedTab& a) { return a.id == archive_id; });
   if (it == store_->archive.end()) return nullptr;
   ArchivedTab item = *it;
   store_->archive.erase(it);
+  std::string norm_url;
+  if (!NormalizeTabUrl(item.url, &norm_url)) {
+    Save();
+    return nullptr;
+  }
   const std::string sp = FindSpace(item.space_id) ? item.space_id : ActiveSpaceId();
-  TabModel& created = AddTab(sp, item.url, item.title, false, "");
+  TabModel& created = AddTab(sp, norm_url, item.title, false, "");
+  if (created.id.empty()) return nullptr;
   Save();
   return &created;
 }
@@ -1175,19 +1215,24 @@ FavoriteItem& Workspace::AddFavorite(const std::string& url,
                                      const std::string& title,
                                      const std::string& favicon) {
   if (!store_) return DummyFavorite();
+  std::string norm_url;
+  if (!NormalizeWebUrl(url, &norm_url, /*allow_userinfo=*/false)) {
+    return DummyFavorite();
+  }
+  std::string safe_fav = SanitizeFaviconUrl(favicon);
   for (auto& existing : store_->favorites) {
-    if (existing.url == url) {
+    if (existing.url == norm_url) {
       if (!title.empty()) existing.title = title;
-      if (!favicon.empty()) existing.favicon = favicon;
+      if (!safe_fav.empty()) existing.favicon = safe_fav;
       Save();
       return existing;
     }
   }
   FavoriteItem f;
   f.id = store_->NextId("fav");
-  f.url = url;
-  f.title = title.empty() ? url : title;
-  f.favicon = favicon;
+  f.url = norm_url;
+  f.title = title.empty() ? norm_url : title;
+  f.favicon = std::move(safe_fav);
   store_->favorites.push_back(std::move(f));
   Save();
   return store_->favorites.back();
@@ -1216,6 +1261,30 @@ bool Workspace::ReorderFavorite(const std::string& id, int new_index) {
   return true;
 }
 
+bool Workspace::ResolveFavoriteOpenUrl(const std::string& raw_url,
+                                       std::string* normalized_url,
+                                       std::string* existing_tab_id) const {
+  if (normalized_url) normalized_url->clear();
+  if (existing_tab_id) existing_tab_id->clear();
+  std::string norm;
+  if (!NormalizeWebUrl(raw_url, &norm, /*allow_userinfo=*/false)) return false;
+  if (normalized_url) *normalized_url = norm;
+  const std::string active_space = ActiveSpaceId();
+  for (const auto& t : Tabs()) {
+    if (t.space_id != active_space) continue;
+    if (t.url == norm) {
+      if (existing_tab_id) *existing_tab_id = t.id;
+      return true;
+    }
+    std::string tnorm;
+    if (NormalizeWebUrl(t.url, &tnorm, /*allow_userinfo=*/false) && tnorm == norm) {
+      if (existing_tab_id) *existing_tab_id = t.id;
+      return true;
+    }
+  }
+  return true;
+}
+
 std::string Workspace::ToJson() const {
   const auto* w = Mine();
   std::ostringstream o;
@@ -1224,7 +1293,7 @@ std::string Workspace::ToJson() const {
   o << "\"active_space_id\":\"" << JsonEscape(w ? w->active_space_id : "") << "\",";
   o << "\"active_tab_id\":\"" << JsonEscape(w ? w->active_tab_id : "") << "\",";
   o << "\"split_tab_id\":\"" << JsonEscape(w ? w->split_tab_id : "") << "\",";
-  o << "\"split_ratio\":" << (w ? w->split_ratio : 0.5) << ",";
+  o << "\"split_ratio\":" << (w ? SafeSplitRatio(w->split_ratio) : 0.5) << ",";
   o << "\"spaces\":[";
   const auto& spaces = Spaces();
   for (size_t i = 0; i < spaces.size(); ++i) {

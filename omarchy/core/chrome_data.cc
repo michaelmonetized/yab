@@ -1,14 +1,17 @@
 // Safe read-only Chrome profile readers: History, Bookmarks, Favicons, Extensions.
 #include "chrome_data.h"
+#include "config.h"
+#include "paths.h"
+#include "profile_compat.h"
 #include "qi.h"
 #include "theme.h"
 
 #include <sqlite3.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -23,11 +26,62 @@ namespace qi {
 namespace {
 
 std::string ReadFileStr(const std::string& path) {
-  std::ifstream in(path);
-  if (!in) return "";
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
+  std::string out;
+  bool existed = false;
+  if (!ReadRegularFileNoFollow(path, &out, &existed) || !existed) return "";
+  return out;
+}
+
+bool IsRegularNonSymlink(const std::string& path) {
+  struct stat st {};
+  return ::lstat(path.c_str(), &st) == 0 && !S_ISLNK(st.st_mode) && S_ISREG(st.st_mode);
+}
+
+bool IsSymlinkPath(const std::string& path) {
+  struct stat st {};
+  return ::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
+}
+
+bool IsSafeRasterIconExtension(const std::string& path) {
+  auto dot = path.find_last_of('.');
+  if (dot == std::string::npos) return false;
+  std::string ext = path.substr(dot);
+  for (char& c : ext) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" ||
+         ext == ".ico" || ext == ".bmp";
+}
+
+bool IsPathInsideDir(const std::string& base_dir, const std::string& candidate, std::string* canon_out) {
+  std::error_code ec1, ec2;
+  fs::path base_c = fs::canonical(fs::path(base_dir), ec1);
+  fs::path cand_c = fs::canonical(fs::path(candidate), ec2);
+  if (ec1 || ec2 || base_c.empty() || cand_c.empty()) return false;
+  std::string bs = base_c.string();
+  std::string cs = cand_c.string();
+  if (!bs.empty() && bs.back() != '/') bs.push_back('/');
+  if (cs.rfind(bs, 0) != 0) return false;
+  if (canon_out) *canon_out = std::move(cs);
+  return true;
+}
+
+std::string ResolveSafeExtensionIcon(const std::string& ext_dir, const std::string& raw_rel) {
+  std::string rel = raw_rel;
+  while (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
+  if (rel.empty() || rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos) {
+    return "";
+  }
+  for (unsigned char c : rel) {
+    if (c < 0x20 || c == 0x7f) return "";
+  }
+  std::string full = ext_dir + "/" + rel;
+  std::string canon;
+  if (!IsPathInsideDir(ext_dir, full, &canon)) return "";
+  std::error_code ec;
+  if (!fs::is_regular_file(fs::path(canon), ec) || ec) return "";
+  if (!IsSafeRasterIconExtension(canon)) return "";
+  return canon;
 }
 
 std::string Lower(std::string s) {
@@ -52,22 +106,25 @@ struct SqliteCopyCache {
 
 bool RefreshSqliteCopy(SqliteCopyCache& cache, const std::string& src, const std::string& name) {
   std::error_code ec;
-  if (!fs::exists(src, ec)) return false;
+  if (!IsRegularNonSymlink(src)) return false;
   auto mt = fs::last_write_time(src, ec);
   if (ec) return false;
-  if (cache.ready && cache.src == src && cache.mtime == mt && fs::exists(cache.copy_path, ec)) {
+  if (cache.ready && cache.src == src && cache.mtime == mt && IsRegularNonSymlink(cache.copy_path)) {
     return true;
   }
   MakeDirs(StateDir());
   std::string dest = StateDir() + "/" + name;
+  if (IsSymlinkPath(dest) || IsSymlinkPath(dest + "-wal") || IsSymlinkPath(dest + "-shm")) {
+    return false;
+  }
   fs::copy_file(src, dest, fs::copy_options::overwrite_existing, ec);
   if (ec) return false;
   fs::remove(dest + "-wal", ec);
   fs::remove(dest + "-shm", ec);
-  if (fs::exists(src + "-wal", ec)) {
+  if (IsRegularNonSymlink(src + "-wal")) {
     fs::copy_file(src + "-wal", dest + "-wal", fs::copy_options::overwrite_existing, ec);
   }
-  if (fs::exists(src + "-shm", ec)) {
+  if (IsRegularNonSymlink(src + "-shm")) {
     fs::copy_file(src + "-shm", dest + "-shm", fs::copy_options::overwrite_existing, ec);
   }
   cache.src = src;
@@ -82,8 +139,9 @@ SqliteCopyCache g_fav_cache;
 
 void ReadBookmarkNodes(CefRefPtr<CefListValue> list,
                        const std::string& folder_name,
-                       std::vector<BookmarkEntry>* out) {
-  if (!list || !out) return;
+                       std::vector<BookmarkEntry>* out,
+                       int depth = 0) {
+  if (!list || !out || depth > 64) return;
   for (size_t i = 0; i < list->GetSize(); ++i) {
     auto d = list->GetDictionary(i);
     if (!d) continue;
@@ -94,16 +152,23 @@ void ReadBookmarkNodes(CefRefPtr<CefListValue> list,
     std::string type = d->GetString("type");
     if (type == "folder") {
       e.is_folder = true;
-      ReadBookmarkNodes(d->GetList("children"), e.title, &e.children);
+      ReadBookmarkNodes(d->GetList("children"), e.title, &e.children, depth + 1);
       out->push_back(std::move(e));
     } else if (type == "url") {
-      e.url = d->GetString("url");
-      if (!e.url.empty()) out->push_back(std::move(e));
+      std::string norm_url;
+      if (NormalizeWebUrl(d->GetString("url").ToString(), &norm_url, /*allow_userinfo=*/true)) {
+        e.url = std::move(norm_url);
+        out->push_back(std::move(e));
+      }
     }
   }
 }
 
-void SerializeBookmarks(const std::vector<BookmarkEntry>& list, std::ostringstream& o) {
+void SerializeBookmarks(const std::vector<BookmarkEntry>& list, std::ostringstream& o, int depth = 0) {
+  if (depth > 64) {
+    o << "[]";
+    return;
+  }
   o << "[";
   for (size_t i = 0; i < list.size(); ++i) {
     if (i) o << ",";
@@ -114,7 +179,7 @@ void SerializeBookmarks(const std::vector<BookmarkEntry>& list, std::ostringstre
       << "\",\"folder\":\"" << JsonEscape(b.folder)
       << "\",\"is_folder\":" << (b.is_folder ? "true" : "false")
       << ",\"children\":";
-    SerializeBookmarks(b.children, o);
+    SerializeBookmarks(b.children, o, depth + 1);
     o << "}";
   }
   o << "]";
@@ -154,16 +219,13 @@ std::string BestIconFromDict(CefRefPtr<CefDictionaryValue> icons, const std::str
   std::string best_path;
   for (auto& k : keys) {
     int sz = std::atoi(k.ToString().c_str());
-    std::string rel = icons->GetString(k);
-    if (rel.empty()) continue;
-    if (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
-    std::string full = ext_dir + "/" + rel;
-    if (!Exists(full)) continue;
+    std::string full = ResolveSafeExtensionIcon(ext_dir, icons->GetString(k).ToString());
+    if (full.empty()) continue;
     // Prefer 32-64px, otherwise largest available
     int score = (sz >= 32 && sz <= 64) ? (1000 + sz) : sz;
     if (score > best_size) {
       best_size = score;
-      best_path = full;
+      best_path = std::move(full);
     }
   }
   return best_path;
@@ -200,9 +262,8 @@ bool ParseExtensionDir(const std::string& ext_dir,
         if (act->GetType("default_icon") == VTYPE_DICTIONARY) {
           out->icon_path = BestIconFromDict(act->GetDictionary("default_icon"), ext_dir);
         } else if (act->GetType("default_icon") == VTYPE_STRING) {
-          std::string rel = act->GetString("default_icon");
-          if (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
-          if (Exists(ext_dir + "/" + rel)) out->icon_path = ext_dir + "/" + rel;
+          std::string safe = ResolveSafeExtensionIcon(ext_dir, act->GetString("default_icon").ToString());
+          if (!safe.empty()) out->icon_path = std::move(safe);
         }
       }
     }
@@ -216,7 +277,7 @@ std::vector<HistoryEntry> QueryChromeHistory(const std::string& profile_dir,
                                              const std::string& query,
                                              int limit) {
   std::vector<HistoryEntry> rows;
-  if (ActiveDataDir().empty() || profile_dir.empty()) return rows;
+  if (ActiveDataDir().empty() || !ValidateProfileFolderName(profile_dir)) return rows;
   std::string src = ActiveDataDir() + "/" + profile_dir + "/History";
 
   std::lock_guard<std::mutex> lock(g_hist_cache.mu);
@@ -231,10 +292,10 @@ std::vector<HistoryEntry> QueryChromeHistory(const std::string& profile_dir,
   sqlite3_stmt* stmt = nullptr;
   const char* sql = query.empty()
                         ? "SELECT url, title, visit_count, last_visit_time FROM urls "
-                          "WHERE hidden = 0 AND url NOT LIKE 'qi://%' AND url NOT LIKE 'chrome-extension://%' "
+                          "WHERE hidden = 0 AND (url LIKE 'http://%' OR url LIKE 'https://%') "
                           "ORDER BY last_visit_time DESC LIMIT ?1"
                         : "SELECT url, title, visit_count, last_visit_time FROM urls "
-                          "WHERE hidden = 0 AND url NOT LIKE 'qi://%' AND url NOT LIKE 'chrome-extension://%' "
+                          "WHERE hidden = 0 AND (url LIKE 'http://%' OR url LIKE 'https://%') "
                           "AND (url LIKE ?1 OR title LIKE ?1) "
                           "ORDER BY visit_count DESC, last_visit_time DESC LIMIT ?2";
   if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
@@ -249,9 +310,11 @@ std::vector<HistoryEntry> QueryChromeHistory(const std::string& profile_dir,
       const char* u = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
       const char* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
       if (!u || !*u) continue;
+      std::string norm_url;
+      if (!NormalizeWebUrl(u, &norm_url, /*allow_userinfo=*/true)) continue;
       HistoryEntry e;
-      e.url = u;
-      e.title = (t && *t) ? t : u;
+      e.url = std::move(norm_url);
+      e.title = (t && *t) ? t : e.url;
       e.visit_count = sqlite3_column_int(stmt, 2);
       e.last_visit = ChromeTimeToUnix(sqlite3_column_int64(stmt, 3));
       rows.push_back(std::move(e));
@@ -264,7 +327,7 @@ std::vector<HistoryEntry> QueryChromeHistory(const std::string& profile_dir,
 
 std::vector<BookmarkEntry> ReadChromeBookmarks(const std::string& profile_dir) {
   std::vector<BookmarkEntry> out;
-  if (ActiveDataDir().empty() || profile_dir.empty()) return out;
+  if (ActiveDataDir().empty() || !ValidateProfileFolderName(profile_dir)) return out;
   std::string text = ReadFileStr(ActiveDataDir() + "/" + profile_dir + "/Bookmarks");
   if (text.empty()) return out;
   auto parsed = CefParseJSON(text, JSON_PARSER_RFC);
@@ -298,7 +361,12 @@ bool ReadChromeFaviconBytes(const std::string& profile_dir,
                             const std::string& page_url,
                             std::string* bytes_out,
                             std::string* mime_out) {
-  if (!bytes_out || !mime_out || ActiveDataDir().empty() || profile_dir.empty() || page_url.empty()) {
+  if (!bytes_out || !mime_out || ActiveDataDir().empty() ||
+      !ValidateProfileFolderName(profile_dir)) {
+    return false;
+  }
+  std::string norm_page;
+  if (!NormalizeWebUrl(page_url, &norm_page, /*allow_userinfo=*/true)) {
     return false;
   }
   std::string src = ActiveDataDir() + "/" + profile_dir + "/Favicons";
@@ -319,7 +387,7 @@ bool ReadChromeFaviconBytes(const std::string& profile_dir,
                             "WHERE im.page_url = ?1 ORDER BY fb.width DESC LIMIT 1"
                           : "SELECT fb.image_data FROM favicon_bitmaps fb "
                             "JOIN icon_mapping im ON fb.icon_id = im.icon_id "
-                            "WHERE im.page_url LIKE ?1 ORDER BY fb.width DESC LIMIT 1";
+                            "WHERE im.page_url LIKE ?1 ESCAPE '\\' ORDER BY fb.width DESC LIMIT 1";
     bool ok = false;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
       sqlite3_bind_text(stmt, 1, pattern.c_str(), -1, SQLITE_TRANSIENT);
@@ -341,13 +409,25 @@ bool ReadChromeFaviconBytes(const std::string& profile_dir,
     return ok;
   };
 
-  bool found = lookup(page_url, true);
+  bool found = lookup(norm_page, true);
   if (!found) {
-    auto scheme = page_url.find("://");
+    auto scheme = norm_page.find("://");
     if (scheme != std::string::npos) {
-      auto slash = page_url.find('/', scheme + 3);
-      std::string origin = slash == std::string::npos ? page_url : page_url.substr(0, slash);
-      found = lookup(origin + "/%", false);
+      auto auth_end = norm_page.find_first_of("/?#", scheme + 3);
+      std::string auth = (auth_end == std::string::npos)
+                             ? norm_page.substr(scheme + 3)
+                             : norm_page.substr(scheme + 3, auth_end - (scheme + 3));
+      // Strip any userinfo@ before LIKE origin lookup and escape SQL LIKE wildcards.
+      auto at = auth.rfind('@');
+      std::string hostport = (at == std::string::npos) ? auth : auth.substr(at + 1);
+      std::string origin = norm_page.substr(0, scheme + 3) + hostport;
+      std::string escaped;
+      escaped.reserve(origin.size() + 8);
+      for (char c : origin) {
+        if (c == '\\' || c == '%' || c == '_') escaped.push_back('\\');
+        escaped.push_back(c);
+      }
+      found = lookup(escaped + "/%", false);
     }
   }
   sqlite3_close(db);
@@ -356,7 +436,7 @@ bool ReadChromeFaviconBytes(const std::string& profile_dir,
 
 std::vector<InstalledExtension> ReadChromeExtensions(const std::string& profile_dir) {
   std::vector<InstalledExtension> out;
-  if (ActiveDataDir().empty() || profile_dir.empty()) return out;
+  if (ActiveDataDir().empty() || !ValidateProfileFolderName(profile_dir)) return out;
   std::string prof_path = ActiveDataDir() + "/" + profile_dir;
   std::string pref_text = ReadFileStr(prof_path + "/Preferences");
   auto parsed = pref_text.empty() ? nullptr : CefParseJSON(pref_text, JSON_PARSER_RFC);
@@ -395,9 +475,19 @@ std::vector<InstalledExtension> ReadChromeExtensions(const std::string& profile_
     std::string path = entry->GetString("path");
     if (path.empty()) continue;
     bool unpacked = (loc == 4);  // LOAD / COMMAND_LINE
-    std::string full_dir = (!path.empty() && path[0] == '/')
-                               ? path
-                               : (prof_path + "/Extensions/" + path);
+    std::string full_dir;
+    if (unpacked && path[0] == '/') {
+      std::error_code ec;
+      fs::path canon = fs::canonical(fs::path(path), ec);
+      full_dir = (!ec && !canon.empty()) ? canon.string() : path;
+    } else {
+      if (path[0] == '/' || path.find("..") != std::string::npos ||
+          path.find('\\') != std::string::npos) {
+        continue;
+      }
+      std::string ext_root = prof_path + "/Extensions";
+      if (!IsPathInsideDir(ext_root, ext_root + "/" + path, &full_dir)) continue;
+    }
     InstalledExtension ext;
     if (ParseExtensionDir(full_dir, id, enabled, pinned_set.count(id) > 0, unpacked, &ext)) {
       by_id[id] = std::move(ext);
@@ -412,8 +502,11 @@ std::vector<InstalledExtension> ReadChromeExtensions(const std::string& profile_
     }
     if (already) continue;
     InstalledExtension ext;
+    std::error_code ec;
+    fs::path canon_dir = fs::canonical(fs::path(dir), ec);
+    std::string resolved_dir = (!ec && !canon_dir.empty()) ? canon_dir.string() : dir;
     std::string fake_id = "unpacked-" + fs::path(dir).filename().string();
-    if (ParseExtensionDir(dir, fake_id, true, true, true, &ext)) {
+    if (ParseExtensionDir(resolved_dir, fake_id, true, true, true, &ext)) {
       by_id[fake_id] = std::move(ext);
     }
   }

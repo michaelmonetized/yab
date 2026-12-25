@@ -170,6 +170,12 @@ class Workspace {
                             const std::string& favicon = "");
   bool RemoveFavorite(const std::string& id);
   bool ReorderFavorite(const std::string& id, int new_index);
+  // Validates & normalizes a favorite URL for fav.open (http/https only) and
+  // looks up any matching tab in the active space. Fails closed (returns false)
+  // on disallowed schemes or malformed URLs.
+  bool ResolveFavoriteOpenUrl(const std::string& raw_url,
+                              std::string* normalized_url,
+                              std::string* existing_tab_id = nullptr) const;
 
   // Per-window snapshot for the sidebar. The on-disk file is the merged
   // multi-window document written by Save.

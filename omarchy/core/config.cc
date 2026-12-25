@@ -1,23 +1,60 @@
-// Comment-preserving TOML configuration for Qi (~/.config/qi/config.toml).
+// Comment-preserving TOML configuration for Qi (~/.config/qi/config.toml)
+// plus pure C++ URL-scheme, favicon, config, and tracked-path validators.
 #include "config.h"
 #include "blocker.h"
+#include "mini_json.h"
 #include "paths.h"
 #include "theme.h"
 
 #include <arpa/inet.h>
+#include <sys/stat.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
+#include <filesystem>
 #include <map>
+#include <set>
 #include <sstream>
 #include <vector>
 
+namespace fs = std::filesystem;
+
 namespace qi {
 namespace {
+
+constexpr const char* kDefaultSearchTemplate = "https://duckduckgo.com/?q={}";
+constexpr const char* kDefaultAgentEndpoint = "https://api.openai.com/v1";
+constexpr const char* kDefaultAgentApiKeyEnv = "QI_AGENT_API_KEY";
+constexpr size_t kMaxWebUrlBytes = 32768;
+constexpr size_t kMaxConfigUrlBytes = 2048;
+constexpr size_t kMaxImageDataUrlBytes = 512 * 1024;
+
+// Locale-independent ASCII character helpers (immune to LC_CTYPE changes).
+bool IsAsciiAlpha(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool IsAsciiDigit(unsigned char c) { return c >= '0' && c <= '9'; }
+
+bool IsAsciiAlnum(unsigned char c) { return IsAsciiAlpha(c) || IsAsciiDigit(c); }
+
+bool IsAsciiSpace(unsigned char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+char AsciiLowerChar(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return static_cast<char>(c - 'A' + 'a');
+  return static_cast<char>(c);
+}
+
+std::string Lower(std::string s) {
+  for (char& c : s) c = AsciiLowerChar(static_cast<unsigned char>(c));
+  return s;
+}
 
 bool HasControlChars(const std::string& s) {
   for (unsigned char c : s) {
@@ -28,21 +65,94 @@ bool HasControlChars(const std::string& s) {
 
 bool HasAnyWhitespace(const std::string& s) {
   for (unsigned char c : s) {
-    if (std::isspace(c)) return true;
+    if (IsAsciiSpace(c)) return true;
   }
   return false;
 }
 
-std::string Lower(std::string s) {
-  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return s;
+// Detects ASCII C0/DEL controls, UTF-8 C1 controls (U+0080..U+009F),
+// non-ASCII whitespace (NBSP, Ogham, U+2000..U+200A, U+2028..U+2029, U+202F,
+// U+205F, U+3000), soft hyphen (U+00AD), BOM (U+FEFF), and zero-width / bidi
+// format controls (U+200B..U+200F, U+202A..U+202E, U+2060..U+2069).
+bool HasControlOrInvisibleUnicode(const std::string& s) {
+  const size_t n = s.size();
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x20 || b0 == 0x7f) return true;
+    if (b0 == 0xC2 && i + 1 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      if ((b1 >= 0x80 && b1 <= 0x9F) || b1 == 0xA0 || b1 == 0xAD) return true;
+    } else if (b0 == 0xE1 && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if (b1 == 0x9A && b2 == 0x80) return true;  // U+1680
+    } else if (b0 == 0xE2 && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if (b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8F) || (b2 >= 0xA8 && b2 <= 0xAF))) {
+        return true;
+      }
+      if (b1 == 0x81 && (b2 == 0x9F || (b2 >= 0xA0 && b2 <= 0xA9))) {
+        return true;
+      }
+    } else if (b0 == 0xE3 && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if (b1 == 0x80 && b2 == 0x80) return true;  // U+3000
+    } else if (b0 == 0xEF && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if (b1 == 0xBB && b2 == 0xBF) return true;  // U+FEFF BOM
+    }
+  }
+  return false;
 }
 
 std::string Trim(std::string s) {
-  auto ok = [](unsigned char c) { return !std::isspace(c); };
+  auto ok = [](unsigned char c) { return !IsAsciiSpace(c); };
   s.erase(s.begin(), std::find_if(s.begin(), s.end(), ok));
   s.erase(std::find_if(s.rbegin(), s.rend(), ok).base(), s.end());
   return s;
+}
+
+std::string TrimAsciiSpaces(std::string s) {
+  size_t b = 0;
+  size_t e = s.size();
+  while (b < e && s[b] == ' ') ++b;
+  while (e > b && s[e - 1] == ' ') --e;
+  return s.substr(b, e - b);
+}
+
+bool HasRawTraversalMarkers(const std::string& raw) {
+  std::string lo = Lower(raw);
+  return lo.find("..") != std::string::npos || lo.find("%2e") != std::string::npos ||
+         lo.find('\\') != std::string::npos || lo.find("%5c") != std::string::npos ||
+         lo.find("%00") != std::string::npos || lo.find("%2f") != std::string::npos;
+}
+
+bool IsBlockedInternalHost(const std::string& lower_host) {
+  static const std::set<std::string> kBlocked = {
+      "crash",
+      "kill",
+      "hang",
+      "shorthang",
+      "gpucrash",
+      "gpuhang",
+      "gpuclean",
+      "crashdump",
+      "crashrust",
+      "badcastcrash",
+      "checkcrash",
+      "inducebrowsercrashforrealz",
+      "inducebrowserdcheckforrealz",
+      "memory-exhaust",
+      "memory-pressure-critical",
+      "memory-pressure-moderate",
+      "quit",
+      "restart",
+      "srcdoc",
+  };
+  return kBlocked.count(lower_host) > 0;
 }
 
 int HexDigit(char c) {
@@ -135,11 +245,11 @@ bool ParseBool(const std::string& s, bool fb) {
 
 int ParseInt(const std::string& s, int fb, int lo, int hi) {
   std::string v = Unquote(s);
-  if (v.empty()) return fb;
+  if (v.empty() || HasControlChars(v)) return fb;
   errno = 0;
   char* end = nullptr;
   long n = std::strtol(v.c_str(), &end, 10);
-  if (errno == ERANGE || end == v.c_str() || *end != '\0') return fb;
+  if (errno == ERANGE || end != v.c_str() + v.size()) return fb;
   return static_cast<int>(std::clamp<long>(n, static_cast<long>(lo), static_cast<long>(hi)));
 }
 
@@ -170,10 +280,10 @@ std::string QuoteToml(const std::string& s) {
 }
 
 bool IsValidSchemeName(const std::string& scheme) {
-  if (scheme.empty() || !std::isalpha(static_cast<unsigned char>(scheme[0]))) return false;
+  if (scheme.empty() || !IsAsciiAlpha(static_cast<unsigned char>(scheme[0]))) return false;
   for (size_t i = 1; i < scheme.size(); ++i) {
     unsigned char c = static_cast<unsigned char>(scheme[i]);
-    if (!std::isalnum(c) && c != '+' && c != '-' && c != '.') return false;
+    if (!IsAsciiAlnum(c) && c != '+' && c != '-' && c != '.') return false;
   }
   return true;
 }
@@ -183,7 +293,7 @@ bool IsValidPort(const std::string& port, bool allow_empty) {
   if (port.size() > 5) return false;
   unsigned int val = 0;
   for (unsigned char c : port) {
-    if (!std::isdigit(c)) return false;
+    if (!IsAsciiDigit(c)) return false;
     val = val * 10 + static_cast<unsigned int>(c - '0');
   }
   return val >= 1 && val <= 65535;
@@ -200,7 +310,7 @@ bool ParseStrictIpv4(const std::string& host, uint32_t* out_host_order) {
     if (seg.size() > 1 && seg[0] == '0') return false;
     unsigned int val = 0;
     for (unsigned char c : seg) {
-      if (!std::isdigit(c)) return false;
+      if (!IsAsciiDigit(c)) return false;
       val = val * 10 + static_cast<unsigned int>(c - '0');
     }
     if (val > 255) return false;
@@ -214,11 +324,23 @@ bool ParseStrictIpv4(const std::string& host, uint32_t* out_host_order) {
   return true;
 }
 
+bool LooksNumericOrHexLabel(const std::string& label) {
+  if (label.empty()) return false;
+  bool all_dec = std::all_of(label.begin(), label.end(),
+                             [](unsigned char c) { return IsAsciiDigit(c); });
+  if (all_dec) return true;
+  if (label.size() > 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X')) {
+    return std::all_of(label.begin() + 2, label.end(),
+                       [](unsigned char c) { return HexDigit(static_cast<char>(c)) >= 0; });
+  }
+  return false;
+}
+
 bool IsValidDomainLabel(const std::string& label) {
   if (label.empty() || label.size() > 63) return false;
   if (label.front() == '-' || label.back() == '-') return false;
   for (unsigned char c : label) {
-    if (!std::isalnum(c) && c != '-') return false;
+    if (!IsAsciiAlnum(c) && c != '-') return false;
   }
   return true;
 }
@@ -227,7 +349,7 @@ bool IsValidBareTld(const std::string& label) {
   if (label.size() >= 2) {
     bool all_alpha = true;
     for (unsigned char c : label) {
-      if (!std::isalpha(c)) {
+      if (!IsAsciiAlpha(c)) {
         all_alpha = false;
         break;
       }
@@ -255,7 +377,7 @@ bool ValidateAuthority(std::string auth,
                        bool allow_single_label,
                        bool* is_loopback) {
   if (is_loopback) *is_loopback = false;
-  if (auth.empty() || HasControlChars(auth) || HasAnyWhitespace(auth)) return false;
+  if (auth.empty() || HasControlOrInvisibleUnicode(auth) || HasAnyWhitespace(auth)) return false;
 
   auto at = auth.rfind('@');
   if (at != std::string::npos) {
@@ -303,6 +425,10 @@ bool ValidateAuthority(std::string auth,
     return true;
   }
 
+  // Reject non-canonical / hex / octal / shorthand IPv4 obfuscations (e.g. 0x7f000001, 127.1, 0177.0.0.1).
+  struct in_addr in4 {};
+  if (::inet_aton(host.c_str(), &in4) != 0) return false;
+
   std::vector<std::string> labels;
   size_t pos = 0;
   while (pos <= host.size()) {
@@ -322,108 +448,145 @@ bool ValidateAuthority(std::string auth,
 
   if (labels.size() == 1) {
     if (!allow_single_label) return false;
-    bool all_digits = std::all_of(labels[0].begin(), labels[0].end(),
-                                  [](unsigned char c) { return std::isdigit(c); });
-    return !all_digits;
+    return !LooksNumericOrHexLabel(labels[0]);
   }
 
   if (!allow_single_label) {
     return IsValidBareTld(labels.back());
   }
-  // Explicit http(s):// multi-label domain: reject all-numeric final label (non-IPv4 obfuscation).
-  bool final_digits = std::all_of(labels.back().begin(), labels.back().end(),
-                                  [](unsigned char c) { return std::isdigit(c); });
-  return !final_digits;
+  return !LooksNumericOrHexLabel(labels.back());
 }
 
 bool LooksLikeBareHostPort(const std::string& s, size_t colon) {
   if (colon + 1 >= s.size()) return false;
-  if (!std::isdigit(static_cast<unsigned char>(s[colon + 1]))) return false;
+  if (!IsAsciiDigit(static_cast<unsigned char>(s[colon + 1]))) return false;
   size_t auth_end = s.find_first_of("/?#\\");
   std::string auth = s.substr(0, auth_end);
   bool loopback = false;
   return ValidateAuthority(auth, false, false, &loopback);
 }
 
-bool IsValidInternalAuthority(const std::string& auth) {
-  if (auth.empty() || auth.find('@') != std::string::npos) return false;
-  for (unsigned char c : auth) {
-    if (!std::isalnum(c) && c != '.' && c != '-' && c != '_') return false;
+bool NormalizeInternalQiUrl(const std::string& raw, std::string* out) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.size() < 14 || s.size() > kMaxConfigUrlBytes || HasAnyWhitespace(s)) return false;
+  if (s.find('@') != std::string::npos || HasRawTraversalMarkers(s)) return false;
+  if (Lower(s.substr(0, 8)) != "qi://ui/") return false;
+
+  std::string rest = s.substr(8);
+  size_t end_page = rest.find_first_of("?#");
+  std::string page = rest.substr(0, end_page);
+  if (page.size() <= 5 || page.size() > 128) return false;
+  if (Lower(page.substr(page.size() - 5)) != ".html") return false;
+  for (size_t i = 0; i + 5 < page.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(page[i]);
+    if (!IsAsciiAlnum(c) && c != '_' && c != '-') return false;
   }
+  if (out) *out = "qi://ui/" + rest;
   return true;
 }
 
+bool NormalizeChromeUrl(const std::string& raw, std::string* out) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.size() <= 9 || s.size() > kMaxConfigUrlBytes || HasAnyWhitespace(s)) return false;
+  if (s.find('\\') != std::string::npos) return false;
+  if (Lower(s).find("%00") != std::string::npos) return false;
+  if (Lower(s.substr(0, 9)) != "chrome://") return false;
+
+  std::string rest = s.substr(9);
+  size_t host_end = rest.find_first_of("/?#");
+  std::string host = rest.substr(0, host_end);
+  if (host.empty() || host.size() > 64) return false;
+  if (!IsAsciiAlnum(static_cast<unsigned char>(host.front()))) return false;
+  if (host.back() == '.' || host.find("..") != std::string::npos) return false;
+  for (unsigned char c : host) {
+    if (!IsAsciiAlnum(c) && c != '.' && c != '-' && c != '_') return false;
+  }
+  if (IsBlockedInternalHost(Lower(host))) return false;
+  if (host_end != std::string::npos && rest[host_end] == '/') {
+    std::string tail = rest.substr(host_end);
+    size_t qh = tail.find_first_of("?#");
+    std::string path_part = tail.substr(0, qh);
+    if (HasRawTraversalMarkers(path_part)) return false;
+  }
+  if (out) *out = "chrome://" + rest;
+  return true;
+}
+
+bool NormalizeAboutUrl(const std::string& raw, std::string* out) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.size() <= 6 || s.size() > 128 || HasAnyWhitespace(s)) return false;
+  if (Lower(s.substr(0, 6)) != "about:") return false;
+
+  std::string token = s.substr(6);
+  if (token.empty() || token.size() > 64 || token.rfind("//", 0) == 0) return false;
+  if (token.back() == '.') return false;
+  for (unsigned char c : token) {
+    if (!IsAsciiAlnum(c) && c != '.' && c != '-' && c != '_') return false;
+  }
+  if (IsBlockedInternalHost(Lower(token))) return false;
+  if (out) *out = "about:" + token;
+  return true;
+}
+
+bool NormalizeLocalFileUrl(const std::string& raw, bool allow_spaces, std::string* out) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.size() <= 7 || s.size() > kMaxWebUrlBytes) return false;
+  if (s.find('\\') != std::string::npos) return false;
+  if (!allow_spaces && HasAnyWhitespace(s)) return false;
+  if (Lower(s.substr(0, 7)) != "file://") return false;
+
+  std::string rest = s.substr(7);
+  if (rest.empty()) return false;
+  if (rest[0] == '/') {
+    if (rest.size() >= 2 && (rest[1] == '/' || rest[1] == '\\')) return false;
+    if (out) *out = "file://" + rest;
+    return true;
+  }
+  if (rest.size() >= 10 && Lower(rest.substr(0, 9)) == "localhost" && rest[9] == '/') {
+    if (rest.size() >= 11 && (rest[10] == '/' || rest[10] == '\\')) return false;
+    if (out) *out = "file://localhost" + rest.substr(9);
+    return true;
+  }
+  return false;
+}
+
 bool TryNormalizeAllowedUrl(const std::string& s, bool allow_file_spaces, std::string* out_url) {
-  if (s.empty() || HasControlChars(s)) return false;
+  if (s.empty() || HasControlOrInvisibleUnicode(s)) return false;
+  if (s.find('\\') != std::string::npos) return false;
 
   // Inspect whether s begins with a scheme prefix before any authority/path delimiter.
-  size_t first_delim = s.find_first_of(":/?#\\");
+  size_t first_delim = s.find_first_of(":/?#");
   if (first_delim != std::string::npos && s[first_delim] == ':') {
     std::string prefix = s.substr(0, first_delim);
     if (IsValidSchemeName(prefix) && !LooksLikeBareHostPort(s, first_delim)) {
       std::string scheme = Lower(prefix);
-      std::string after_colon = s.substr(first_delim + 1);
-
       if (scheme == "http" || scheme == "https") {
-        if (HasAnyWhitespace(s)) return false;
-        if (after_colon.rfind("//", 0) != 0) return false;
-        std::string rest = after_colon.substr(2);
-        size_t auth_end = rest.find_first_of("/?#\\");
-        std::string auth = rest.substr(0, auth_end);
-        if (!ValidateAuthority(auth, true, true, nullptr)) return false;
-        if (out_url) *out_url = scheme + "://" + rest;
-        return true;
+        return NormalizeWebUrl(s, out_url, /*allow_userinfo=*/true);
       }
-
-      if (scheme == "chrome" || scheme == "qi") {
-        if (HasAnyWhitespace(s)) return false;
-        if (after_colon.rfind("//", 0) != 0) return false;
-        std::string rest = after_colon.substr(2);
-        size_t auth_end = rest.find_first_of("/?#\\");
-        std::string auth = rest.substr(0, auth_end);
-        if (!IsValidInternalAuthority(auth)) return false;
-        if (out_url) *out_url = scheme + "://" + rest;
-        return true;
+      if (scheme == "qi") {
+        return NormalizeInternalQiUrl(s, out_url);
       }
-
+      if (scheme == "chrome") {
+        return NormalizeChromeUrl(s, out_url);
+      }
       if (scheme == "about") {
-        if (HasAnyWhitespace(s)) return false;
-        if (after_colon.empty() || after_colon.rfind("//", 0) == 0) return false;
-        for (unsigned char c : after_colon) {
-          if (!std::isalnum(c) && c != '.' && c != '-' && c != '_') return false;
-        }
-        if (out_url) *out_url = "about:" + after_colon;
-        return true;
+        return NormalizeAboutUrl(s, out_url);
       }
-
       if (scheme == "file") {
-        if (!allow_file_spaces && HasAnyWhitespace(s)) return false;
-        if (after_colon.rfind("//", 0) != 0) return false;
-        std::string rest = after_colon.substr(2);
-        if (rest.empty()) return false;
-        if (rest[0] == '/') {
-          // Allow file:///... (reject file:////... and file:///\...).
-          if (rest.size() >= 2 && (rest[1] == '/' || rest[1] == '\\')) return false;
-          if (out_url) *out_url = "file://" + rest;
-          return true;
-        }
-        if (rest.size() >= 10 && Lower(rest.substr(0, 9)) == "localhost" && rest[9] == '/') {
-          // Reject file://localhost//... and file://localhost/\...
-          if (rest.size() >= 11 && (rest[10] == '/' || rest[10] == '\\')) return false;
-          if (out_url) *out_url = "file://localhost" + rest.substr(9);
-          return true;
-        }
-        return false;
+        return NormalizeLocalFileUrl(s, allow_file_spaces, out_url);
       }
-
-      // Default-deny all other schemes (javascript:, vbscript:, data:, blob:, smb:, etc.).
+      // Default-deny all other schemes (javascript:, vbscript:, data:, blob:, smb:, view-source:, etc.).
       return false;
     }
   }
 
   // Scheme-less bare host/IP/IPv6 input.
   if (HasAnyWhitespace(s)) return false;
-  size_t auth_end = s.find_first_of("/?#\\");
+  size_t auth_end = s.find_first_of("/?#");
   std::string auth = s.substr(0, auth_end);
   bool loopback = false;
   if (!ValidateAuthority(auth, false, false, &loopback)) return false;
@@ -431,10 +594,485 @@ bool TryNormalizeAllowedUrl(const std::string& s, bool allow_file_spaces, std::s
   return true;
 }
 
+bool IsSafeRasterDataMime(const std::string& lower_mime) {
+  return lower_mime == "image/png" || lower_mime == "image/jpeg" || lower_mime == "image/jpg" ||
+         lower_mime == "image/gif" || lower_mime == "image/webp" || lower_mime == "image/avif" ||
+         lower_mime == "image/bmp" || lower_mime == "image/x-icon" ||
+         lower_mime == "image/vnd.microsoft.icon";
+}
+
+bool IsValidBase64Payload(const std::string& payload) {
+  if (payload.empty()) return false;
+  if (payload.size() % 4 == 1) return false;
+  size_t pad_start = payload.find('=');
+  if (pad_start != std::string::npos) {
+    if (pad_start == 0) return false;
+    size_t pad_len = payload.size() - pad_start;
+    if (pad_len > 2) return false;
+    if (payload.size() % 4 != 0) return false;
+    for (size_t i = pad_start; i < payload.size(); ++i) {
+      if (payload[i] != '=') return false;
+    }
+  }
+  const size_t data_end = (pad_start == std::string::npos) ? payload.size() : pad_start;
+  for (size_t i = 0; i < data_end; ++i) {
+    unsigned char c = static_cast<unsigned char>(payload[i]);
+    if (!IsAsciiAlnum(c) && c != '+' && c != '/') return false;
+  }
+  return true;
+}
+
+bool ExtractFiniteInt64(const JsonValue& v, int64_t* out) {
+  if (!v.IsNumber() || !out) return false;
+  if (v.is_int) {
+    *out = v.int_val;
+    return true;
+  }
+  if (!std::isfinite(v.num_val)) return false;
+  if (v.num_val < -9223372036854775808.0 || v.num_val >= 9223372036854775808.0) return false;
+  if (std::floor(v.num_val) != v.num_val) return false;
+  *out = static_cast<int64_t>(v.num_val);
+  return true;
+}
+
+bool HasDotDotComponent(const std::string& path) {
+  size_t pos = 0;
+  while (pos < path.size()) {
+    size_t slash = path.find('/', pos);
+    size_t len = (slash == std::string::npos) ? (path.size() - pos) : (slash - pos);
+    if (len == 2 && path[pos] == '.' && path[pos + 1] == '.') return true;
+    if (slash == std::string::npos) break;
+    pos = slash + 1;
+  }
+  return false;
+}
+
+Config SanitizeConfig(Config cfg) {
+  std::string norm;
+  if (NormalizeSearchTemplateUrl(cfg.search, &norm)) {
+    cfg.search = std::move(norm);
+  } else {
+    cfg.search = kDefaultSearchTemplate;
+  }
+  if (!IsValidSidebarMode(cfg.sidebar_mode)) {
+    cfg.sidebar_mode = "full";
+  }
+  cfg.sidebar_width = std::clamp(cfg.sidebar_width, 190, 440);
+  cfg.archive_after_hours = std::clamp(cfg.archive_after_hours, 0, 720);
+  cfg.agent_max_page_chars = std::clamp(cfg.agent_max_page_chars, 1000, 100000);
+  if (!cfg.agent_endpoint.empty()) {
+    if (NormalizeAgentEndpointUrl(cfg.agent_endpoint, &norm)) {
+      cfg.agent_endpoint = std::move(norm);
+    } else {
+      cfg.agent_endpoint = kDefaultAgentEndpoint;
+    }
+  }
+  if (!cfg.agent_api_key_env.empty() && !IsValidEnvVarName(cfg.agent_api_key_env)) {
+    cfg.agent_api_key_env = kDefaultAgentApiKeyEnv;
+  }
+  return cfg;
+}
+
 Config g_config;
 bool g_config_loaded = false;
 
 }  // namespace
+
+void ResetConfigForTest() {
+  g_config = Config{};
+  g_config_loaded = false;
+}
+
+bool IsValidSidebarMode(const std::string& mode) {
+  return mode == "full" || mode == "icons" || mode == "hidden";
+}
+
+bool IsValidEnvVarName(const std::string& name) {
+  if (name.empty() || name.size() > 128) return false;
+  unsigned char first = static_cast<unsigned char>(name[0]);
+  if (!IsAsciiAlpha(first) && first != '_') return false;
+  for (size_t i = 1; i < name.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(name[i]);
+    if (!IsAsciiAlnum(c) && c != '_') return false;
+  }
+  return true;
+}
+
+bool NormalizeWebUrl(const std::string& raw, std::string* out, bool allow_userinfo) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.size() < 8 || s.size() > kMaxWebUrlBytes) return false;
+  if (HasAnyWhitespace(s) || s.find('\\') != std::string::npos) return false;
+
+  auto sep = s.find("://");
+  if (sep != 4 && sep != 5) return false;
+  std::string scheme = Lower(s.substr(0, sep));
+  if (scheme != "http" && scheme != "https") return false;
+
+  std::string rest = s.substr(sep + 3);
+  if (rest.empty()) return false;
+  size_t auth_end = rest.find_first_of("/?#");
+  std::string auth = rest.substr(0, auth_end);
+  if (!ValidateAuthority(auth, allow_userinfo, /*allow_single_label=*/true, nullptr)) {
+    return false;
+  }
+  if (out) *out = scheme + "://" + rest;
+  return true;
+}
+
+bool IsSafeWebUrl(const std::string& raw, bool allow_userinfo) {
+  return NormalizeWebUrl(raw, nullptr, allow_userinfo);
+}
+
+std::string SanitizeFaviconUrl(const std::string& raw) {
+  if (raw.empty() || raw.size() > kMaxImageDataUrlBytes) return "";
+  if (HasControlOrInvisibleUnicode(raw)) return "";
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.empty() || s.size() > kMaxImageDataUrlBytes || HasAnyWhitespace(s)) return "";
+
+  if (s.size() >= 5 && Lower(s.substr(0, 5)) == "data:") {
+    auto comma = s.find(',');
+    if (comma == std::string::npos || comma <= 5) return "";
+    std::string meta = Lower(s.substr(5, comma - 5));
+    const std::string b64_suffix = ";base64";
+    if (meta.size() <= b64_suffix.size() ||
+        meta.compare(meta.size() - b64_suffix.size(), b64_suffix.size(), b64_suffix) != 0) {
+      return "";
+    }
+    std::string mime = meta.substr(0, meta.size() - b64_suffix.size());
+    if (!IsSafeRasterDataMime(mime)) return "";
+    std::string payload = s.substr(comma + 1);
+    if (!IsValidBase64Payload(payload)) return "";
+    return "data:" + mime + ";base64," + payload;
+  }
+
+  std::string norm;
+  if (NormalizeWebUrl(s, &norm, /*allow_userinfo=*/false)) return norm;
+  return "";
+}
+
+bool NormalizeSearchTemplateUrl(const std::string& raw, std::string* out) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.size() < 9 || s.size() > kMaxConfigUrlBytes) return false;
+  if (HasAnyWhitespace(s) || s.find('\\') != std::string::npos) return false;
+
+  auto sep = s.find("://");
+  if (sep != 4 && sep != 5) return false;
+  std::string scheme = Lower(s.substr(0, sep));
+  if (scheme != "http" && scheme != "https") return false;
+
+  std::string after_scheme = s.substr(sep + 3);
+  size_t auth_end = after_scheme.find_first_of("/?#");
+  std::string authority = after_scheme.substr(0, auth_end);
+  std::string tail = (auth_end == std::string::npos) ? "" : after_scheme.substr(auth_end);
+
+  if (authority.empty()) return false;
+  if (authority.find('{') != std::string::npos || authority.find('}') != std::string::npos ||
+      authority.find('@') != std::string::npos) {
+    return false;
+  }
+  if (!ValidateAuthority(authority, /*allow_userinfo=*/false, /*allow_single_label=*/true,
+                         nullptr)) {
+    return false;
+  }
+
+  const bool has_placeholder = (tail.find("{}") != std::string::npos);
+  if (!has_placeholder) {
+    // Prefix mode: disallow fragments and require a query or trailing path/param delimiter
+    // so queries never concatenate directly onto the hostname or into a fragment.
+    if (tail.empty() || tail.find('#') != std::string::npos ||
+        (tail.find('?') == std::string::npos && tail.back() != '/' && tail.back() != '=')) {
+      return false;
+    }
+  }
+
+  if (out) *out = scheme + "://" + after_scheme;
+  return true;
+}
+
+bool IsSafeSearchTemplateUrl(const std::string& raw) {
+  return NormalizeSearchTemplateUrl(raw, nullptr);
+}
+
+bool NormalizeAgentEndpointUrl(const std::string& raw, std::string* out) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.empty() || s.size() > kMaxConfigUrlBytes) return false;
+  if (s.find('?') != std::string::npos || s.find('#') != std::string::npos) return false;
+  std::string norm;
+  if (!NormalizeWebUrl(s, &norm, /*allow_userinfo=*/false)) return false;
+  if (out) *out = std::move(norm);
+  return true;
+}
+
+bool IsSafeAgentEndpointUrl(const std::string& raw) {
+  return NormalizeAgentEndpointUrl(raw, nullptr);
+}
+
+std::string BuildAgentCompletionsUrl(const std::string& raw_endpoint) {
+  std::string endpoint;
+  if (!NormalizeAgentEndpointUrl(raw_endpoint, &endpoint)) return "";
+  auto sep = endpoint.find("://");
+  size_t first_slash = endpoint.find('/', sep + 3);
+  if (first_slash != std::string::npos) {
+    while (endpoint.size() > first_slash && endpoint.back() == '/') {
+      endpoint.pop_back();
+    }
+  }
+  const std::string suffix = "/chat/completions";
+  if (endpoint.size() >= suffix.size() &&
+      endpoint.compare(endpoint.size() - suffix.size(), suffix.size(), suffix) == 0) {
+    return endpoint;
+  }
+  return endpoint + suffix;
+}
+
+bool IsSafeInternalQiUrl(const std::string& raw) { return NormalizeInternalQiUrl(raw, nullptr); }
+
+bool IsSafeInternalQiPage(const std::string& raw, const std::string& page_filename) {
+  std::string norm;
+  if (!NormalizeInternalQiUrl(raw, &norm)) return false;
+  std::string rest = norm.substr(8);  // after "qi://ui/"
+  size_t end_page = rest.find_first_of("?#");
+  std::string page = rest.substr(0, end_page);
+  return Lower(page) == Lower(page_filename);
+}
+
+bool IsSafeChromeUrl(const std::string& raw) { return NormalizeChromeUrl(raw, nullptr); }
+
+bool IsSafeAboutUrl(const std::string& raw) { return NormalizeAboutUrl(raw, nullptr); }
+
+bool IsSafeLocalFileUrl(const std::string& raw, bool allow_spaces) {
+  return NormalizeLocalFileUrl(raw, allow_spaces, nullptr);
+}
+
+bool IsSafeChromeExtensionUrl(const std::string& raw) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.size() < 19 + 32 || s.size() > kMaxConfigUrlBytes) return false;
+  if (HasAnyWhitespace(s) || s.find('\\') != std::string::npos ||
+      s.find('@') != std::string::npos) {
+    return false;
+  }
+  if (Lower(s.substr(0, 19)) != "chrome-extension://") return false;
+  std::string rest = s.substr(19);
+  size_t host_end = rest.find_first_of("/?#");
+  std::string host = rest.substr(0, host_end);
+  if (host.size() != 32) return false;
+  for (unsigned char c : host) {
+    char lo = AsciiLowerChar(c);
+    if (lo < 'a' || lo > 'p') return false;
+  }
+  if (host_end != std::string::npos) {
+    std::string tail = rest.substr(host_end);
+    size_t qh = tail.find_first_of("?#");
+    std::string path_part = tail.substr(0, qh);
+    if (HasRawTraversalMarkers(path_part)) return false;
+  }
+  return true;
+}
+
+bool NormalizeTabUrl(const std::string& raw, std::string* out) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.empty() || s.size() > kMaxWebUrlBytes) return false;
+
+  if (s.size() >= 12 && Lower(s.substr(0, 12)) == "view-source:") {
+    if (HasAnyWhitespace(s) || s.find('\\') != std::string::npos) return false;
+    std::string inner;
+    if (!NormalizeWebUrl(s.substr(12), &inner, /*allow_userinfo=*/true)) return false;
+    if (out) *out = "view-source:" + inner;
+    return true;
+  }
+
+  if (NormalizeWebUrl(s, out, /*allow_userinfo=*/true)) return true;
+  if (NormalizeInternalQiUrl(s, out)) return true;
+  if (NormalizeChromeUrl(s, out)) return true;
+  if (NormalizeAboutUrl(s, out)) return true;
+  if (NormalizeLocalFileUrl(s, /*allow_spaces=*/true, out)) return true;
+  return false;
+}
+
+bool NormalizePopupUrl(const std::string& raw, std::string* out) {
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.empty() || Lower(s) == "about:blank") {
+    if (out) *out = "about:blank";
+    return true;
+  }
+  return NormalizeWebUrl(s, out, /*allow_userinfo=*/true);
+}
+
+bool ApplyConfigUpdateJson(const Config& base,
+                           const std::string& patch_json,
+                           Config* out,
+                           std::string* error,
+                           bool* acp_custom_changed) {
+  if (acp_custom_changed) *acp_custom_changed = false;
+  auto fail = [&](const std::string& msg) {
+    if (error) *error = msg;
+    return false;
+  };
+  if (!out) return fail("Invalid output config");
+  if (patch_json.empty()) return fail("Invalid config update JSON");
+
+  JsonValue root;
+  std::string parse_err;
+  if (!ParseJson(patch_json, &root, &parse_err) || !root.IsObject()) {
+    return fail("Invalid config update JSON");
+  }
+
+  if (root.Has("agent_api_key_command")) {
+    return fail("agent_api_key_command cannot be updated over IPC");
+  }
+
+  Config next = SanitizeConfig(base);
+  bool custom_changed = false;
+
+  auto get_bool = [&](const char* key, bool* dst) -> bool {
+    const JsonValue* v = root.Find(key);
+    if (!v) return true;
+    if (!v->IsBool()) return fail(std::string("Invalid boolean for ") + key);
+    *dst = v->bool_val;
+    return true;
+  };
+
+  auto get_clamped_int = [&](const char* key, int lo, int hi, int* dst) -> bool {
+    const JsonValue* v = root.Find(key);
+    if (!v) return true;
+    int64_t val = 0;
+    if (!ExtractFiniteInt64(*v, &val)) {
+      return fail(std::string("Invalid integer for ") + key);
+    }
+    *dst = static_cast<int>(
+        std::clamp<int64_t>(val, static_cast<int64_t>(lo), static_cast<int64_t>(hi)));
+    return true;
+  };
+
+  auto get_clean_string = [&](const char* key, std::string* dst, bool* touched = nullptr) -> bool {
+    const JsonValue* v = root.Find(key);
+    if (!v) return true;
+    if (!v->IsString() || HasControlChars(v->str_val)) {
+      return fail(std::string("Invalid string for ") + key);
+    }
+    *dst = v->str_val;
+    if (touched) *touched = true;
+    return true;
+  };
+
+  if (const JsonValue* v = root.Find("search")) {
+    if (!v->IsString()) return fail("Invalid search URL template");
+    std::string norm;
+    if (!NormalizeSearchTemplateUrl(v->str_val, &norm)) {
+      return fail("Invalid search URL template");
+    }
+    next.search = std::move(norm);
+  }
+
+  if (const JsonValue* v = root.Find("sidebar_mode")) {
+    if (!v->IsString() || !IsValidSidebarMode(v->str_val)) {
+      return fail("Invalid sidebar mode");
+    }
+    next.sidebar_mode = v->str_val;
+  }
+
+  if (const JsonValue* v = root.Find("agent_endpoint")) {
+    if (!v->IsString() || HasControlOrInvisibleUnicode(v->str_val)) {
+      return fail("Invalid agent endpoint URL");
+    }
+    std::string trimmed = TrimAsciiSpaces(v->str_val);
+    if (trimmed.empty()) {
+      next.agent_endpoint.clear();
+    } else {
+      std::string norm;
+      if (!NormalizeAgentEndpointUrl(trimmed, &norm)) {
+        return fail("Invalid agent endpoint URL");
+      }
+      next.agent_endpoint = std::move(norm);
+    }
+  }
+
+  if (const JsonValue* v = root.Find("agent_api_key_env")) {
+    if (!v->IsString() || HasControlChars(v->str_val)) {
+      return fail("Invalid agent API key env var");
+    }
+    std::string trimmed = TrimAsciiSpaces(v->str_val);
+    if (trimmed.empty()) {
+      next.agent_api_key_env.clear();
+    } else if (!IsValidEnvVarName(trimmed)) {
+      return fail("Invalid agent API key env var");
+    } else {
+      next.agent_api_key_env = std::move(trimmed);
+    }
+  }
+
+  if (!get_bool("sidebar_pinned", &next.sidebar_pinned)) return false;
+  if (!get_clamped_int("sidebar_width", 200, 420, &next.sidebar_width)) return false;
+  if (!get_bool("peek_enabled", &next.peek_enabled)) return false;
+  if (!get_bool("peek_external_from_pinned", &next.peek_external_from_pinned)) return false;
+  if (!get_bool("link_preview_cards", &next.link_preview_cards)) return false;
+  if (!get_clamped_int("archive_after_hours", 0, 720, &next.archive_after_hours)) return false;
+  if (!get_bool("blocker_enabled", &next.blocker_enabled)) return false;
+  if (!get_bool("show_sidebar_extensions", &next.show_sidebar_extensions)) return false;
+
+  if (!get_clean_string("agent_acp_harness", &next.agent_acp_harness)) return false;
+  if (!get_clean_string("agent_acp_model", &next.agent_acp_model)) return false;
+  if (!get_clean_string("agent_acp_effort", &next.agent_acp_effort)) return false;
+  if (!get_clean_string("agent_acp_custom_command", &next.agent_acp_custom_command,
+                        &custom_changed)) {
+    return false;
+  }
+  if (!get_clean_string("agent_acp_custom_args", &next.agent_acp_custom_args, &custom_changed)) {
+    return false;
+  }
+  if (!get_clean_string("agent_model", &next.agent_model)) return false;
+  if (!get_clamped_int("agent_max_page_chars", 1000, 100000, &next.agent_max_page_chars)) {
+    return false;
+  }
+
+  *out = std::move(next);
+  if (acp_custom_changed) *acp_custom_changed = custom_changed;
+  return true;
+}
+
+bool IsAllowedTrackedPath(const std::string& requested_path,
+                          const std::vector<std::string>& tracked_paths,
+                          std::string* matched_canonical_out) {
+  if (matched_canonical_out) matched_canonical_out->clear();
+  if (requested_path.empty() || requested_path[0] != '/' || HasControlChars(requested_path)) {
+    return false;
+  }
+  if (HasDotDotComponent(requested_path)) return false;
+
+  struct stat req_st {};
+  if (::lstat(requested_path.c_str(), &req_st) != 0 || S_ISLNK(req_st.st_mode) ||
+      !S_ISREG(req_st.st_mode)) {
+    return false;
+  }
+  std::error_code ec;
+  fs::path req_canon = fs::canonical(fs::path(requested_path), ec);
+  if (ec || req_canon.empty()) return false;
+  std::string req_canon_str = req_canon.string();
+
+  for (const auto& cand : tracked_paths) {
+    if (cand.empty() || cand[0] != '/' || HasControlChars(cand) || HasDotDotComponent(cand)) {
+      continue;
+    }
+    struct stat cand_st {};
+    if (::lstat(cand.c_str(), &cand_st) != 0 || S_ISLNK(cand_st.st_mode) ||
+        !S_ISREG(cand_st.st_mode)) {
+      continue;
+    }
+    std::error_code cec;
+    fs::path cand_canon = fs::canonical(fs::path(cand), cec);
+    if (!cec && cand_canon.string() == req_canon_str) {
+      if (matched_canonical_out) *matched_canonical_out = cand_canon.string();
+      return true;
+    }
+  }
+  return false;
+}
 
 std::string ConfigFilePath() {
   const char* xdg = std::getenv("XDG_CONFIG_HOME");
@@ -446,9 +1084,11 @@ std::string ConfigFilePath() {
 Config LoadConfig(const std::string& custom_path) {
   Config cfg;
   std::string path = custom_path.empty() ? ConfigFilePath() : custom_path;
-  std::ifstream in(path);
-  if (!in) return cfg;
+  std::string raw;
+  bool existed = false;
+  if (!ReadRegularFileNoFollow(path, &raw, &existed) || !existed) return cfg;
 
+  std::istringstream in(raw);
   std::string section;
   std::string line;
   while (std::getline(in, line)) {
@@ -466,12 +1106,13 @@ Config LoadConfig(const std::string& custom_path) {
 
     if (full == "search") {
       std::string u = Unquote(val);
-      if (!u.empty()) cfg.search = u;
+      std::string norm;
+      if (NormalizeSearchTemplateUrl(u, &norm)) cfg.search = std::move(norm);
     } else if (full == "sidebar_pinned" || full == "pin_sidebar") {
       cfg.sidebar_pinned = ParseBool(val, cfg.sidebar_pinned);
     } else if (full == "sidebar_mode" || full == "sidebar") {
       std::string m = Unquote(val);
-      if (m == "full" || m == "icons" || m == "hidden") cfg.sidebar_mode = m;
+      if (IsValidSidebarMode(m)) cfg.sidebar_mode = m;
     } else if (full == "sidebar_width") {
       cfg.sidebar_width = ParseInt(val, cfg.sidebar_width, 190, 440);
     } else if (full == "peek_enabled" || full == "peek") {
@@ -487,23 +1128,37 @@ Config LoadConfig(const std::string& custom_path) {
     } else if (full == "show_sidebar_extensions") {
       cfg.show_sidebar_extensions = ParseBool(val, cfg.show_sidebar_extensions);
     } else if (full == "agent.acp_harness") {
-      cfg.agent_acp_harness = Unquote(val);
+      std::string v = Unquote(val);
+      if (!HasControlChars(v)) cfg.agent_acp_harness = std::move(v);
     } else if (full == "agent.acp_model") {
-      cfg.agent_acp_model = Unquote(val);
+      std::string v = Unquote(val);
+      if (!HasControlChars(v)) cfg.agent_acp_model = std::move(v);
     } else if (full == "agent.acp_effort") {
-      cfg.agent_acp_effort = Unquote(val);
+      std::string v = Unquote(val);
+      if (!HasControlChars(v)) cfg.agent_acp_effort = std::move(v);
     } else if (full == "agent.acp_custom_command") {
-      cfg.agent_acp_custom_command = Unquote(val);
+      std::string v = Unquote(val);
+      if (!HasControlChars(v)) cfg.agent_acp_custom_command = std::move(v);
     } else if (full == "agent.acp_custom_args") {
       cfg.agent_acp_custom_args = Unquote(val);
     } else if (full == "agent.endpoint") {
       std::string u = Unquote(val);
-      if (!u.empty()) cfg.agent_endpoint = u;
+      if (u.empty()) {
+        cfg.agent_endpoint.clear();
+      } else {
+        std::string norm;
+        if (NormalizeAgentEndpointUrl(u, &norm)) cfg.agent_endpoint = std::move(norm);
+      }
     } else if (full == "agent.model") {
       std::string m = Unquote(val);
-      if (!m.empty()) cfg.agent_model = m;
+      if (!m.empty() && !HasControlChars(m)) cfg.agent_model = std::move(m);
     } else if (full == "agent.api_key_env") {
-      cfg.agent_api_key_env = Unquote(val);
+      std::string env_name = Unquote(val);
+      if (env_name.empty()) {
+        cfg.agent_api_key_env.clear();
+      } else if (IsValidEnvVarName(env_name)) {
+        cfg.agent_api_key_env = std::move(env_name);
+      }
     } else if (full == "agent.api_key_command") {
       cfg.agent_api_key_command = Unquote(val);
     } else if (full == "agent.max_page_chars") {
@@ -513,13 +1168,15 @@ Config LoadConfig(const std::string& custom_path) {
   return cfg;
 }
 
-bool SaveConfig(const Config& cfg, const std::string& custom_path) {
+bool SaveConfig(const Config& raw_cfg, const std::string& custom_path) {
   std::string path = custom_path.empty() ? ConfigFilePath() : custom_path;
 
   // Refuse symlinked target or parent BEFORE reading existing contents.
   std::string existing;
   bool existed = false;
   if (!ReadRegularFileNoFollow(path, &existing, &existed)) return false;
+
+  Config cfg = SanitizeConfig(raw_cfg);
 
   std::map<std::string, std::string> root_vals = {
       {"search", QuoteToml(cfg.search)},
@@ -537,6 +1194,8 @@ bool SaveConfig(const Config& cfg, const std::string& custom_path) {
       {"acp_harness", QuoteToml(cfg.agent_acp_harness)},
       {"acp_model", QuoteToml(cfg.agent_acp_model)},
       {"acp_effort", QuoteToml(cfg.agent_acp_effort)},
+      {"endpoint", QuoteToml(cfg.agent_endpoint)},
+      {"api_key_env", QuoteToml(cfg.agent_api_key_env)},
       {"max_page_chars", std::to_string(cfg.agent_max_page_chars)},
   };
   if (!cfg.agent_acp_custom_command.empty()) {
@@ -545,14 +1204,8 @@ bool SaveConfig(const Config& cfg, const std::string& custom_path) {
   if (!cfg.agent_acp_custom_args.empty()) {
     agent_vals["acp_custom_args"] = QuoteToml(cfg.agent_acp_custom_args);
   }
-  if (!cfg.agent_endpoint.empty()) {
-    agent_vals["endpoint"] = QuoteToml(cfg.agent_endpoint);
-  }
   if (!cfg.agent_model.empty()) {
     agent_vals["model"] = QuoteToml(cfg.agent_model);
-  }
-  if (!cfg.agent_api_key_env.empty()) {
-    agent_vals["api_key_env"] = QuoteToml(cfg.agent_api_key_env);
   }
   if (!cfg.agent_api_key_command.empty()) {
     agent_vals["api_key_command"] = QuoteToml(cfg.agent_api_key_command);
@@ -602,17 +1255,21 @@ bool SaveConfig(const Config& cfg, const std::string& custom_path) {
         if (eq != std::string::npos) {
           std::string key = Trim(t.substr(0, eq));
           if (section.empty() && root_vals.count(key)) {
-            lines.push_back(key + " = " + root_vals[key]);
-            wrote_root[key] = true;
+            if (!wrote_root[key]) {
+              lines.push_back(key + " = " + root_vals[key]);
+              wrote_root[key] = true;
+            }
             continue;
           }
           if (section == "agent" && agent_vals.count(key)) {
-            lines.push_back(key + " = " + agent_vals[key]);
-            wrote_agent[key] = true;
+            if (!wrote_agent[key]) {
+              lines.push_back(key + " = " + agent_vals[key]);
+              wrote_agent[key] = true;
+            }
             continue;
           }
           if (section == "agent" &&
-              (key == "acp_custom_command" || key == "acp_custom_args")) {
+              (key == "acp_custom_command" || key == "acp_custom_args" || key == "endpoint")) {
             continue;
           }
         }
@@ -644,9 +1301,9 @@ const Config& CurrentConfig() {
 }
 
 void UpdateConfig(const Config& cfg) {
-  g_config = cfg;
+  g_config = SanitizeConfig(cfg);
   g_config_loaded = true;
-  SaveConfig(cfg);
+  SaveConfig(g_config);
 }
 
 std::string Config::ToJson() const {
@@ -679,7 +1336,7 @@ std::string Config::ToJson() const {
 std::string UrlEncode(const std::string& s) {
   std::ostringstream out;
   for (unsigned char c : s) {
-    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+    if (IsAsciiAlnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
       out << static_cast<char>(c);
     } else if (c == ' ') {
       out << '+';
@@ -693,17 +1350,18 @@ std::string UrlEncode(const std::string& s) {
 }
 
 bool LooksLikeUrl(const std::string& input) {
-  std::string s = Trim(input);
-  if (s.empty() || HasControlChars(s) || HasAnyWhitespace(s)) return false;
+  if (HasControlOrInvisibleUnicode(input)) return false;
+  std::string s = TrimAsciiSpaces(input);
+  if (s.empty() || HasAnyWhitespace(s)) return false;
   return TryNormalizeAllowedUrl(s, false, nullptr);
 }
 
 std::string NormalizeInputToUrl(const std::string& raw, const Config& cfg) {
-  std::string s = Trim(raw);
-  if (s.empty()) return "qi://ui/newtab.html";
-
   auto make_search = [&](const std::string& q) {
-    std::string tmpl = cfg.search.empty() ? "https://duckduckgo.com/?q={}" : cfg.search;
+    std::string tmpl;
+    if (!NormalizeSearchTemplateUrl(cfg.search, &tmpl)) {
+      tmpl = kDefaultSearchTemplate;
+    }
     std::string enc = UrlEncode(q);
     auto at = tmpl.find("{}");
     if (at == std::string::npos) return tmpl + enc;
@@ -711,18 +1369,26 @@ std::string NormalizeInputToUrl(const std::string& raw, const Config& cfg) {
     return tmpl;
   };
 
-  if (HasControlChars(s)) {
-    for (char& c : s) {
+  if (HasControlChars(raw)) {
+    std::string cleaned = raw;
+    for (char& c : cleaned) {
       unsigned char uc = static_cast<unsigned char>(c);
       if (uc < 0x20 || uc == 0x7f) c = ' ';
     }
-    s = Trim(std::move(s));
-    if (s.empty()) return "qi://ui/newtab.html";
+    cleaned = TrimAsciiSpaces(cleaned);
+    if (cleaned.empty()) return "qi://ui/newtab.html";
+    return make_search(cleaned);
+  }
+
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.empty()) return "qi://ui/newtab.html";
+
+  if (HasControlOrInvisibleUnicode(s)) {
     return make_search(s);
   }
 
   if (s[0] == '/') {
-    if (s.size() >= 2 && (s[1] == '/' || s[1] == '\\')) {
+    if ((s.size() >= 2 && (s[1] == '/' || s[1] == '\\')) || s.find('\\') != std::string::npos) {
       return make_search(s);
     }
     return "file://" + s;
@@ -737,7 +1403,9 @@ std::string NormalizeInputToUrl(const std::string& raw, const Config& cfg) {
 
 std::string ResolveAgentApiKey(const Config& cfg) {
   std::vector<std::string> vars;
-  if (!cfg.agent_api_key_env.empty()) vars.push_back(cfg.agent_api_key_env);
+  if (!cfg.agent_api_key_env.empty() && IsValidEnvVarName(cfg.agent_api_key_env)) {
+    vars.push_back(cfg.agent_api_key_env);
+  }
   vars.push_back("QI_AGENT_API_KEY");
   vars.push_back("OMAWEB_AGENT_API_KEY");
   vars.push_back("OPENAI_API_KEY");
@@ -764,7 +1432,9 @@ std::string ResolveAgentApiKey(const Config& cfg) {
 }
 
 bool HasAgentApiKey(const Config& cfg) {
-  std::string host = Blocker::ExtractHost(cfg.agent_endpoint);
+  std::string ep;
+  if (!NormalizeAgentEndpointUrl(cfg.agent_endpoint, &ep)) return false;
+  std::string host = Blocker::ExtractHost(ep);
   if (host == "localhost" || host == "127.0.0.1" || host == "[::1]") {
     return true;  // local Ollama / llama.cpp needs no key
   }

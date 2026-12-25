@@ -15,7 +15,9 @@
 #include "theme.h"
 #include "workspace.h"
 
+#include <fcntl.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -71,10 +73,35 @@ void CopyToClipboard(const std::string& text) {
   pclose(p);
 }
 
-void OpenExternalPath(const std::string& path) {
-  std::string cmd = "xdg-open \"$QI_OPEN_PATH\" >/dev/null 2>&1 &";
-  setenv("QI_OPEN_PATH", path.c_str(), 1);
-  if (std::system(cmd.c_str()) != 0) {}
+bool OpenExternalPath(const std::string& path) {
+  if (path.empty() || path[0] != '/') return false;
+  for (unsigned char c : path) {
+    if (c < 0x20 || c == 0x7f) return false;
+  }
+  std::string cmd = "xdg-open";
+  std::string arg = path;
+  char* argv[] = {cmd.data(), arg.data(), nullptr};
+
+  std::vector<std::string> clean_env = BuildSpawnEnv(environ);
+  std::vector<char*> envp;
+  envp.reserve(clean_env.size() + 1);
+  for (auto& s : clean_env) envp.push_back(s.data());
+  envp.push_back(nullptr);
+
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) return false;
+  bool ok = true;
+  if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0 ||
+      posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+      posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0) {
+    ok = false;
+  }
+  pid_t pid = 0;
+  if (ok) {
+    ok = (posix_spawnp(&pid, "xdg-open", &actions, nullptr, argv, envp.data()) == 0);
+  }
+  posix_spawn_file_actions_destroy(&actions);
+  return ok;
 }
 
 std::string Lower(std::string s) {
@@ -245,17 +272,32 @@ class SizedBrowserViewDelegate : public CefBrowserViewDelegate {
   IMPLEMENT_REFCOUNTING(SizedBrowserViewDelegate);
 };
 
+bool IsChromeWebStoreUrl(const std::string& url) {
+  std::string norm;
+  if (!NormalizeWebUrl(url, &norm, true)) return false;
+  if (norm.rfind("https://", 0) != 0) return false;
+  return Blocker::ExtractHost(norm) == "chromewebstore.google.com";
+}
+
 bool NeedsChromeHost(const std::string& url) {
-  return url.rfind("chrome://extensions", 0) == 0 ||
-         url.rfind("chrome://settings", 0) == 0 ||
-         url.find("chromewebstore.google.com") != std::string::npos;
+  if (IsChromeWebStoreUrl(url)) return true;
+  if (!IsSafeChromeUrl(url)) return false;
+  std::string low = Lower(url);
+  auto match_host = [&](const char* host) {
+    std::string prefix = std::string("chrome://") + host;
+    if (low.rfind(prefix, 0) != 0) return false;
+    if (low.size() == prefix.size()) return true;
+    char next = low[prefix.size()];
+    return next == '/' || next == '?' || next == '#';
+  };
+  return match_host("extensions") || match_host("settings");
 }
 
 std::string FriendlyQiTitle(const std::string& url, const std::string& fallback) {
-  if (url.rfind("qi://ui/settings.html", 0) == 0) return "Settings";
-  if (url.rfind("qi://ui/profiles.html", 0) == 0) return "Chrome Profiles";
-  if (url.rfind("qi://ui/library.html", 0) == 0) return "Library";
-  if (url.rfind("qi://ui/newtab.html", 0) == 0) return "New Tab";
+  if (IsSafeInternalQiPage(url, "settings.html")) return "Settings";
+  if (IsSafeInternalQiPage(url, "profiles.html")) return "Chrome Profiles";
+  if (IsSafeInternalQiPage(url, "library.html")) return "Library";
+  if (IsSafeInternalQiPage(url, "newtab.html")) return "New Tab";
   return fallback;
 }
 
@@ -330,6 +372,7 @@ class QiWindow : public CefBaseRefCounted {
 
   // Live Alloy views keyed by tab_id
   std::map<std::string, CefRefPtr<CefBrowserView>> alloy_views;
+  std::set<std::string> ui_alloy_tabs;
   std::vector<std::pair<int, CefRefPtr<CefBrowserView>>> pending_closed_views;
   std::string focused_pane = "primary";  // "primary" or "split"
 
@@ -466,13 +509,14 @@ class QiWindow : public CefBaseRefCounted {
   bool ClaimTabClose();
   void HideInsteadOfDestroy(CefRefPtr<CefWindow> window);
   void RequestUserClose();
-  void NavigateTab(const std::string& tab_id, const std::string& url);
+  bool NavigateTab(const std::string& tab_id, const std::string& url);
+  bool NavigateTabToNormalizedUrl(const std::string& tab_id, const std::string& url);
   void ToggleSplit(const std::string& other_tab_id = "");
   void SelectSpace(const std::string& space_id);
 
   void OpenPalette(const std::string& mode);
   void ClosePalette();
-  void OpenPeek(const std::string& url);
+  bool OpenPeek(const std::string& url);
   void ClosePeek();
   void OpenFind();
   void CloseFind();
@@ -1005,22 +1049,33 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
   }
 
   // Decide initial tab URL
-  std::string start_url = initial_url;
+  std::string start_url;
+  if (!initial_url.empty()) {
+    if (!NormalizeTabUrl(initial_url, &start_url)) {
+      start_url = "qi://ui/newtab.html";
+    }
+  }
   if (ws.Tabs().empty()) {
-    auto& t = ws.AddTab(ws.ActiveSpaceId(),
-                        start_url.empty() ? "qi://ui/newtab.html" : start_url,
-                        start_url.empty() ? "New Tab" : start_url);
+    std::string u = start_url.empty() ? "qi://ui/newtab.html" : start_url;
+    auto& t = ws.AddTab(ws.ActiveSpaceId(), u, FriendlyQiTitle(u, u));
     ws.SetActiveTab(t.id);
   } else if (!start_url.empty() && start_url != "qi://ui/newtab.html") {
-    auto& t = ws.AddTab(ws.ActiveSpaceId(), start_url, start_url);
+    auto& t = ws.AddTab(ws.ActiveSpaceId(), start_url, FriendlyQiTitle(start_url, start_url));
     ws.SetActiveTab(t.id);
   } else if (ws.ActiveTabId().empty()) {
     ws.SetActiveTab(ws.Tabs().front().id);
   }
 
   auto* first_tab = ws.FindTab(ws.ActiveTabId());
-  if (!first_tab) first_tab = const_cast<TabModel*>(&ws.Tabs().front());
-  const bool first_needs_chrome = NeedsChromeHost(first_tab->url);
+  if (!first_tab && !ws.Tabs().empty()) {
+    first_tab = ws.FindTab(ws.Tabs().front().id);
+  }
+  if (!first_tab) {
+    auto& t = ws.AddTab(ws.ActiveSpaceId(), "qi://ui/newtab.html", "New Tab");
+    ws.SetActiveTab(t.id);
+    first_tab = ws.FindTab(t.id);
+  }
+  const bool first_needs_chrome = first_tab && NeedsChromeHost(first_tab->url);
   if (first_needs_chrome) {
     first_tab->sleeping = false;
     chrome_tab_id = first_tab->id;
@@ -1076,13 +1131,15 @@ void QiWindow::Build(CefRefPtr<CefWindow> created) {
   auto chrome_del_raw = new ChromeHostDelegate(this);
   chrome_del = chrome_del_raw;
   chrome_view_profile = initial_profile;
-  if (auto* sp = ws.FindSpace(first_tab->space_id); sp && !sp->profile_dir.empty()) {
-    chrome_view_profile = sp->profile_dir;
+  if (first_tab) {
+    if (auto* sp = ws.FindSpace(first_tab->space_id); sp && !sp->profile_dir.empty()) {
+      chrome_view_profile = sp->profile_dir;
+    }
   }
   if (chrome_view_profile.empty()) chrome_view_profile = StartupProfile();
   chrome_view = CefBrowserView::CreateBrowserView(
-      PageClient(), first_needs_chrome ? first_tab->url : "about:blank",
-      page_bs, nullptr, ContextForTab(*first_tab), chrome_del);
+      PageClient(), (first_needs_chrome && first_tab) ? first_tab->url : "about:blank",
+      page_bs, nullptr, first_tab ? ContextForTab(*first_tab) : ActiveContext(), chrome_del);
   primary_stack->AddChildView(chrome_view);
   primary_layout->SetFlexForView(chrome_view, 1);
 
@@ -1317,9 +1374,15 @@ CefRefPtr<CefBrowserView> QiWindow::EnsureViewForTab(TabModel& tab) {
     return it->second;
   }
 
+  std::string safe_url;
+  if (!NormalizeTabUrl(tab.url, &safe_url)) {
+    safe_url = "qi://ui/newtab.html";
+  }
+  tab.url = safe_url;
+
   CefBrowserSettings bs;
   bs.background_color = CurrentTheme().Argb("background", 0xFF1E1E2Eu);
-  bool is_qi_page = tab.url.rfind("qi://", 0) == 0;
+  bool is_qi_page = IsSafeInternalQiUrl(tab.url);
   auto view = CefBrowserView::CreateBrowserView(
       is_qi_page ? UiClient() : PageClient(),
       tab.url,
@@ -1328,6 +1391,8 @@ CefRefPtr<CefBrowserView> QiWindow::EnsureViewForTab(TabModel& tab) {
       ContextForTab(tab),
       new SizedBrowserViewDelegate());
   alloy_views[tab.id] = view;
+  if (is_qi_page) ui_alloy_tabs.insert(tab.id);
+  else ui_alloy_tabs.erase(tab.id);
   tab.sleeping = false;
   primary_stack->AddChildView(view);
   return view;
@@ -1431,7 +1496,7 @@ void QiWindow::BroadcastState() {
   auto notify_if_qi = [&](CefRefPtr<CefBrowserView> view) {
     if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) return;
     std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
-    if (u.rfind("qi://ui/", 0) == 0) SendUiEvent(view, "state", payload);
+    if (IsSafeInternalQiUrl(u)) SendUiEvent(view, "state", payload);
   };
   notify_if_qi(chrome_view);
   for (auto& [tid, view] : alloy_views) notify_if_qi(view);
@@ -1461,7 +1526,7 @@ void QiWindow::BroadcastTheme() {
   auto apply_page_or_qi = [&](CefRefPtr<CefBrowserView> view) {
     if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) return;
     std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
-    if (u.rfind("qi://ui/", 0) == 0) SendUiEvent(view, "theme", json);
+    if (IsSafeInternalQiUrl(u)) SendUiEvent(view, "theme", json);
     else PushPageConfig(view->GetBrowser());
   };
   apply_page_or_qi(chrome_view);
@@ -1476,7 +1541,7 @@ void QiWindow::BroadcastDownloads() {
   for (auto& [tid, view] : alloy_views) {
     if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) continue;
     std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
-    if (u.rfind("qi://", 0) == 0) SendUiEvent(view, "downloads", json);
+    if (IsSafeInternalQiUrl(u)) SendUiEvent(view, "downloads", json);
   }
 }
 
@@ -1486,7 +1551,7 @@ void QiWindow::BroadcastPermissions() {
   auto notify_if_settings = [&](CefRefPtr<CefBrowserView> view) {
     if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) return;
     std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
-    if (u.rfind("qi://ui/settings.html", 0) == 0) SendUiEvent(view, "permissions", json);
+    if (IsSafeInternalQiPage(u, "settings.html")) SendUiEvent(view, "permissions", json);
   };
   notify_if_settings(chrome_view);
   for (auto& [tid, view] : alloy_views) notify_if_settings(view);
@@ -1548,18 +1613,21 @@ std::string QiWindow::OpenTab(const std::string& raw_url,
                               bool pinned,
                               const std::string& folder_id,
                               const std::string& space_id) {
-  std::string url = raw_url.empty() ? "qi://ui/newtab.html" : raw_url;
+  std::string url;
+  if (raw_url.empty()) {
+    url = "qi://ui/newtab.html";
+  } else if (!NormalizeTabUrl(raw_url, &url)) {
+    return "";
+  }
   std::string sp = space_id.empty() ? ws.ActiveSpaceId() : space_id;
-  std::string title = (url == "qi://ui/newtab.html") ? "New Tab" : url;
-  if (url.rfind("qi://ui/settings.html", 0) == 0) title = "Settings";
-  else if (url.rfind("qi://ui/library.html", 0) == 0) title = "Library";
-  else if (url.rfind("qi://ui/profiles.html", 0) == 0) title = "Chrome Profiles";
+  std::string title = FriendlyQiTitle(url, url);
 
   // Chrome Web Store, chrome://extensions, and chrome://settings get the
   // Chrome-style view so native WebUI and extension controls work seamlessly!
   bool needs_chrome = NeedsChromeHost(url);
 
   TabModel& t = ws.AddTab(sp, url, title, pinned, folder_id);
+  if (t.id.empty()) return "";
   std::string tid = t.id;
 
   if (needs_chrome && chrome_view) {
@@ -1578,7 +1646,7 @@ std::string QiWindow::OpenTab(const std::string& raw_url,
     if (auto b = chrome_view->GetBrowser(); b && b->GetMainFrame()) {
       b->GetMainFrame()->LoadURL(url);
     }
-    if (url.find("chromewebstore.google.com") != std::string::npos) {
+    if (IsChromeWebStoreUrl(url)) {
       ext_bar_open = true;
     }
   } else {
@@ -1604,6 +1672,7 @@ std::string QiWindow::OpenTab(const std::string& raw_url,
 }
 
 void QiWindow::ReleaseAlloyView(const std::string& tab_id) {
+  ui_alloy_tabs.erase(tab_id);
   auto it = alloy_views.find(tab_id);
   if (it == alloy_views.end()) return;
   auto v = it->second;
@@ -1639,6 +1708,7 @@ void QiWindow::FinishClosedView(int browser_id) {
 }
 
 void QiWindow::CloseTabFromDoClose(const std::string& tab_id) {
+  ui_alloy_tabs.erase(tab_id);
   auto it = alloy_views.find(tab_id);
   CefRefPtr<CefBrowserView> v;
   int bid = 0;
@@ -1867,18 +1937,23 @@ void QiWindow::CloseTab(const std::string& tab_id) {
   BroadcastState();
 }
 
-void QiWindow::NavigateTab(const std::string& tab_id, const std::string& raw_url) {
+bool QiWindow::NavigateTab(const std::string& tab_id, const std::string& raw_url) {
   std::string url = NormalizeInputToUrl(raw_url, CurrentConfig());
+  return NavigateTabToNormalizedUrl(tab_id, url);
+}
+
+bool QiWindow::NavigateTabToNormalizedUrl(const std::string& tab_id, const std::string& raw_url) {
+  std::string url;
+  if (!NormalizeTabUrl(raw_url, &url)) return false;
   auto* tab = ws.FindTab(tab_id);
   if (!tab) {
-    OpenTab(url, false);
-    return;
+    return !OpenTab(url, false).empty();
   }
 
-  // If navigating from a regular web page to qi:// or vice versa on an Alloy view,
-  // recreate the view so UiClient vs PageClient security boundary is strictly maintained!
-  bool want_ui = (url.rfind("qi://", 0) == 0);
-  bool was_ui = (tab->url.rfind("qi://", 0) == 0);
+  // Strictly maintain the UiClient vs PageClient security boundary across
+  // Alloy views AND when transitioning off chrome_view onto a qi:// UI page!
+  bool want_ui = IsSafeInternalQiUrl(url);
+  bool was_ui = ui_alloy_tabs.count(tab_id) > 0;
   bool needs_chrome = NeedsChromeHost(url);
 
   if (needs_chrome && tab_id != chrome_tab_id && chrome_view) {
@@ -1893,21 +1968,37 @@ void QiWindow::NavigateTab(const std::string& tab_id, const std::string& raw_url
     }
     chrome_tab_id = tab_id;
     tab->url = url;
+    tab->blocked_count = 0;
     tab->sleeping = false;
-    if (url.find("chromewebstore.google.com") != std::string::npos) ext_bar_open = true;
+    if (IsChromeWebStoreUrl(url)) ext_bar_open = true;
     if (auto b = chrome_view->GetBrowser(); b && b->GetMainFrame()) b->GetMainFrame()->LoadURL(url);
+    ws.Save();
     SyncViews();
     BroadcastState();
-    return;
+    return true;
+  }
+
+  if (want_ui && tab_id == chrome_tab_id) {
+    // Never load a privileged qi:// UI page inside chrome_view (which uses PageClient).
+    ParkChromeIfOwned(tab_id);
+    tab->url = url;
+    tab->blocked_count = 0;
+    EnsureViewForTab(*tab);
+    ws.Save();
+    SyncViews();
+    BroadcastState();
+    return true;
   }
 
   if (want_ui != was_ui && tab_id != chrome_tab_id) {
     ReleaseAlloyView(tab_id);
     tab->url = url;
+    tab->blocked_count = 0;
     EnsureViewForTab(*tab);
+    ws.Save();
     SyncViews();
     BroadcastState();
-    return;
+    return true;
   }
 
   tab->url = url;
@@ -1919,6 +2010,7 @@ void QiWindow::NavigateTab(const std::string& tab_id, const std::string& raw_url
   ws.Save();
   SyncViews();
   BroadcastState();
+  return true;
 }
 
 void QiWindow::ToggleSplit(const std::string& other_tab_id) {
@@ -1995,8 +2087,9 @@ void QiWindow::ClosePalette() {
   if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->SetFocus(true);
 }
 
-void QiWindow::OpenPeek(const std::string& url) {
-  if (url.empty()) return;
+bool QiWindow::OpenPeek(const std::string& raw_url) {
+  std::string url;
+  if (!NormalizeWebUrl(raw_url, &url, false)) return false;
   if (!peek_page_view && peek_panel) {
     CefBrowserSettings page_bs;
     page_bs.background_color = CurrentTheme().Argb("background", 0xFF1E1E2Eu);
@@ -2027,6 +2120,7 @@ void QiWindow::OpenPeek(const std::string& url) {
   if (peek_page_view && peek_page_view->GetBrowser() && peek_page_view->GetBrowser()->GetHost()) {
     peek_page_view->GetBrowser()->GetHost()->SetFocus(true);
   }
+  return true;
 }
 
 void QiWindow::ClosePeek() {
@@ -2106,15 +2200,18 @@ void QiWindow::DuplicateFocusedTab() {
 
 void QiWindow::ToggleFavoriteFocusedTab() {
   auto* t = FocusedTab();
-  if (!t || t->url.empty() || t->url.rfind("qi://", 0) == 0) return;
+  if (!t) return;
+  std::string norm_url;
+  if (!NormalizeWebUrl(t->url, &norm_url, false)) return;
   for (const auto& f : ws.Favorites()) {
-    if (f.url == t->url) {
+    if (f.url == norm_url) {
       ws.RemoveFavorite(f.id);
       BroadcastState();
       return;
     }
   }
-  ws.AddFavorite(t->url, t->title.empty() ? t->url : t->title, t->favicon);
+  std::string safe_fav = SanitizeFaviconUrl(t->favicon);
+  ws.AddFavorite(norm_url, t->title.empty() ? norm_url : t->title, safe_fav);
   BroadcastState();
 }
 
@@ -2158,6 +2255,7 @@ void QiWindow::ToggleAgent(int force_state) {
 }
 
 void QiWindow::SetSidebarMode(const std::string& mode, bool pinned) {
+  if (!IsValidSidebarMode(mode)) return;
   sidebar_mode = mode;
   sidebar_pinned = pinned;
   sidebar_peeking = false;
@@ -2197,8 +2295,11 @@ void QiWindow::ToggleSidebarPin() {
 
 void QiWindow::ReopenLastClosed() {
   ClosedTab item;
-  if (!ws.PopClosedTab(&item)) return;
-  OpenTab(item.url, false, false, "", item.space_id);
+  while (ws.PopClosedTab(&item)) {
+    std::string safe_url;
+    if (!NormalizeTabUrl(item.url, &safe_url)) continue;
+    if (!OpenTab(safe_url, false, false, "", item.space_id).empty()) return;
+  }
 }
 
 std::string QiWindow::BuildPeekStateJson() {
@@ -2548,6 +2649,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     std::string url = raw_url.empty() ? "" : NormalizeInputToUrl(raw_url, CurrentConfig());
     std::string id = OpenTab(url, p->GetBool("background"),
                              p->GetBool("pinned"), p->GetString("folder_id"), p->GetString("space_id"));
+    if (id.empty()) { fail("Invalid tab URL"); return; }
     ok("{\"id\":\"" + JsonEscape(id) + "\"}");
     return;
   }
@@ -2563,7 +2665,10 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     if (id.empty()) {
       if (auto* t = FocusedTab()) id = t->id;
     }
-    NavigateTab(id, p->GetString("url"));
+    if (!NavigateTab(id, p->GetString("url"))) {
+      fail("Invalid navigation URL");
+      return;
+    }
     ok();
     return;
   }
@@ -2601,7 +2706,12 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   if (method == "tab.resetPinned") {
     std::string id = p->GetString("id");
     if (auto* t = ws.FindTab(id); t && !t->pinned_url.empty()) {
-      NavigateTab(id, t->pinned_url);
+      std::string safe_url;
+      if (!NormalizeTabUrl(t->pinned_url, &safe_url) ||
+          !NavigateTabToNormalizedUrl(id, safe_url)) {
+        fail("Invalid pinned URL");
+        return;
+      }
     }
     ok();
     return;
@@ -2620,7 +2730,12 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   if (method == "tab.duplicate") {
     std::string id = p->GetString("id");
     if (id.empty()) id = ws.ActiveTabId();
-    if (auto* t = ws.FindTab(id)) OpenTab(t->url, false, false, "", t->space_id);
+    if (auto* t = ws.FindTab(id)) {
+      if (OpenTab(t->url, false, false, "", t->space_id).empty()) {
+        fail("Invalid tab URL");
+        return;
+      }
+    }
     ok();
     return;
   }
@@ -2641,7 +2756,9 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "tab.restoreArchived") {
-    if (auto* t = ws.RestoreArchived(p->GetString("id"))) SelectTab(t->id, true);
+    auto* t = ws.RestoreArchived(p->GetString("id"));
+    if (!t) { fail("Unable to restore archived tab"); return; }
+    SelectTab(t->id, true);
     ok();
     return;
   }
@@ -2687,8 +2804,15 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "tab.viewSource") {
-    if (auto* t = FocusedTab(); t && t->url.rfind("http", 0) == 0) {
-      OpenTab("view-source:" + t->url, false);
+    auto* t = FocusedTab();
+    std::string safe_url;
+    if (!t || !NormalizeWebUrl(t->url, &safe_url, true)) {
+      fail("View source is only available for HTTP/HTTPS pages");
+      return;
+    }
+    if (OpenTab("view-source:" + safe_url, false).empty()) {
+      fail("Invalid source URL");
+      return;
     }
     ok();
     return;
@@ -2720,7 +2844,11 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     std::string id = p->GetString("id");
     if (id.empty()) id = ws.ActiveTabId();
     if (auto* t = ws.FindTab(id)) {
-      std::string url = t->url;
+      std::string url;
+      if (!NormalizeTabUrl(t->url, &url) || IsSafeInternalQiUrl(url)) {
+        fail("URL cannot be opened in Chrome host");
+        return;
+      }
       if (chrome_tab_id != id && chrome_view) {
         ReleaseAlloyView(id);
         if (!chrome_tab_id.empty()) {
@@ -2731,6 +2859,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
           }
         }
         chrome_tab_id = id;
+        t->url = url;
         t->sleeping = false;
         if (auto b = chrome_view->GetBrowser(); b && b->GetMainFrame()) b->GetMainFrame()->LoadURL(url);
         ext_bar_open = true;
@@ -2809,12 +2938,24 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     std::string title = p->GetString("title");
     std::string fav = p->GetString("favicon");
     if (url.empty()) {
-      if (auto* t = FocusedTab()) { url = t->url; title = t->title; fav = t->favicon; }
+      if (auto* t = FocusedTab()) {
+        url = t->url;
+        if (title.empty()) title = t->title;
+        if (fav.empty()) fav = t->favicon;
+      }
     }
-    if (!url.empty() && url.rfind("qi://", 0) != 0) {
-      ws.AddFavorite(url, title, fav);
-      BroadcastState();
+    std::string norm_url;
+    if (!NormalizeWebUrl(url, &norm_url, false)) {
+      fail("Invalid favorite URL");
+      return;
     }
+    std::string safe_fav = SanitizeFaviconUrl(fav);
+    auto& added = ws.AddFavorite(norm_url, title, safe_fav);
+    if (added.id.empty()) {
+      fail("Invalid favorite URL");
+      return;
+    }
+    BroadcastState();
     ok();
     return;
   }
@@ -2826,23 +2967,33 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "fav.open") {
-    std::string url = p->GetString("url");
-    // Switch to existing tab with matching URL in active space, else open new tab
-    for (const auto& t : ws.Tabs()) {
-      if (t.space_id == ws.ActiveSpaceId() && t.url == url) {
-        SelectTab(t.id, true);
-        ok();
-        return;
-      }
+    std::string norm_url;
+    std::string existing_tab_id;
+    if (!ws.ResolveFavoriteOpenUrl(p->GetString("url").ToString(), &norm_url, &existing_tab_id)) {
+      fail("Invalid favorite URL");
+      return;
     }
-    OpenTab(url, false);
+    if (!existing_tab_id.empty()) {
+      SelectTab(existing_tab_id, true);
+      ok();
+      return;
+    }
+    if (OpenTab(norm_url, false).empty()) {
+      fail("Invalid favorite URL");
+      return;
+    }
     ok();
     return;
   }
 
   // ---- Sidebar ----
   if (method == "sidebar.setMode") {
-    SetSidebarMode(p->GetString("mode"), p->GetBool("pinned"));
+    std::string mode = p->GetString("mode").ToString();
+    if (!IsValidSidebarMode(mode)) {
+      fail("Invalid sidebar mode");
+      return;
+    }
+    SetSidebarMode(mode, p->GetBool("pinned"));
     ok();
     return;
   }
@@ -2877,7 +3028,14 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   // ---- Link Peek ----
   if (method == "peek.open") {
     std::string raw_url = p->GetString("url");
-    if (!raw_url.empty()) OpenPeek(NormalizeInputToUrl(raw_url, CurrentConfig()));
+    if (raw_url.empty()) {
+      fail("Invalid peek URL");
+      return;
+    }
+    if (!OpenPeek(NormalizeInputToUrl(raw_url, CurrentConfig()))) {
+      fail("Invalid peek URL");
+      return;
+    }
     ok();
     return;
   }
@@ -2885,7 +3043,10 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   if (method == "peek.expandToTab") {
     std::string u = peek_url;
     ClosePeek();
-    if (!u.empty()) OpenTab(u, false);
+    if (!u.empty() && OpenTab(u, false).empty()) {
+      fail("Invalid peek URL");
+      return;
+    }
     ok();
     return;
   }
@@ -2894,6 +3055,10 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     ClosePeek();
     if (!u.empty()) {
       std::string tid = OpenTab(u, true);
+      if (tid.empty()) {
+        fail("Invalid peek URL");
+        return;
+      }
       ToggleSplit(tid);
     }
     ok();
@@ -2951,13 +3116,37 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     std::string root_id = p->GetString("root");
     std::string dir = p->GetString("dir");
     std::string root_dir = p->GetString("root_dir");
+    if (!dir.empty() && !ValidateProfileFolderName(dir)) {
+      fail("Invalid profile directory");
+      return;
+    }
     const bool same_root =
         root_id.empty() ||
         (root_id == ActiveRoot().id && (root_dir.empty() || root_dir == ActiveRoot().dir));
     if (same_root) {
       OpenNewWindow(dir, "qi://ui/newtab.html", false);
     } else {
-      SpawnForRoot(root_id, dir, root_dir);
+      if (root_id == "custom" || dir.empty()) {
+        fail("Invalid profile or browser root");
+        return;
+      }
+      ChromeRoot target = RootById(root_id);
+      if (target.id.empty() || target.dir.empty()) {
+        fail("Unknown browser root");
+        return;
+      }
+      bool known_prof = false;
+      for (const auto& cp : ProfilesIn(target)) {
+        if (cp.dir == dir) {
+          known_prof = true;
+          break;
+        }
+      }
+      if (!known_prof) {
+        fail("Unknown profile directory");
+        return;
+      }
+      SpawnForRoot(target.id, dir, "");
     }
     ok();
     return;
@@ -2981,43 +3170,50 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   }
   if (method == "library.bookmarks") { ok(ChromeBookmarksJson(ws.ActiveProfileDir())); return; }
   if (method == "library.downloads") { ok(DownloadsJson()); return; }
-  if (method == "download.open") { OpenExternalPath(p->GetString("path")); ok(); return; }
-  if (method == "download.reveal") {
-    fs::path fp(p->GetString("path").ToString());
-    OpenExternalPath(fp.parent_path().string());
+  if (method == "download.open" || method == "download.reveal") {
+    std::vector<std::string> completed_paths;
+    for (const auto& d : Downloads()) {
+      if (d.state == 1 && !d.full_path.empty()) completed_paths.push_back(d.full_path);
+    }
+    std::string matched;
+    if (!IsAllowedTrackedPath(p->GetString("path").ToString(), completed_paths, &matched)) {
+      fail("Download path is not an active completed download");
+      return;
+    }
+    if (method == "download.open") {
+      if (!OpenExternalPath(matched)) {
+        fail("Failed to open download");
+        return;
+      }
+    } else {
+      std::string parent = fs::path(matched).parent_path().string();
+      struct stat pst {};
+      if (parent.empty() || ::lstat(parent.c_str(), &pst) != 0 || S_ISLNK(pst.st_mode) ||
+          !S_ISDIR(pst.st_mode) || !OpenExternalPath(parent)) {
+        fail("Failed to reveal download");
+        return;
+      }
+    }
     ok();
     return;
   }
 
   // ---- Config & Blocker ----
   if (method == "config.update") {
-    Config cfg = CurrentConfig();
-    if (p->HasKey("search")) cfg.search = p->GetString("search");
-    if (p->HasKey("sidebar_pinned")) cfg.sidebar_pinned = p->GetBool("sidebar_pinned");
-    if (p->HasKey("sidebar_mode")) cfg.sidebar_mode = p->GetString("sidebar_mode");
-    if (p->HasKey("sidebar_width")) cfg.sidebar_width = std::clamp(p->GetInt("sidebar_width"), 200, 420);
-    if (p->HasKey("peek_enabled")) cfg.peek_enabled = p->GetBool("peek_enabled");
-    if (p->HasKey("peek_external_from_pinned")) cfg.peek_external_from_pinned = p->GetBool("peek_external_from_pinned");
-    if (p->HasKey("link_preview_cards")) cfg.link_preview_cards = p->GetBool("link_preview_cards");
-    if (p->HasKey("archive_after_hours")) cfg.archive_after_hours = std::clamp(p->GetInt("archive_after_hours"), 0, 720);
-    if (p->HasKey("blocker_enabled")) cfg.blocker_enabled = p->GetBool("blocker_enabled");
-    if (p->HasKey("show_sidebar_extensions")) cfg.show_sidebar_extensions = p->GetBool("show_sidebar_extensions");
+    const bool from_settings =
+        sender && sender->GetMainFrame() &&
+        IsSafeInternalQiPage(sender->GetMainFrame()->GetURL().ToString(), "settings.html");
+    if (!from_settings) {
+      fail("Unauthorized");
+      return;
+    }
+    Config cfg;
+    std::string err;
     bool acp_custom_changed = false;
-    if (p->HasKey("agent_acp_harness")) cfg.agent_acp_harness = p->GetString("agent_acp_harness");
-    if (p->HasKey("agent_acp_model")) cfg.agent_acp_model = p->GetString("agent_acp_model");
-    if (p->HasKey("agent_acp_effort")) cfg.agent_acp_effort = p->GetString("agent_acp_effort");
-    if (p->HasKey("agent_acp_custom_command")) {
-      cfg.agent_acp_custom_command = p->GetString("agent_acp_custom_command");
-      acp_custom_changed = true;
+    if (!ApplyConfigUpdateJson(CurrentConfig(), params_json, &cfg, &err, &acp_custom_changed)) {
+      fail(err.empty() ? "Invalid config update" : err);
+      return;
     }
-    if (p->HasKey("agent_acp_custom_args")) {
-      cfg.agent_acp_custom_args = p->GetString("agent_acp_custom_args");
-      acp_custom_changed = true;
-    }
-    if (p->HasKey("agent_endpoint")) cfg.agent_endpoint = p->GetString("agent_endpoint");
-    if (p->HasKey("agent_model")) cfg.agent_model = p->GetString("agent_model");
-    if (p->HasKey("agent_api_key_env")) cfg.agent_api_key_env = p->GetString("agent_api_key_env");
-    if (p->HasKey("agent_max_page_chars")) cfg.agent_max_page_chars = std::clamp(p->GetInt("agent_max_page_chars"), 1000, 100000);
     UpdateConfig(cfg);
     if (acp_custom_changed) {
       Acp().RefreshHarnesses(cfg);
@@ -3185,7 +3381,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
       return true;
     }
     std::string u = sender->GetMainFrame()->GetURL().ToString();
-    return u.rfind("qi://ui/settings.html", 0) == 0;
+    return IsSafeInternalQiPage(u, "settings.html");
   };
   if (method == "permission.current") {
     if (!is_permission_view_sender()) { fail("Unauthorized"); return; }
@@ -3354,14 +3550,9 @@ void QiWindow::HandlePageEvent(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (op == "page.peek") {
-    std::string url = p->GetString("url");
-    auto sep = url.find("://");
-    if (sep == 4 || sep == 5) {
-      std::string scheme = url.substr(0, sep);
-      for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      if ((scheme == "http" || scheme == "https") && !Blocker::ExtractHost(url).empty()) {
-        OpenPeek(scheme + url.substr(sep));
-      }
+    std::string url;
+    if (NormalizeWebUrl(p->GetString("url").ToString(), &url, false)) {
+      OpenPeek(url);
     }
     return;
   }
@@ -3509,7 +3700,10 @@ bool QiWindow::ExecuteAction(const std::string& a) {
   if (a == "fullscreen") { if (window) window->SetFullscreen(!window->IsFullscreen()); return true; }
   if (a == "print") { if (auto b = FocusedPageBrowser(); b && b->GetHost()) b->GetHost()->Print(); return true; }
   if (a == "view-source") {
-    if (auto* t = FocusedTab(); t && t->url.rfind("http", 0) == 0) OpenTab("view-source:" + t->url);
+    std::string safe_url;
+    if (auto* t = FocusedTab(); t && NormalizeWebUrl(t->url, &safe_url, true)) {
+      OpenTab("view-source:" + safe_url);
+    }
     return true;
   }
   if (a == "zoom-in") {
@@ -3988,6 +4182,7 @@ void QiWindow::OnDestroyed() {
   chrome_view = nullptr;
   retired_chrome_view = nullptr;
   alloy_views.clear();
+  ui_alloy_tabs.clear();
   pending_closed_views.clear();
   priv_setting_observer_reg = nullptr;
   window = nullptr;
@@ -4008,7 +4203,7 @@ void BroadcastAcpEvent(const std::string& event_name, const std::string& payload
       auto notify_settings = [&](CefRefPtr<CefBrowserView> view) {
         if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) return;
         std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
-        if (u.rfind("qi://ui/settings.html", 0) == 0) SendUiEvent(view, event_name, payload_json);
+        if (IsSafeInternalQiPage(u, "settings.html")) SendUiEvent(view, event_name, payload_json);
       };
       notify_settings(w->chrome_view);
       for (auto& [tid, view] : w->alloy_views) notify_settings(view);
@@ -4095,7 +4290,9 @@ void OpenNewWindow(const std::string& profile_dir, const std::string& url, bool 
                    const std::string& window_id, const std::string& preferred_space_id) {
   CEF_REQUIRE_UI_THREAD();
   auto w = new QiWindow();
-  w->initial_profile = profile_dir.empty() ? StartupProfile() : profile_dir;
+  w->initial_profile = (profile_dir.empty() || !ValidateProfileFolderName(profile_dir))
+                           ? StartupProfile()
+                           : profile_dir;
   w->initial_url = url;
   w->restore_window_id = window_id;
   w->preferred_space_id = preferred_space_id;
@@ -4117,6 +4314,10 @@ void OpenNewWindow(const std::string& profile_dir, const std::string& url, bool 
 void SpawnForRoot(const std::string& root_id,
                   const std::string& profile_dir,
                   const std::string& custom_dir) {
+  if (!profile_dir.empty() && !ValidateProfileFolderName(profile_dir)) {
+    Tell("invalid profile directory");
+    return;
+  }
   // When running from an installed prefix (<prefix>/lib/qi/qi), prefer its
   // matching <prefix>/bin/qi wrapper so qi.sh crash recovery stays active;
   // for source-tree builds (build/Release/qi), spawn /proc/self/exe directly.
@@ -4207,8 +4408,18 @@ void HandleCommandLine(CefRefPtr<CefCommandLine> cl) {
   if (cl->HasSwitch("agent-settings")) args.push_back("qi://ui/settings.html#agent");
   if (cl->HasSwitch("extensions")) args.push_back("chrome://extensions/");
   if (cl->HasSwitch("install-extension")) {
-    args.push_back("https://chromewebstore.google.com/detail/" +
-                   cl->GetSwitchValue("install-extension").ToString());
+    std::string ext_id = cl->GetSwitchValue("install-extension").ToString();
+    bool valid_ext = (ext_id.size() == 32);
+    for (char& c : ext_id) {
+      if (c >= 'A' && c <= 'P') c = static_cast<char>(c - 'A' + 'a');
+      else if (!(c >= 'a' && c <= 'p')) {
+        valid_ext = false;
+        break;
+      }
+    }
+    if (valid_ext) {
+      args.push_back("https://chromewebstore.google.com/detail/" + ext_id);
+    }
   }
   const bool open_agent = cl->HasSwitch("agent");
 
@@ -4309,34 +4520,41 @@ void HandleCommandLine(CefRefPtr<CefCommandLine> cl) {
 bool HandlePagePopup(CefRefPtr<CefBrowser> opener,
                      const std::string& url,
                      CefLifeSpanHandler::WindowOpenDisposition disp) {
+  std::string safe_url;
+  if (!NormalizePopupUrl(url, &safe_url)) {
+    return true;  // Fail closed: cancel disallowed popup schemes
+  }
   auto w = WindowForBrowser(opener);
   if (!w) {
-    OpenNewWindow(StartupProfile(), url, disp == CEF_WOD_OFF_THE_RECORD);
+    OpenNewWindow(StartupProfile(), safe_url, disp == CEF_WOD_OFF_THE_RECORD);
     return true;
   }
   if (disp == CEF_WOD_NEW_WINDOW) {
-    OpenNewWindow(w->ws.ActiveProfileDir(), url, false);
+    OpenNewWindow(w->ws.ActiveProfileDir(), safe_url, false);
     return true;
   }
   if (disp == CEF_WOD_OFF_THE_RECORD) {
-    OpenNewWindow(w->ws.ActiveProfileDir(), url, true);
+    OpenNewWindow(w->ws.ActiveProfileDir(), safe_url, true);
     return true;
   }
   // Arc/Yab feature: external-domain link from a Pinned tab opens in Link Peek!
   if (CurrentConfig().peek_enabled && CurrentConfig().peek_external_from_pinned && opener) {
     std::string tid = w->TabIdForBrowser(opener);
     if (auto* t = w->ws.FindTab(tid); t && t->pinned) {
+      std::string peek_url_norm;
       std::string from_host = Blocker::ExtractHost(t->url);
-      std::string to_host = Blocker::ExtractHost(url);
-      if (!from_host.empty() && !to_host.empty() && from_host != to_host &&
-          disp == CEF_WOD_NEW_FOREGROUND_TAB) {
-        w->OpenPeek(url);
-        return true;
+      if (NormalizeWebUrl(safe_url, &peek_url_norm, false)) {
+        std::string to_host = Blocker::ExtractHost(peek_url_norm);
+        if (!from_host.empty() && !to_host.empty() && from_host != to_host &&
+            disp == CEF_WOD_NEW_FOREGROUND_TAB) {
+          w->OpenPeek(peek_url_norm);
+          return true;
+        }
       }
     }
   }
   bool bg = (disp == CEF_WOD_NEW_BACKGROUND_TAB);
-  w->OpenTab(url, bg);
+  w->OpenTab(safe_url, bg);
   return true;
 }
 
@@ -4714,13 +4932,27 @@ void OnPageAddress(CefRefPtr<CefBrowser> browser, const std::string& url) {
   auto w = WindowForBrowser(browser);
   if (!w) return;
   if (w->IsPeekBrowser(browser)) {
-    w->peek_url = url;
+    std::string norm;
+    if (url == "about:blank") {
+      w->peek_url = "about:blank";
+    } else if (NormalizeWebUrl(url, &norm, true)) {
+      w->peek_url = norm;
+    } else {
+      return;
+    }
     SendUiEvent(w->peek_bar_view, "peek", w->BuildPeekStateJson());
     return;
   }
   std::string tid = w->TabIdForBrowser(browser);
   if (auto* t = w->ws.FindTab(tid)) {
-    t->url = url;
+    std::string norm;
+    if (NormalizeTabUrl(url, &norm)) {
+      t->url = norm;
+    } else if (IsSafeChromeExtensionUrl(url)) {
+      t->url = url;
+    } else {
+      return;
+    }
     t->blocked_count = 0;
     if (!w->priv) w->ws.Save();
     w->BroadcastState();
@@ -4732,7 +4964,7 @@ void OnPageFavicon(CefRefPtr<CefBrowser> browser, const std::string& favicon_url
   if (!w) return;
   std::string tid = w->TabIdForBrowser(browser);
   if (auto* t = w->ws.FindTab(tid)) {
-    t->favicon = favicon_url;
+    t->favicon = SanitizeFaviconUrl(favicon_url);
     w->BroadcastState();
   }
 }
@@ -4824,6 +5056,10 @@ void OnPageDownloadUpdated(int id,
 bool OnUiBridgeMessage(CefRefPtr<CefBrowser> browser,
                        const std::string&,
                        CefRefPtr<CefListValue> args) {
+  if (!browser || !browser->GetMainFrame() ||
+      !IsSafeInternalQiUrl(browser->GetMainFrame()->GetURL().ToString())) {
+    return false;
+  }
   auto w = WindowForBrowser(browser);
   if (!w || !args || args->GetSize() < 3) return false;
   w->HandleUiRpc(browser, args->GetInt(0), args->GetString(1), args->GetString(2));

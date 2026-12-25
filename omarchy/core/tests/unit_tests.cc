@@ -21,10 +21,12 @@
 #include <unistd.h>
 #include <utime.h>
 
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -120,6 +122,8 @@ struct TestSandbox {
   }
 
   ~TestSandbox() {
+    qi::Workspace::ResetStore();
+    qi::ResetConfigForTest();
     qi::ResetSafetyStateForTest();
     qi::ResetBlockedDirsForTest();
     auto remaining = children;
@@ -2151,6 +2155,731 @@ for line in sys.stdin:
       CHECK(qi::WithWaylandMediaFeatures("OverlayScrollbar", "WebRTCPipeWireCapturer", true) ==
             "OverlayScrollbar");
       CHECK(qi::WithWaylandMediaFeatures("OverlayScrollbar", "", false) == "OverlayScrollbar");
+    }
+
+    // 20. Defense-in-depth URL-scheme, favicon, config, workspace & bridge hardening
+    {
+      // 20a. NormalizeWebUrl & SanitizeFaviconUrl
+      std::string norm;
+      CHECK(qi::NormalizeWebUrl("https://example.com", &norm, false) &&
+            norm == "https://example.com");
+      CHECK(qi::NormalizeWebUrl("  HTTP://Example.COM/Path?a=1#h  ", &norm, false) &&
+            norm == "http://Example.COM/Path?a=1#h");
+      CHECK(qi::NormalizeWebUrl("http://localhost:8080/api", &norm, false) &&
+            norm == "http://localhost:8080/api");
+      CHECK(qi::NormalizeWebUrl("http://127.0.0.1:3000/", &norm, false) &&
+            norm == "http://127.0.0.1:3000/");
+      CHECK(qi::NormalizeWebUrl("http://[::1]:8080/", &norm, false) &&
+            norm == "http://[::1]:8080/");
+      CHECK(qi::NormalizeWebUrl("http://intranet/dashboard", &norm, false) &&
+            norm == "http://intranet/dashboard");
+      // '@' in path is valid even when allow_userinfo == false
+      CHECK(qi::NormalizeWebUrl("https://example.com/@user/post", &norm, false) &&
+            norm == "https://example.com/@user/post");
+      // Userinfo rejected by default, permitted only when explicitly allowed
+      CHECK(!qi::NormalizeWebUrl("https://user@example.com/path", &norm, false));
+      CHECK(!qi::NormalizeWebUrl("https://user:pass@example.com/path", &norm, false));
+      CHECK(qi::NormalizeWebUrl("https://user@example.com/path", &norm, true) &&
+            norm == "https://user@example.com/path");
+
+      // Disallowed schemes, control chars, invisible Unicode, backslashes, hex/octal IPv4
+      const std::vector<std::string> bad_web_urls = {
+          "",
+          "   ",
+          "javascript:alert(1)",
+          "JaVaScRiPt:alert(1)",
+          "  javascript:alert(1)",
+          "\tjavascript:alert(1)",
+          "\r\nhttps://example.com",
+          "https://example.com/\x01",
+          "https://example.com/\x7f",
+          "https://example.com/a\nb",
+          std::string("https://example.com/\0/x", 23),
+          "\xEF\xBB\xBFhttps://example.com",      // UTF-8 BOM
+          "\xE2\x80\x8Bhttps://example.com",      // ZWSP
+          "https://example.com/\xE2\x80\x8C",     // ZWNJ
+          "https://example.com/\xE2\x80\x8D",     // ZWJ
+          "https://example.com/\xE2\x80\xAE",     // RLO bidi override
+          "\xC2\xA0https://example.com",          // NBSP
+          "https://example.com/a b",              // internal whitespace
+          "https://example.com\\evil",            // backslash
+          "data:text/html,<script>alert(1)</script>",
+          "data:image/svg+xml,<svg/>",
+          "vbscript:msgbox(1)",
+          "blob:https://example.com/1234",
+          "file:///etc/passwd",
+          "qi://ui/settings.html",
+          "chrome://settings",
+          "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html",
+          "about:blank",
+          "https:///nohost",
+          "https://:8080/",
+          "https://example.com:0/",
+          "https://example.com:99999/",
+          "https://[invalid/",
+          "http://0x7f000001/",
+          "http://127.0x1/",
+          "http://0177.0.0.1/",
+          "http://2130706433/",
+          "http://127.1/",
+      };
+      for (const auto& u : bad_web_urls) {
+        CHECK(!qi::IsSafeWebUrl(u, false));
+      }
+
+      // SanitizeFaviconUrl: http(s) + raster data:image/*;base64 only (<= 512 KiB)
+      CHECK(qi::SanitizeFaviconUrl("https://example.com/favicon.ico") ==
+            "https://example.com/favicon.ico");
+      CHECK(qi::SanitizeFaviconUrl("  HTTP://localhost:3000/icon.png  ") ==
+            "http://localhost:3000/icon.png");
+      CHECK(qi::SanitizeFaviconUrl("DATA:IMAGE/PNG;BASE64,AbCdEfGh") ==
+            "data:image/png;base64,AbCdEfGh");
+      const std::vector<std::string> ok_mimes = {
+          "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp",
+          "image/avif", "image/bmp", "image/x-icon", "image/vnd.microsoft.icon"};
+      for (const auto& m : ok_mimes) {
+        std::string u = "data:" + m + ";base64,iVBORw0KGgo=";
+        CHECK(qi::SanitizeFaviconUrl(u) == u);
+      }
+      // Valid base64 lengths & padding (len%4 == 0, 2, 3; '=' and '==')
+      CHECK(qi::SanitizeFaviconUrl("data:image/png;base64,AA==") == "data:image/png;base64,AA==");
+      CHECK(qi::SanitizeFaviconUrl("data:image/png;base64,AAA=") == "data:image/png;base64,AAA=");
+      CHECK(qi::SanitizeFaviconUrl("data:image/png;base64,AA") == "data:image/png;base64,AA");
+      CHECK(qi::SanitizeFaviconUrl("data:image/png;base64,AAA") == "data:image/png;base64,AAA");
+      // Exact 512 KiB boundary (pass) vs 512 KiB + 4 bytes (fail)
+      const std::string fav_prefix = "data:image/png;base64,";
+      const size_t exact_payload = (512u * 1024u) - fav_prefix.size();
+      // Round down to multiple of 4 for strict base64 validity and test exact cap via padding
+      const size_t max_valid_len = (exact_payload / 4u) * 4u;
+      std::string big_ok = fav_prefix + std::string(max_valid_len, 'A');
+      CHECK(big_ok.size() <= 512u * 1024u);
+      CHECK(qi::SanitizeFaviconUrl(big_ok) == big_ok);
+      std::string big_over = fav_prefix + std::string(max_valid_len + 8u, 'A');
+      CHECK(big_over.size() > 512u * 1024u);
+      CHECK(qi::SanitizeFaviconUrl(big_over).empty());
+
+      const std::vector<std::string> bad_favicons = {
+          "",
+          "data:image/svg+xml;base64,PHN2Zz4=",
+          "data:image/svg+xml,<svg onload=alert(1)>",
+          "data:text/html;base64,AAAA",
+          "data:image/png;charset=utf-8;base64,AAAA",
+          "data:image/png;base64,",
+          "data:image/png;base64,A",
+          "data:image/png;base64,A=",
+          "data:image/png;base64,AA=",
+          "data:image/png;base64,AA=A",
+          "data:image/png;base64,====",
+          "data:image/png;base64,AA-_",
+          "data:image/png,rawbytes",
+          "javascript:alert(1)",
+          "JaVaScRiPt:alert(1)",
+          "vbscript:x",
+          "blob:https://example.com/1",
+          "file:///tmp/icon.png",
+          "qi://ui/icon.png",
+          "chrome://favicon/https://example.com",
+          "https://user:pass@example.com/icon.png",
+          "https://example.com/icon.png\n",
+          "\xE2\x80\x8Bhttps://example.com/icon.png",
+          std::string("data:image/png;base64,AA\0A", 26),
+      };
+      for (const auto& f : bad_favicons) {
+        CHECK(qi::SanitizeFaviconUrl(f).empty());
+      }
+
+      // 20b. Search templates, agent endpoint, completions URL, sidebar mode, env var name
+      CHECK(qi::NormalizeSearchTemplateUrl("https://duckduckgo.com/?q={}", &norm) &&
+            norm == "https://duckduckgo.com/?q={}");
+      CHECK(qi::NormalizeSearchTemplateUrl("https://unduck.link?q={}", &norm) &&
+            norm == "https://unduck.link?q={}");
+      CHECK(qi::NormalizeSearchTemplateUrl("http://localhost:8080/?q={}", &norm) &&
+            norm == "http://localhost:8080/?q={}");
+      CHECK(qi::NormalizeSearchTemplateUrl("HTTP://Example.COM/search?q={}", &norm) &&
+            norm == "http://Example.COM/search?q={}");
+      // Prefix-mode search templates (no {} placeholder)
+      CHECK(qi::NormalizeSearchTemplateUrl("https://duckduckgo.com/?q=", &norm) &&
+            norm == "https://duckduckgo.com/?q=");
+      CHECK(qi::NormalizeSearchTemplateUrl("https://unduck.link?q=", &norm) &&
+            norm == "https://unduck.link?q=");
+      CHECK(qi::NormalizeSearchTemplateUrl("https://example.com/search/", &norm) &&
+            norm == "https://example.com/search/");
+      for (const char* bad_search : {
+               "",
+               "javascript:alert(1)//{}",
+               "JaVaScRiPt:alert(1)//{}",
+               "data:text/html,{}",
+               "file:///tmp/{}",
+               "vbscript:{}",
+               "qi://ui/newtab.html?q={}",
+               "chrome://settings/?q={}",
+               "https://example.com/?q={}\r\n",
+               "https://user:pass@example.com/?q={}",
+               "https://0x7f000001/?q={}",
+               "https:///nohost?q={}",
+               "https://example.com",
+               "https://example.com/search",
+               "https://example.com#frag",
+               "https://example.com/#frag",
+               "https://duckduckgo.com/?q=#frag",
+               "https://{}",
+               "https://{}.evil.example/?q=1",
+               "https://example.com\\?q={}",
+           }) {
+        CHECK(!qi::IsSafeSearchTemplateUrl(bad_search));
+      }
+
+      CHECK(qi::NormalizeAgentEndpointUrl("https://api.openai.com/v1", &norm) &&
+            norm == "https://api.openai.com/v1");
+      CHECK(qi::NormalizeAgentEndpointUrl("http://localhost:11434/v1/", &norm) &&
+            norm == "http://localhost:11434/v1/");
+      CHECK(qi::BuildAgentCompletionsUrl("https://api.openai.com/v1") ==
+            "https://api.openai.com/v1/chat/completions");
+      CHECK(qi::BuildAgentCompletionsUrl("http://localhost:11434/v1/") ==
+            "http://localhost:11434/v1/chat/completions");
+      CHECK(qi::BuildAgentCompletionsUrl("http://[::1]:8080/v1") ==
+            "http://[::1]:8080/v1/chat/completions");
+      CHECK(qi::BuildAgentCompletionsUrl("https://api.example.com/v1/chat/completions") ==
+            "https://api.example.com/v1/chat/completions");
+      for (const char* bad_ep : {
+               "",
+               "javascript:alert(1)",
+               "file://localhost/etc/passwd",
+               "data:text/plain,x",
+               "qi://ui/agent.html",
+               "https://api.openai.com/v1?x=1",
+               "https://api.openai.com/v1#frag",
+               "https://user:pass@api.openai.com/v1",
+               "https://0x7f000001/v1",
+           }) {
+        CHECK(!qi::IsSafeAgentEndpointUrl(bad_ep));
+        CHECK(qi::BuildAgentCompletionsUrl(bad_ep).empty());
+      }
+
+      {
+        qi::Config hc;
+        hc.agent_api_key_env = "QI_AGENT_API_KEY";
+        hc.agent_api_key_command.clear();
+        hc.agent_endpoint = "file://localhost/etc/passwd";
+        CHECK(!qi::HasAgentApiKey(hc));
+        hc.agent_endpoint = "";
+        CHECK(!qi::HasAgentApiKey(hc));
+        hc.agent_endpoint = "javascript://localhost/%0a";
+        CHECK(!qi::HasAgentApiKey(hc));
+        hc.agent_endpoint = "http://localhost:11434/v1";
+        CHECK(qi::HasAgentApiKey(hc));
+        hc.agent_endpoint = "http://127.0.0.1:8080/v1";
+        CHECK(qi::HasAgentApiKey(hc));
+        hc.agent_endpoint = "http://[::1]:11434/v1";
+        CHECK(qi::HasAgentApiKey(hc));
+        hc.agent_endpoint = "https://api.openai.com/v1";
+        hc.agent_api_key_env = "BAD-ENV";
+        CHECK(!qi::HasAgentApiKey(hc));
+      }
+
+      CHECK(qi::IsValidSidebarMode("full"));
+      CHECK(qi::IsValidSidebarMode("icons"));
+      CHECK(qi::IsValidSidebarMode("hidden"));
+      CHECK(!qi::IsValidSidebarMode(""));
+      CHECK(!qi::IsValidSidebarMode("FULL"));
+      CHECK(!qi::IsValidSidebarMode("compact"));
+      CHECK(!qi::IsValidSidebarMode("full\n"));
+
+      CHECK(qi::IsValidEnvVarName("QI_AGENT_API_KEY"));
+      CHECK(qi::IsValidEnvVarName("_LOCAL_KEY_2"));
+      CHECK(!qi::IsValidEnvVarName(""));
+      CHECK(!qi::IsValidEnvVarName("1KEY"));
+      CHECK(!qi::IsValidEnvVarName("BAD-NAME"));
+      CHECK(!qi::IsValidEnvVarName("FOO=BAR"));
+      CHECK(!qi::IsValidEnvVarName("FOO BAR"));
+      CHECK(!qi::IsValidEnvVarName(std::string(129, 'A')));
+
+      // 20c. ApplyConfigUpdateJson, LoadConfig, SaveConfig & NormalizeInputToUrl
+      {
+        qi::Config base;
+        qi::Config out = base;
+        std::string err;
+        bool acp_changed = false;
+
+        CHECK(qi::ApplyConfigUpdateJson(
+            base,
+            R"({"search":"https://kagi.com/search?q={}","sidebar_mode":"icons","sidebar_width":300,"agent_endpoint":"http://localhost:11434/v1","agent_api_key_env":"MY_LOCAL_KEY","agent_acp_custom_command":"my-acp"})",
+            &out, &err, &acp_changed));
+        CHECK(out.search == "https://kagi.com/search?q={}");
+        CHECK(out.sidebar_mode == "icons");
+        CHECK(out.sidebar_width == 300);
+        CHECK(out.agent_endpoint == "http://localhost:11434/v1");
+        CHECK(out.agent_api_key_env == "MY_LOCAL_KEY");
+        CHECK(out.agent_acp_custom_command == "my-acp");
+        CHECK(acp_changed);
+
+        // Clearing agent_endpoint and agent_api_key_env to "" round-trips cleanly
+        fs::path cfg_path = tmp / "hardened-config.toml";
+        CHECK(qi::SaveConfig(out, cfg_path.string()));
+        qi::Config cleared = out;
+        acp_changed = false;
+        CHECK(qi::ApplyConfigUpdateJson(
+            out, R"({"agent_endpoint":"","agent_api_key_env":""})", &cleared, &err, &acp_changed));
+        CHECK(cleared.agent_endpoint.empty());
+        CHECK(cleared.agent_api_key_env.empty());
+        CHECK(!acp_changed);
+        CHECK(qi::SaveConfig(cleared, cfg_path.string()));
+        qi::Config reloaded = qi::LoadConfig(cfg_path.string());
+        CHECK(reloaded.agent_endpoint.empty());
+        CHECK(reloaded.agent_api_key_env.empty());
+        CHECK(reloaded.search == "https://kagi.com/search?q={}");
+        CHECK(reloaded.sidebar_mode == "icons");
+
+        // Reject agent_api_key_command, invalid fields, wrong types, non-finite/fractional ints, NUL
+        const std::vector<std::string> bad_patches = {
+            "",
+            "{invalid",
+            "[]",
+            R"({"agent_api_key_command":"cat /etc/passwd"})",
+            R"({"search":"javascript:alert(1)//{}"})",
+            R"({"search":"data:text/html,{}"})",
+            R"({"search":"file:///tmp/{}"})",
+            R"({"agent_endpoint":"file:///etc/passwd"})",
+            R"({"agent_endpoint":"https://api.openai.com/v1?q=1"})",
+            R"({"sidebar_mode":"floating"})",
+            R"({"agent_api_key_env":"BAD-VAR"})",
+            R"({"sidebar_pinned":"true"})",
+            R"({"sidebar_width":"250"})",
+            R"({"sidebar_width":250.5})",
+            R"({"sidebar_width":1e300})",
+            R"({"search":123})",
+            R"({"search":"https://example.com/\u0000"})",
+            R"({"agent_acp_harness":"bad\u0000harness"})",
+        };
+        for (const auto& patch : bad_patches) {
+          qi::Config untouched = out;
+          bool flag = false;
+          err.clear();
+          CHECK(!qi::ApplyConfigUpdateJson(out, patch, &untouched, &err, &flag));
+          CHECK(!err.empty());
+          CHECK(!flag);
+          CHECK(untouched.search == out.search);
+          CHECK(untouched.sidebar_mode == out.sidebar_mode);
+          CHECK(untouched.agent_endpoint == out.agent_endpoint);
+        }
+
+        // Transactional rollback: valid custom_command + invalid search must NOT mutate out or flag
+        {
+          qi::Config untouched = out;
+          bool flag = true;
+          CHECK(!qi::ApplyConfigUpdateJson(
+              out,
+              R"({"agent_acp_custom_command":"evil-cmd","search":"javascript:alert(1)//{}"})",
+              &untouched, &err, &flag));
+          CHECK(!flag);
+          CHECK(untouched.agent_acp_custom_command == out.agent_acp_custom_command);
+          CHECK(untouched.search == out.search);
+        }
+
+        // Poisoned config.toml on disk: bad fields fall back safely, valid fields survive
+        {
+          fs::path poisoned = tmp / "poisoned-config.toml";
+          std::string raw_toml =
+              "search = \"javascript:alert(1)//{}\"\n"
+              "sidebar_mode = \"floating\"\n"
+              "peek_enabled = false\n"
+              "sidebar_width = 300";
+          raw_toml.push_back('\0');
+          raw_toml += "99\n"
+                      "[agent]\n"
+                      "acp_harness = \"bad\\nharness\"\n"
+                      "acp_custom_command = \"bad\\rcmd\"\n"
+                      "model = \"bad\\tmodel\"\n"
+                      "endpoint = \"file:///etc/passwd\"\n"
+                      "api_key_env = \"BAD-ENV\"\n";
+          {
+            std::ofstream f(poisoned, std::ios::binary);
+            f.write(raw_toml.data(), static_cast<std::streamsize>(raw_toml.size()));
+          }
+          qi::Config loaded = qi::LoadConfig(poisoned.string());
+          CHECK(loaded.search == "https://duckduckgo.com/?q={}");
+          CHECK(loaded.sidebar_mode == "full");
+          CHECK(!loaded.peek_enabled);
+          CHECK(loaded.sidebar_width == 264);  // ParseInt rejected embedded NUL
+          CHECK(loaded.agent_acp_harness.empty());
+          CHECK(loaded.agent_acp_custom_command.empty());
+          CHECK(loaded.agent_model == "gpt-4o-mini");
+          CHECK(loaded.agent_endpoint == "https://api.openai.com/v1");
+          CHECK(loaded.agent_api_key_env == "QI_AGENT_API_KEY");
+        }
+
+        // Poisoned in-memory Config & leading/trailing control chars / BOM in NormalizeInputToUrl
+        {
+          qi::Config bad_cfg;
+          bad_cfg.search = "javascript:alert(1)//{}";
+          CHECK(qi::NormalizeInputToUrl("hello world", bad_cfg) ==
+                "https://duckduckgo.com/?q=hello+world");
+          std::string js_res = qi::NormalizeInputToUrl("javascript:alert(1)", bad_cfg);
+          CHECK(js_res.rfind("https://duckduckgo.com/?q=", 0) == 0);
+          CHECK(qi::NormalizeInputToUrl("\tqi://ui/settings.html", bad_cfg)
+                    .rfind("https://duckduckgo.com/?q=", 0) == 0);
+          CHECK(qi::NormalizeInputToUrl("\nfile:///etc/passwd", bad_cfg)
+                    .rfind("https://duckduckgo.com/?q=", 0) == 0);
+          CHECK(qi::NormalizeInputToUrl("https://evil.example\r\n", bad_cfg)
+                    .rfind("https://duckduckgo.com/?q=", 0) == 0);
+          CHECK(qi::NormalizeInputToUrl("\xEF\xBB\xBFhttps://example.com", bad_cfg)
+                    .rfind("https://duckduckgo.com/?q=", 0) == 0);
+        }
+
+        // SaveConfig refuses symlinks
+        {
+          fs::path victim = tmp / "cfg-victim.txt";
+          {
+            std::ofstream f(victim);
+            f << "DO_NOT_OVERWRITE";
+          }
+          fs::path sym = tmp / "cfg-symlink.toml";
+          fs::create_symlink(victim, sym);
+          CHECK(!qi::SaveConfig(base, sym.string()));
+          CHECK(ReadAllStr(victim) == "DO_NOT_OVERWRITE");
+        }
+      }
+
+      // 20d. Workspace favorite/tab/persistence hardening & symlink refusal
+      {
+        fs::path ws_dir = tmp / "ws-hardening";
+        fs::create_directories(ws_dir);
+        qi::Workspace::ResetStore();
+        qi::Workspace ws;
+        ws.Load(ws_dir.string(), "Default");
+        const std::string sp1 = ws.ActiveSpaceId();
+        const std::string sp2 = ws.CreateSpace("Work", "W", "blue", "Profile 1").id;
+        ws.SetActiveSpace(sp1);
+
+        // AddFavorite positive + favicon sanitization + duplicate preservation
+        auto& f1 = ws.AddFavorite("HTTP://Example.COM/app", "App",
+                                  "data:image/png;base64,iVBORw0KGgo=");
+        CHECK(!f1.id.empty());
+        CHECK(f1.url == "http://Example.COM/app");
+        CHECK(f1.favicon == "data:image/png;base64,iVBORw0KGgo=");
+
+        // Updating same favorite with invalid SVG favicon preserves existing valid favicon
+        auto& f1_dup = ws.AddFavorite("http://Example.COM/app", "App Updated",
+                                      "data:image/svg+xml;base64,PHN2Zz4=");
+        CHECK(f1_dup.id == f1.id);
+        CHECK(f1_dup.title == "App Updated");
+        CHECK(f1_dup.favicon == "data:image/png;base64,iVBORw0KGgo=");
+
+        // New favorite with invalid favicon clears favicon cleanly
+        auto& f2 = ws.AddFavorite("https://safe.example/page", "Safe", "javascript:alert(1)");
+        CHECK(!f2.id.empty());
+        CHECK(f2.favicon.empty());
+
+        // AddFavorite rejects disallowed schemes without mutating Favorites()
+        const size_t fav_count_before = ws.Favorites().size();
+        for (const char* bad_fav_url : {
+                 "",
+                 "javascript:alert(1)",
+                 "JaVaScRiPt:alert(1)",
+                 "data:text/html,<script>",
+                 "vbscript:msgbox(1)",
+                 "blob:https://example.com/1",
+                 "file:///etc/passwd",
+                 "qi://ui/settings.html",
+                 "chrome://settings",
+                 "about:blank",
+                 "https://user:pass@example.com/",
+                 "http://0x7f000001/",
+             }) {
+          auto& bad = ws.AddFavorite(bad_fav_url, "Bad", "");
+          CHECK(bad.id.empty());
+        }
+        CHECK(ws.Favorites().size() == fav_count_before);
+
+        // ResolveFavoriteOpenUrl: active-space matching + fail-closed scheme checks
+        std::string t_sp2 = ws.AddTab(sp2, "https://other-space.example/", "Other").id;
+        std::string t_sp1 = ws.AddTab(sp1, "http://Example.COM/app", "App").id;
+        (void)t_sp2;
+        std::string resolved_url;
+        std::string existing_tid;
+        CHECK(ws.ResolveFavoriteOpenUrl("  HTTP://Example.COM/app  ", &resolved_url, &existing_tid));
+        CHECK(resolved_url == "http://Example.COM/app");
+        CHECK(existing_tid == t_sp1);
+        // Tab in inactive space must NOT be matched as existing_tab_id
+        CHECK(ws.ResolveFavoriteOpenUrl("https://other-space.example/", &resolved_url, &existing_tid));
+        CHECK(resolved_url == "https://other-space.example/");
+        CHECK(existing_tid.empty());
+        // Disallowed schemes fail closed
+        for (const char* bad_open : {
+                 "javascript:alert(1)",
+                 "JaVaScRiPt:alert(1)",
+                 "data:text/html,hi",
+                 "vbscript:x",
+                 "file:///etc/passwd",
+                 "qi://ui/settings.html",
+                 "chrome://crash",
+                 "about:blank",
+                 "https://user:pass@example.com/",
+             }) {
+          CHECK(!ws.ResolveFavoriteOpenUrl(bad_open, &resolved_url, &existing_tid));
+        }
+
+        // AddTab / PushClosedTab sanitize / reject disallowed URLs
+        auto& bad_tab = ws.AddTab(sp1, "javascript:alert(1)", "Evil");
+        CHECK(bad_tab.url == "qi://ui/newtab.html");
+        const size_t closed_before = ws.ClosedStack().size();
+        ws.PushClosedTab("javascript:alert(1)", "Bad", sp1);
+        ws.PushClosedTab("data:text/html,x", "Bad2", sp1);
+        CHECK(ws.ClosedStack().size() == closed_before);
+
+        // NaN / Inf split_ratio stays clamped and produces valid JSON
+        ws.SetSplitRatio(std::numeric_limits<double>::quiet_NaN());
+        CHECK(ws.SplitRatio() >= 0.2 && ws.SplitRatio() <= 0.8);
+        ws.SetSplitRatio(std::numeric_limits<double>::infinity());
+        CHECK(ws.SplitRatio() >= 0.2 && ws.SplitRatio() <= 0.8);
+        std::string ws_json = ws.ToJson();
+        CHECK(ws_json.find("nan") == std::string::npos);
+        CHECK(ws_json.find("inf") == std::string::npos);
+
+        // Verify 0600 permissions and no leftover .qi.tmp.* files
+        ws.Save();
+        struct stat wst {};
+        CHECK(::lstat((ws_dir / "workspace.json").c_str(), &wst) == 0 &&
+              (wst.st_mode & 0777) == 0600);
+        for (const auto& entry : fs::directory_iterator(ws_dir)) {
+          CHECK(entry.path().filename().string().find(".qi.tmp.") == std::string::npos);
+        }
+
+        // Tampered workspace.json on Load() AND external-tamper Save() merge
+        const std::string tampered_json = R"JSON({
+          "version": 2,
+          "next_id": 50,
+          "spaces": [
+            {"id":"s1","name":"Main","icon":"M","color_key":"blue","profile":"../escape"}
+          ],
+          "favorites": [
+            {"id":"f1","url":"javascript:alert(1)","title":"XSS","favicon":""},
+            {"id":"f2","url":"file:///etc/passwd","title":"File","favicon":""},
+            {"id":"f3","url":"HTTPS://Good.Example/ok","title":"Good","favicon":"data:image/svg+xml;base64,PHN2Zz4="}
+          ],
+          "folders": [],
+          "tabs": [
+            {"id":"t1","space_id":"s1","url":"javascript:alert(1)","pinned_url":"javascript:alert(3)","title":"Bad","favicon":"javascript:alert(2)","pinned":true,"blocked_count":-5}
+          ],
+          "windows": [
+            {
+              "id":"w1",
+              "active_space_id":"s1",
+              "active_tab_id":"t1",
+              "split_tab_id":"",
+              "split_ratio":0.5,
+              "tab_ids":["t1"]
+            }
+          ],
+          "archive": [
+            {"id":"a1","url":"javascript:alert(1)","title":"BadArch","space_id":"s1","space_name":"Main","archived_at":1},
+            {"id":"a2","url":"https://good-arch.example/","title":"GoodArch","space_id":"s1","space_name":"Main","archived_at":2}
+          ],
+          "closed_stack": [
+            {"url":"data:text/html,evil","title":"BadClosed","space_id":"s1"},
+            {"url":"https://good-closed.example/","title":"GoodClosed","space_id":"s1"}
+          ]
+        })JSON";
+
+        // First test external-tamper Save() merge on an already-loaded workspace
+        {
+          std::ofstream f(ws_dir / "workspace.json", std::ios::binary | std::ios::trunc);
+          f << tampered_json;
+        }
+        ws.Save();
+        std::string merged_raw = ReadAllStr(ws_dir / "workspace.json");
+        CHECK(merged_raw.find("javascript:alert") == std::string::npos);
+        CHECK(merged_raw.find("image/svg+xml") == std::string::npos);
+        CHECK(merged_raw.find("data:text/html") == std::string::npos);
+
+        // Next test clean Load() directly from tampered workspace.json
+        {
+          fs::path ws_tamper_dir = tmp / "ws-tamper-load";
+          fs::create_directories(ws_tamper_dir);
+          {
+            std::ofstream f(ws_tamper_dir / "workspace.json", std::ios::binary | std::ios::trunc);
+            f << tampered_json;
+          }
+          qi::Workspace::ResetStore();
+          qi::Workspace loaded_ws;
+          loaded_ws.Load(ws_tamper_dir.string(), "Default", "w1");
+          CHECK(loaded_ws.Spaces().size() == 1);
+          CHECK(loaded_ws.Spaces()[0].profile_dir == "Default");
+          CHECK(loaded_ws.Favorites().size() == 1);
+          CHECK(loaded_ws.Favorites()[0].url == "https://Good.Example/ok");
+          CHECK(loaded_ws.Favorites()[0].favicon.empty());
+          CHECK(loaded_ws.Tabs().size() == 1);
+          CHECK(loaded_ws.Tabs()[0].url == "qi://ui/newtab.html");
+          CHECK(loaded_ws.Tabs()[0].pinned_url == "qi://ui/newtab.html");
+          CHECK(loaded_ws.Tabs()[0].favicon.empty());
+          CHECK(loaded_ws.Tabs()[0].blocked_count == 0);
+          CHECK(loaded_ws.Archive().size() == 1);
+          CHECK(loaded_ws.Archive()[0].url == "https://good-arch.example/");
+          CHECK(loaded_ws.ClosedStack().size() == 1);
+          CHECK(loaded_ws.ClosedStack()[0].url == "https://good-closed.example/");
+          // RestoreArchived succeeds for valid entry
+          auto* restored = loaded_ws.RestoreArchived("a2");
+          CHECK(restored != nullptr && restored->url == "https://good-arch.example/");
+          CHECK(loaded_ws.RestoreArchived("missing-id") == nullptr);
+        }
+
+        // Workspace::Save & MarkCleanExit refuse symlinks
+        {
+          fs::path ws_sym_dir = tmp / "ws-symlink";
+          fs::create_directories(ws_sym_dir);
+          fs::path victim = tmp / "ws-victim.txt";
+          {
+            std::ofstream f(victim);
+            f << "KEEP_INTACT";
+          }
+          fs::create_symlink(victim, ws_sym_dir / "workspace.json");
+          fs::create_symlink(victim, ws_sym_dir / "clean-exit");
+          qi::Workspace::ResetStore();
+          qi::Workspace sym_ws;
+          sym_ws.Load(ws_sym_dir.string(), "Default");
+          sym_ws.AddFavorite("https://example.com/", "Ex", "");
+          sym_ws.Save();
+          qi::Workspace::MarkCleanExit();
+          CHECK(ReadAllStr(victim) == "KEEP_INTACT");
+          qi::Workspace::ResetStore();
+        }
+      }
+
+      // 20e. Peer bridge helpers: NormalizeTabUrl, NormalizePopupUrl, internal qi/chrome/ext,
+      // IsAllowedTrackedPath, and hardened ValidateProfileFolderName
+      {
+        CHECK(qi::NormalizeTabUrl("https://example.com/a", &norm) &&
+              norm == "https://example.com/a");
+        CHECK(qi::NormalizeTabUrl("HTTP://localhost:3000", &norm) &&
+              norm == "http://localhost:3000");
+        CHECK(qi::NormalizeTabUrl("qi://ui/settings.html#agent", &norm) &&
+              norm == "qi://ui/settings.html#agent");
+        CHECK(qi::NormalizeTabUrl("chrome://settings/privacy", &norm) &&
+              norm == "chrome://settings/privacy");
+        // Native Chromium siteDetails query (%2F) & email search (@) must work
+        CHECK(qi::NormalizeTabUrl(
+                  "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com", &norm) &&
+              norm == "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com");
+        CHECK(qi::NormalizeTabUrl("chrome://settings/?search=user@example.com", &norm) &&
+              norm == "chrome://settings/?search=user@example.com");
+        CHECK(qi::NormalizeTabUrl("about:blank", &norm) && norm == "about:blank");
+        CHECK(qi::NormalizeTabUrl("file:///tmp/My Doc.html", &norm) &&
+              norm == "file:///tmp/My Doc.html");
+        CHECK(qi::NormalizeTabUrl("view-source:https://example.com/a", &norm) &&
+              norm == "view-source:https://example.com/a");
+        for (const char* bad_tab_url : {
+                 "",
+                 "javascript:alert(1)",
+                 "data:text/html,hi",
+                 "vbscript:x",
+                 "blob:https://example.com/1",
+                 "qi://settings",
+                 "qi://ui/../etc/passwd",
+                 "qi://ui/%2e%2e/x",
+                 "qi://ui/sub/a.html",
+                 "chrome://crash",
+                 "chrome://crash.",
+                 "chrome://kill",
+                 "chrome://inducebrowsercrashforrealz",
+                 "chrome://user@settings",
+                 "chrome://settings/../crash",
+                 "chrome://settings/%2e%2e",
+                 "chrome://settings/?a=%00",
+                 "chrome://settings\\x",
+                 "about:srcdoc",
+                 "file://evil.com/share",
+                 "view-source: https://example.com",
+                 "view-source:javascript:alert(1)",
+                 "view-source:file:///etc/passwd",
+                 "view-source:qi://ui/settings.html",
+                 "view-source:chrome://crash",
+                 "view-source:view-source:https://example.com",
+             }) {
+          CHECK(!qi::NormalizeTabUrl(bad_tab_url, &norm));
+        }
+
+        // NormalizePopupUrl: "" -> "about:blank" (never "qi://ui/newtab.html")
+        CHECK(qi::NormalizePopupUrl("", &norm) && norm == "about:blank");
+        CHECK(qi::NormalizePopupUrl("ABOUT:blank", &norm) && norm == "about:blank");
+        CHECK(qi::NormalizePopupUrl("HTTPS://Example.COM/pop", &norm) &&
+              norm == "https://Example.COM/pop");
+        for (const char* bad_pop : {
+                 "about:srcdoc",
+                 "javascript:alert(1)",
+                 "data:text/html,x",
+                 "file:///etc/passwd",
+                 "qi://ui/settings.html",
+                 "chrome://settings",
+                 "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html",
+             }) {
+          CHECK(!qi::NormalizePopupUrl(bad_pop, &norm));
+        }
+
+        // IsSafeInternalQiPage exact boundary check
+        CHECK(qi::IsSafeInternalQiPage("qi://ui/settings.html", "settings.html"));
+        CHECK(qi::IsSafeInternalQiPage("QI://UI/settings.html#privacy", "settings.html"));
+        CHECK(qi::IsSafeInternalQiPage("qi://ui/settings.html?tab=1", "settings.html"));
+        CHECK(!qi::IsSafeInternalQiPage("qi://ui/settings.html.evil.js", "settings.html"));
+        CHECK(!qi::IsSafeInternalQiPage("qi://ui/settings.html/extra", "settings.html"));
+        CHECK(!qi::IsSafeInternalQiPage("qi://ui/sidebar.html", "settings.html"));
+        CHECK(!qi::IsSafeInternalQiPage("qi://ui/../settings.html", "settings.html"));
+
+        // IsSafeChromeExtensionUrl
+        CHECK(qi::IsSafeChromeExtensionUrl(
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/popup.html"));
+        CHECK(!qi::IsSafeChromeExtensionUrl("chrome-extension://short/popup.html"));
+        CHECK(!qi::IsSafeChromeExtensionUrl(
+            "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/popup.html"));
+        CHECK(!qi::IsSafeChromeExtensionUrl(
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/../etc/passwd"));
+        CHECK(!qi::IsSafeChromeExtensionUrl(
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/%2e%2e/a"));
+
+        // IsAllowedTrackedPath: regular file match, symlink refusal, untracked/traversal refusal
+        {
+          fs::path dl_dir = tmp / "downloads-test";
+          fs::create_directories(dl_dir);
+          fs::path dl_file = dl_dir / "report.pdf";
+          fs::path other_file = dl_dir / "other.pdf";
+          {
+            std::ofstream f(dl_file);
+            f << "PDF";
+          }
+          {
+            std::ofstream f(other_file);
+            f << "OTHER";
+          }
+          fs::path dl_sym = dl_dir / "link.pdf";
+          fs::create_symlink(dl_file, dl_sym);
+          std::vector<std::string> tracked = {dl_file.string()};
+          std::string matched;
+          CHECK(qi::IsAllowedTrackedPath(dl_file.string(), tracked, &matched));
+          CHECK(matched == fs::canonical(dl_file).string());
+          CHECK(!qi::IsAllowedTrackedPath(dl_sym.string(), tracked, &matched));
+          CHECK(!qi::IsAllowedTrackedPath(other_file.string(), tracked, &matched));
+          CHECK(!qi::IsAllowedTrackedPath("report.pdf", tracked, &matched));
+          CHECK(!qi::IsAllowedTrackedPath((dl_dir / ".." / "downloads-test" / "report.pdf").string(),
+                                          tracked, &matched));
+          CHECK(!qi::IsAllowedTrackedPath(dl_file.string() + std::string("\0x", 2), tracked,
+                                          &matched));
+          // Swapped tracked file replaced by symlink must also fail
+          fs::remove(dl_file);
+          fs::create_symlink(other_file, dl_file);
+          CHECK(!qi::IsAllowedTrackedPath(dl_file.string(), tracked, &matched));
+        }
+
+        // Hardened ValidateProfileFolderName
+        CHECK(qi::ValidateProfileFolderName("Default"));
+        CHECK(qi::ValidateProfileFolderName("Profile 1"));
+        CHECK(qi::ValidateProfileFolderName("Work_2"));
+        for (const std::string& bad_prof : std::vector<std::string>{
+                 "", ".", "..", "a..b", " Default", "Default ", "   ",
+                 "a/b", "a\\b", "a%20b", "a+b", "a?b", "a#b", "a\nb",
+                 std::string("a\0b", 3), std::string(256, 'a'),
+             }) {
+          CHECK(!qi::ValidateProfileFolderName(bad_prof));
+        }
+      }
     }
   }
 }

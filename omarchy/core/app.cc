@@ -2,6 +2,7 @@
 // Handles custom qi:// scheme registration, Wayland & Chrome flags forwarding,
 // live Omarchy theme watcher startup, and the trusted window.qi V8 IPC bridge.
 #include "blocker.h"
+#include "config.h"
 #include "page_helper.h"
 #include "profile_compat.h"
 #include "qi.h"
@@ -249,7 +250,7 @@ class QiApp : public CefApp,
     if (!browser || !frame || !frame->IsMain() || !context) return;
     std::string url = frame->GetURL().ToString();
 
-    if (url.rfind("qi://ui/", 0) == 0) {
+    if (IsSafeInternalQiUrl(url)) {
       auto global = context->GetGlobal();
       auto handler = new QiUiV8Handler(browser);
       global->SetValue("__qiInvoke", CefV8Value::CreateFunction("__qiInvoke", handler),

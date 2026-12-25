@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace qi {
 
@@ -35,6 +36,40 @@ Config LoadConfig(const std::string& path = "");
 bool SaveConfig(const Config& cfg, const std::string& path = "");
 const Config& CurrentConfig();
 void UpdateConfig(const Config& cfg);
+void ResetConfigForTest();
+
+// URL, favicon, config & path validation helpers (pure C++, CEF-free).
+bool IsValidSidebarMode(const std::string& mode);
+bool IsValidEnvVarName(const std::string& name);
+bool NormalizeWebUrl(const std::string& raw,
+                     std::string* out = nullptr,
+                     bool allow_userinfo = false);
+bool IsSafeWebUrl(const std::string& raw, bool allow_userinfo = false);
+std::string SanitizeFaviconUrl(const std::string& raw);
+bool NormalizeSearchTemplateUrl(const std::string& raw, std::string* out = nullptr);
+bool IsSafeSearchTemplateUrl(const std::string& raw);
+bool NormalizeAgentEndpointUrl(const std::string& raw, std::string* out = nullptr);
+bool IsSafeAgentEndpointUrl(const std::string& raw);
+std::string BuildAgentCompletionsUrl(const std::string& raw_endpoint);
+
+bool IsSafeInternalQiUrl(const std::string& raw);
+bool IsSafeInternalQiPage(const std::string& raw, const std::string& page_filename);
+bool IsSafeChromeUrl(const std::string& raw);
+bool IsSafeAboutUrl(const std::string& raw);
+bool IsSafeLocalFileUrl(const std::string& raw, bool allow_spaces = true);
+bool IsSafeChromeExtensionUrl(const std::string& raw);
+bool NormalizeTabUrl(const std::string& raw, std::string* out = nullptr);
+bool NormalizePopupUrl(const std::string& raw, std::string* out = nullptr);
+
+bool ApplyConfigUpdateJson(const Config& base,
+                           const std::string& patch_json,
+                           Config* out,
+                           std::string* error = nullptr,
+                           bool* acp_custom_changed = nullptr);
+
+bool IsAllowedTrackedPath(const std::string& requested_path,
+                          const std::vector<std::string>& tracked_paths,
+                          std::string* matched_canonical_out = nullptr);
 
 // URL & search helpers
 bool LooksLikeUrl(const std::string& input);

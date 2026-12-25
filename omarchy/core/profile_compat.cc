@@ -496,8 +496,16 @@ std::string CanonicalBrowserRootId(const std::string& raw) {
 }
 
 bool ValidateProfileFolderName(const std::string& name) {
-  return !name.empty() && name != "." && name != ".." &&
-         name.find('/') == std::string::npos && name.find('\\') == std::string::npos;
+  if (name.empty() || name.size() > 255) return false;
+  if (name == "." || name == ".." || name.find("..") != std::string::npos) return false;
+  if (name.front() == ' ' || name.back() == ' ') return false;
+  bool has_non_space = false;
+  for (unsigned char c : name) {
+    if (c < 0x20 || c == 0x7f) return false;
+    if (c == '/' || c == '\\' || c == '%' || c == '+' || c == '?' || c == '#') return false;
+    if (c != ' ') has_non_space = true;
+  }
+  return has_non_space;
 }
 
 bool IsFlatpakOrSnapPath(const std::string& path) {

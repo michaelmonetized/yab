@@ -357,12 +357,14 @@ void StartAgentCompletion(const std::string&,
                           std::function<void(const std::string& delta)> on_delta,
                           std::function<void(bool ok, const std::string& error)> on_done) {
   const Config& cfg = CurrentConfig();
-  std::string endpoint = cfg.agent_endpoint;
-  while (!endpoint.empty() && endpoint.back() == '/') endpoint.pop_back();
-  std::string url = endpoint + "/chat/completions";
+  std::string url = BuildAgentCompletionsUrl(cfg.agent_endpoint);
+  if (url.empty()) {
+    if (on_done) on_done(false, "Invalid agent endpoint URL");
+    return;
+  }
 
   std::string key = ResolveAgentApiKey(cfg);
-  std::string ep_host = Blocker::ExtractHost(endpoint);
+  std::string ep_host = Blocker::ExtractHost(url);
   bool is_local = (ep_host == "localhost" || ep_host == "127.0.0.1" || ep_host == "[::1]");
   if (key.empty() && !is_local) {
     if (on_done) {

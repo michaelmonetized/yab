@@ -5,6 +5,7 @@
 #include "qi.h"
 #include "shortcuts.h"
 
+#include <cctype>
 #include <filesystem>
 
 #include "include/cef_client.h"
@@ -56,6 +57,30 @@ bool FilterUnhandledCtrlKey(const CefKeyEvent& event) {
   const bool alt = (event.modifiers & EVENTFLAG_ALT_DOWN) != 0;
   const bool shift = (event.modifiers & EVENTFLAG_SHIFT_DOWN) != 0;
   return ShouldSwallowUnhandledCtrlChord(event.windows_key_code, super, ctrl, alt, shift);
+}
+
+std::string LowerAscii(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
+std::string SanitizeDownloadFilename(const std::string& raw) {
+  size_t sep = raw.find_last_of("/\\");
+  std::string base = (sep == std::string::npos) ? raw : raw.substr(sep + 1);
+  std::string clean;
+  clean.reserve(base.size());
+  for (unsigned char c : base) {
+    if (c < 0x20 || c == 0x7f || c == '/' || c == '\\') continue;
+    clean.push_back(static_cast<char>(c));
+  }
+  while (!clean.empty() && clean.front() == ' ') clean.erase(clean.begin());
+  while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+  if (clean.empty() || clean == "." || clean == "..") {
+    return "download";
+  }
+  return clean;
 }
 
 class BlockerResourceHandler : public CefResourceRequestHandler {
@@ -140,7 +165,15 @@ class PageClientImpl : public CefClient,
 
   void OnFaviconURLChange(CefRefPtr<CefBrowser> browser,
                           const std::vector<CefString>& icon_urls) override {
-    if (!icon_urls.empty()) OnPageFavicon(browser, icon_urls.front().ToString());
+    std::string best;
+    for (const auto& u : icon_urls) {
+      std::string safe = SanitizeFaviconUrl(u.ToString());
+      if (!safe.empty()) {
+        best = std::move(safe);
+        break;
+      }
+    }
+    OnPageFavicon(browser, best);
   }
 
   void OnStatusMessage(CefRefPtr<CefBrowser> browser, const CefString& value) override {
@@ -203,6 +236,29 @@ class PageClientImpl : public CefClient,
     return OnPageBeforeUnload(browser, callback);
   }
 
+  bool OnBeforeBrowse(CefRefPtr<CefBrowser>,
+                      CefRefPtr<CefFrame> frame,
+                      CefRefPtr<CefRequest> request,
+                      bool,
+                      bool) override {
+    if (!request) return false;
+    std::string url = request->GetURL().ToString();
+    std::string lo = LowerAscii(url);
+    // PageClient never hosts privileged qi:// pages (neither main frame nor subframes).
+    if (lo.rfind("qi:", 0) == 0) return true;
+    // Block navigation to Chromium debug/crash chrome:// or about: hosts in both
+    // main frames and subframes while keeping normal subframe <iframe srcdoc> and
+    // <iframe src="about:blank"> working.
+    const bool is_subframe = (frame && !frame->IsMain());
+    if (lo.rfind("chrome://", 0) == 0 && !IsSafeChromeUrl(url)) return true;
+    if (lo.rfind("about:", 0) == 0) {
+      if (!(is_subframe && (lo == "about:srcdoc" || lo == "about:blank")) && !IsSafeAboutUrl(url)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
       CefRefPtr<CefBrowser> browser,
       CefRefPtr<CefFrame>,
@@ -225,16 +281,17 @@ class PageClientImpl : public CefClient,
                         CefRefPtr<CefBeforeDownloadCallback> callback) override {
     std::string dir = HomeDir() + "/Downloads";
     MakeDirs(dir);
-    std::string name = suggested_name.ToString();
-    if (name.empty()) name = "download";
+    std::string name = SanitizeDownloadFilename(suggested_name.ToString());
     // Avoid overwriting existing file
     fs::path p = fs::path(dir) / name;
-    if (fs::exists(p)) {
+    std::error_code ec;
+    if (fs::exists(p, ec)) {
       std::string stem = p.stem().string();
       std::string ext = p.extension().string();
       for (int i = 1; i < 1000; ++i) {
         fs::path cand = fs::path(dir) / (stem + " (" + std::to_string(i) + ")" + ext);
-        if (!fs::exists(cand)) { p = cand; break; }
+        ec.clear();
+        if (!fs::exists(cand, ec)) { p = cand; break; }
       }
     }
     callback->Continue(p.string(), false);
@@ -270,9 +327,16 @@ class PageClientImpl : public CefClient,
                      CefRefPtr<CefDictionaryValue>&,
                      bool*) override {
     std::string url = target_url.ToString();
-    // Always let Chrome handle extension popups (LastPass!) and modal JS popups natively.
-    if (url.rfind("chrome-extension://", 0) == 0 || disposition == CEF_WOD_NEW_POPUP) {
+    // Always let Chrome handle strictly validated extension popups (LastPass!) natively.
+    if (IsSafeChromeExtensionUrl(url)) {
       return false;
+    }
+    // For modal JS popups, allow native handling ONLY for empty/about:blank/http(s) URLs;
+    // cancel disallowed schemes (qi://, chrome://, file://, javascript:, data:, etc.).
+    if (disposition == CEF_WOD_NEW_POPUP) {
+      std::string norm;
+      if (url.empty() || NormalizePopupUrl(url, &norm)) return false;
+      return true;
     }
     return HandlePagePopup(browser, url, disposition);
   }
@@ -306,16 +370,13 @@ class PageClientImpl : public CefClient,
                                 CefRefPtr<CefFrame> frame,
                                 CefProcessId,
                                 CefRefPtr<CefProcessMessage> message) override {
-    if (!message) return false;
+    if (!message || !frame || !frame->IsMain()) return false;
     std::string mname = message->GetName().ToString();
     if (mname == "qi.page.event") {
       return OnPageHelperMessage(browser, message->GetArgumentList()->GetString(0),
                                  message->GetArgumentList());
     }
-    if (mname == "qi.ui.invoke" && frame && frame->IsMain() &&
-        frame->GetURL().ToString().rfind("qi://ui/", 0) == 0) {
-      return OnUiBridgeMessage(browser, "invoke", message->GetArgumentList());
-    }
+    // PageClient never serves privileged qi:// WebUI; unconditionally reject qi.ui.invoke.
     return false;
   }
 
@@ -329,6 +390,7 @@ class UiClientImpl : public CefClient,
                      public CefInputHandler,
 #endif
                      public CefLifeSpanHandler,
+                     public CefRequestHandler,
                      public CefCommandHandler {
  public:
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
@@ -336,7 +398,17 @@ class UiClientImpl : public CefClient,
   CefRefPtr<CefInputHandler> GetInputHandler() override { return this; }
 #endif
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
   CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
+
+  bool OnBeforeBrowse(CefRefPtr<CefBrowser>,
+                      CefRefPtr<CefFrame>,
+                      CefRefPtr<CefRequest> request,
+                      bool,
+                      bool) override {
+    if (!request) return true;
+    return !IsSafeInternalQiUrl(request->GetURL().ToString());
+  }
 
   bool OnChromeCommand(CefRefPtr<CefBrowser> browser,
                        int command_id,
@@ -373,11 +445,12 @@ class UiClientImpl : public CefClient,
 #endif
 
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
-                                CefRefPtr<CefFrame>,
+                                CefRefPtr<CefFrame> frame,
                                 CefProcessId,
                                 CefRefPtr<CefProcessMessage> message) override {
-    if (!message) return false;
-    if (message->GetName().ToString() == "qi.ui.invoke") {
+    if (!message || !frame || !frame->IsMain()) return false;
+    if (message->GetName().ToString() == "qi.ui.invoke" &&
+        IsSafeInternalQiUrl(frame->GetURL().ToString())) {
       return OnUiBridgeMessage(browser, "invoke", message->GetArgumentList());
     }
     return false;
