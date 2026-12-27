@@ -1,9 +1,18 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
 namespace qi {
+
+inline constexpr size_t kMaxAcpIdBytes = 128;
+inline constexpr size_t kMaxAcpModelIdBytes = 256;
+inline constexpr size_t kMaxAcpEffortBytes = 64;
+inline constexpr size_t kMaxAcpCustomCommandBytes = 1024;
+inline constexpr size_t kMaxAcpCustomArgsBytes = 4096;
+inline constexpr size_t kMaxAcpCustomArgsCount = 64;
+inline constexpr size_t kMaxAcpCustomArgItemBytes = 1024;
 
 struct Config {
   std::string search = "https://duckduckgo.com/?q={}";
@@ -54,12 +63,29 @@ std::string BuildAgentCompletionsUrl(const std::string& raw_endpoint);
 
 bool IsSafeInternalQiUrl(const std::string& raw);
 bool IsSafeInternalQiPage(const std::string& raw, const std::string& page_filename);
+std::string ExtractInternalQiPageName(const std::string& raw);
 bool IsSafeChromeUrl(const std::string& raw);
 bool IsSafeAboutUrl(const std::string& raw);
 bool IsSafeLocalFileUrl(const std::string& raw, bool allow_spaces = true);
 bool IsSafeChromeExtensionUrl(const std::string& raw);
 bool NormalizeTabUrl(const std::string& raw, std::string* out = nullptr);
 bool NormalizePopupUrl(const std::string& raw, std::string* out = nullptr);
+
+// ACP identifier, custom command/args, and path-component validators (shared across config/acp/shell).
+bool HasControlOrInvisibleUnicode(const std::string& s);
+bool HasDotOrDotDotComponent(const std::string& path);
+bool IsValidAcpIdentifier(const std::string& raw, size_t max_len = kMaxAcpIdBytes);
+bool IsValidAcpModelId(const std::string& raw);
+bool IsValidAcpEffort(const std::string& raw);
+bool IsDisallowedCustomAcpBinaryName(const std::string& name);
+bool NormalizeAcpCustomCommand(const std::string& raw,
+                               std::string* normalized_out = nullptr,
+                               std::string* error_out = nullptr);
+bool IsValidAcpCustomCommand(const std::string& raw);
+bool ParseAcpCustomArgs(const std::string& raw,
+                        std::vector<std::string>* args_out = nullptr,
+                        std::string* error_out = nullptr);
+bool IsValidAcpCustomArgs(const std::string& raw);
 
 bool ApplyConfigUpdateJson(const Config& base,
                            const std::string& patch_json,

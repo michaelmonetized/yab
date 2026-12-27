@@ -372,7 +372,9 @@ class QiWindow : public CefBaseRefCounted {
 
   // Live Alloy views keyed by tab_id
   std::map<std::string, CefRefPtr<CefBrowserView>> alloy_views;
-  std::set<std::string> ui_alloy_tabs;
+  // Immutable lowercased qi://ui/<page>.html filename bound to each UiClient Alloy tab at creation.
+  // Prevents same-origin history.replaceState("/settings.html") spoofing across qi://ui/*.html pages.
+  std::map<std::string, std::string> ui_alloy_tab_pages;
   std::vector<std::pair<int, CefRefPtr<CefBrowserView>>> pending_closed_views;
   std::string focused_pane = "primary";  // "primary" or "split"
 
@@ -476,6 +478,7 @@ class QiWindow : public CefBaseRefCounted {
   TabModel* FocusedTab();
   std::string TabIdForBrowser(CefRefPtr<CefBrowser> b);
   bool IsPeekBrowser(CefRefPtr<CefBrowser> b);
+  bool IsUiAlloyPageBrowser(CefRefPtr<CefBrowser> b, const std::string& page_filename) const;
   bool OwnsBrowser(CefRefPtr<CefBrowser> b);
   bool OwnsBrowserExact(CefRefPtr<CefBrowser> b);
 
@@ -993,6 +996,19 @@ bool QiWindow::IsPeekBrowser(CefRefPtr<CefBrowser> b) {
          peek_page_view->GetBrowser()->IsSame(b);
 }
 
+bool QiWindow::IsUiAlloyPageBrowser(CefRefPtr<CefBrowser> b,
+                                    const std::string& page_filename) const {
+  if (!b || !b->GetMainFrame()) return false;
+  std::string target = Lower(page_filename);
+  if (!IsSafeInternalQiPage(b->GetMainFrame()->GetURL().ToString(), target)) return false;
+  for (const auto& [tid, view] : alloy_views) {
+    if (!view || !view->GetBrowser() || !view->GetBrowser()->IsSame(b)) continue;
+    auto pit = ui_alloy_tab_pages.find(tid);
+    return pit != ui_alloy_tab_pages.end() && pit->second == target;
+  }
+  return false;
+}
+
 bool QiWindow::OwnsBrowser(CefRefPtr<CefBrowser> b) {
   if (!b) return false;
   auto match = [&](CefRefPtr<CefBrowserView> v) {
@@ -1382,7 +1398,8 @@ CefRefPtr<CefBrowserView> QiWindow::EnsureViewForTab(TabModel& tab) {
 
   CefBrowserSettings bs;
   bs.background_color = CurrentTheme().Argb("background", 0xFF1E1E2Eu);
-  bool is_qi_page = IsSafeInternalQiUrl(tab.url);
+  std::string qi_page = ExtractInternalQiPageName(tab.url);
+  bool is_qi_page = !qi_page.empty();
   auto view = CefBrowserView::CreateBrowserView(
       is_qi_page ? UiClient() : PageClient(),
       tab.url,
@@ -1391,8 +1408,8 @@ CefRefPtr<CefBrowserView> QiWindow::EnsureViewForTab(TabModel& tab) {
       ContextForTab(tab),
       new SizedBrowserViewDelegate());
   alloy_views[tab.id] = view;
-  if (is_qi_page) ui_alloy_tabs.insert(tab.id);
-  else ui_alloy_tabs.erase(tab.id);
+  if (is_qi_page) ui_alloy_tab_pages[tab.id] = qi_page;
+  else ui_alloy_tab_pages.erase(tab.id);
   tab.sleeping = false;
   primary_stack->AddChildView(view);
   return view;
@@ -1672,7 +1689,7 @@ std::string QiWindow::OpenTab(const std::string& raw_url,
 }
 
 void QiWindow::ReleaseAlloyView(const std::string& tab_id) {
-  ui_alloy_tabs.erase(tab_id);
+  ui_alloy_tab_pages.erase(tab_id);
   auto it = alloy_views.find(tab_id);
   if (it == alloy_views.end()) return;
   auto v = it->second;
@@ -1708,7 +1725,7 @@ void QiWindow::FinishClosedView(int browser_id) {
 }
 
 void QiWindow::CloseTabFromDoClose(const std::string& tab_id) {
-  ui_alloy_tabs.erase(tab_id);
+  ui_alloy_tab_pages.erase(tab_id);
   auto it = alloy_views.find(tab_id);
   CefRefPtr<CefBrowserView> v;
   int bid = 0;
@@ -1951,9 +1968,12 @@ bool QiWindow::NavigateTabToNormalizedUrl(const std::string& tab_id, const std::
   }
 
   // Strictly maintain the UiClient vs PageClient security boundary across
-  // Alloy views AND when transitioning off chrome_view onto a qi:// UI page!
-  bool want_ui = IsSafeInternalQiUrl(url);
-  bool was_ui = ui_alloy_tabs.count(tab_id) > 0;
+  // Alloy views, per-page qi://ui/<page>.html isolation, AND when transitioning off chrome_view!
+  std::string want_qi_page = ExtractInternalQiPageName(url);
+  bool want_ui = !want_qi_page.empty();
+  auto pit = ui_alloy_tab_pages.find(tab_id);
+  std::string cur_qi_page = (pit != ui_alloy_tab_pages.end()) ? pit->second : "";
+  bool was_ui = !cur_qi_page.empty();
   bool needs_chrome = NeedsChromeHost(url);
 
   if (needs_chrome && tab_id != chrome_tab_id && chrome_view) {
@@ -1990,7 +2010,8 @@ bool QiWindow::NavigateTabToNormalizedUrl(const std::string& tab_id, const std::
     return true;
   }
 
-  if (want_ui != was_ui && tab_id != chrome_tab_id) {
+  if ((want_ui != was_ui || (want_ui && want_qi_page != cur_qi_page)) &&
+      tab_id != chrome_tab_id) {
     ReleaseAlloyView(tab_id);
     tab->url = url;
     tab->blocked_count = 0;
@@ -2248,8 +2269,12 @@ void QiWindow::ToggleAgent(int force_state) {
   BroadcastState();
   if (agent_open && agent_view && agent_view->GetBrowser() && agent_view->GetBrowser()->GetHost()) {
     Acp().EnsureConnected(CurrentConfig());
-    SendUiEvent(agent_view, "opened", BuildBootstrapJson());
-    SendUiEvent(agent_view, "agent.acp.state", Acp().SnapshotJson());
+    if (agent_view->GetBrowser()->GetMainFrame() &&
+        IsSafeInternalQiPage(agent_view->GetBrowser()->GetMainFrame()->GetURL().ToString(),
+                             "agent.html")) {
+      SendUiEvent(agent_view, "opened", BuildBootstrapJson());
+      SendUiEvent(agent_view, "agent.acp.state", Acp().SnapshotJson());
+    }
     agent_view->GetBrowser()->GetHost()->SetFocus(true);
   }
 }
@@ -2632,12 +2657,33 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
                            int call_id,
                            const std::string& method,
                            const std::string& params_json) {
-  auto parsed = params_json.empty() ? nullptr : CefParseJSON(params_json, JSON_PARSER_RFC);
-  CefRefPtr<CefDictionaryValue> p =
-      (parsed && parsed->GetType() == VTYPE_DICTIONARY) ? parsed->GetDictionary() : CefDictionaryValue::Create();
-
   auto ok = [&](const std::string& json = "{\"ok\":true}") { SendUiReply(sender, call_id, true, json); };
   auto fail = [&](const std::string& err) { SendUiReply(sender, call_id, false, err); };
+
+  // Enforce pre-parse payload bounds before invoking CefParseJSON on the UI thread.
+  static constexpr size_t kMaxUiRpcParamsBytes = 2 * 1024 * 1024;
+  static constexpr size_t kMaxAcpControlParamsBytes = 64 * 1024;
+  if (params_json.size() > kMaxUiRpcParamsBytes) {
+    fail("IPC payload exceeds maximum size");
+    return;
+  }
+  if (method.rfind("agent.acp.", 0) == 0 && method != "agent.acp.prompt" &&
+      params_json.size() > kMaxAcpControlParamsBytes) {
+    fail("ACP IPC payload exceeds maximum size");
+    return;
+  }
+
+  CefRefPtr<CefDictionaryValue> p;
+  if (params_json.empty()) {
+    p = CefDictionaryValue::Create();
+  } else {
+    auto parsed = CefParseJSON(params_json, JSON_PARSER_RFC);
+    if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) {
+      fail("Invalid IPC parameters");
+      return;
+    }
+    p = parsed->GetDictionary();
+  }
 
   if (method == "app.bootstrap") { ok(BuildBootstrapJson()); return; }
   if (method == "theme.get") { ok(CurrentTheme().ToJson()); return; }
@@ -3199,11 +3245,17 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   }
 
   // ---- Config & Blocker ----
+  auto is_agent_view_sender = [&]() -> bool {
+    return sender && sender->GetMainFrame() && agent_view && agent_view->GetBrowser() &&
+           agent_view->GetBrowser()->IsSame(sender) &&
+           IsSafeInternalQiPage(sender->GetMainFrame()->GetURL().ToString(), "agent.html");
+  };
+  auto is_settings_ui_sender = [&]() -> bool {
+    return IsUiAlloyPageBrowser(sender, "settings.html");
+  };
+
   if (method == "config.update") {
-    const bool from_settings =
-        sender && sender->GetMainFrame() &&
-        IsSafeInternalQiPage(sender->GetMainFrame()->GetURL().ToString(), "settings.html");
-    if (!from_settings) {
+    if (!is_settings_ui_sender()) {
       fail("Unauthorized");
       return;
     }
@@ -3254,6 +3306,15 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "agent.acp.list" || method == "agent.acp.status") {
+    if (!is_agent_view_sender() && !is_settings_ui_sender()) {
+      fail("Unauthorized");
+      return;
+    }
+    if ((p->HasKey("refresh") && p->GetType("refresh") != VTYPE_BOOL) ||
+        (p->HasKey("autoConnect") && p->GetType("autoConnect") != VTYPE_BOOL)) {
+      fail("Invalid ACP status parameters");
+      return;
+    }
     if (p->GetBool("refresh")) {
       Acp().RefreshHarnesses(CurrentConfig());
     }
@@ -3268,66 +3329,139 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "agent.acp.selectHarness") {
-    std::string hid = p->GetString("id");
+    if (!is_agent_view_sender() && !is_settings_ui_sender()) {
+      fail("Unauthorized");
+      return;
+    }
+    if (!p->HasKey("id") || p->GetType("id") != VTYPE_STRING ||
+        (p->HasKey("force") && p->GetType("force") != VTYPE_BOOL)) {
+      fail("Invalid harness selection parameters");
+      return;
+    }
+    std::string hid = p->GetString("id").ToString();
     bool force = p->GetBool("force");
+    std::string err;
+    if (!Acp().SelectHarness(hid, CurrentConfig(), force, &err)) {
+      fail(err.empty() ? "Failed to select ACP harness" : err);
+      return;
+    }
     Config cfg = CurrentConfig();
-    if (!hid.empty() && cfg.agent_acp_harness != hid) {
+    if (cfg.agent_acp_harness != hid) {
       cfg.agent_acp_harness = hid;
       UpdateConfig(cfg);
     }
-    Acp().SelectHarness(hid, CurrentConfig(), force);
     std::string snap = Acp().SnapshotJson();
     BroadcastAcpEvent("agent.acp.state", snap);
     ok(snap);
     return;
   }
   if (method == "agent.acp.setModel") {
-    std::string model = p->GetString("model");
-    if (!model.empty()) {
-      Config cfg = CurrentConfig();
-      cfg.agent_acp_model = model;
-      UpdateConfig(cfg);
-      Acp().SetModel(model);
+    if (!is_agent_view_sender() && !is_settings_ui_sender()) {
+      fail("Unauthorized");
+      return;
+    }
+    if (!p->HasKey("model") || p->GetType("model") != VTYPE_STRING) {
+      fail("Invalid model identifier");
+      return;
+    }
+    std::string model = p->GetString("model").ToString();
+    std::string err;
+    if (!Acp().SetModel(model, &err)) {
+      fail(err.empty() ? "Invalid model identifier" : err);
+      return;
     }
     ok(Acp().SnapshotJson());
     return;
   }
   if (method == "agent.acp.setEffort") {
-    std::string effort = p->GetString("effort");
-    if (!effort.empty()) {
-      Config cfg = CurrentConfig();
-      cfg.agent_acp_effort = effort;
-      UpdateConfig(cfg);
-      Acp().SetEffort(effort);
+    if (!is_agent_view_sender() && !is_settings_ui_sender()) {
+      fail("Unauthorized");
+      return;
+    }
+    if (!p->HasKey("effort") || p->GetType("effort") != VTYPE_STRING) {
+      fail("Invalid effort identifier");
+      return;
+    }
+    std::string effort = p->GetString("effort").ToString();
+    std::string err;
+    if (!Acp().SetEffort(effort, &err)) {
+      fail(err.empty() ? "Invalid effort identifier" : err);
+      return;
     }
     ok(Acp().SnapshotJson());
     return;
   }
   if (method == "agent.acp.newSession") {
-    Acp().NewSession(CurrentConfig());
+    if (!is_agent_view_sender()) {
+      fail("Unauthorized");
+      return;
+    }
+    std::string err;
+    if (!Acp().NewSession(CurrentConfig(), &err)) {
+      fail(err.empty() ? "Failed to start new ACP session" : err);
+      return;
+    }
     ok(Acp().SnapshotJson());
     return;
   }
   if (method == "agent.acp.prompt") {
-    std::string req_id = p->GetString("reqId");
-    std::string text = p->GetString("text");
-    std::string page_ctx = p->GetString("pageContext");
-    Acp().SendPrompt(req_id, text, page_ctx, CurrentConfig());
+    if (!is_agent_view_sender()) {
+      fail("Unauthorized");
+      return;
+    }
+    if (!p->HasKey("reqId") || p->GetType("reqId") != VTYPE_STRING ||
+        !p->HasKey("text") || p->GetType("text") != VTYPE_STRING ||
+        (p->HasKey("pageContext") && p->GetType("pageContext") != VTYPE_STRING)) {
+      fail("Invalid ACP prompt parameters");
+      return;
+    }
+    std::string req_id = p->GetString("reqId").ToString();
+    std::string text = p->GetString("text").ToString();
+    std::string page_ctx = p->HasKey("pageContext") ? p->GetString("pageContext").ToString() : "";
+    std::string err;
+    if (!Acp().SendPrompt(req_id, text, page_ctx, CurrentConfig(), &err)) {
+      fail(err.empty() ? "Failed to send ACP prompt" : err);
+      return;
+    }
     ok();
     return;
   }
   if (method == "agent.acp.cancel") {
+    if (!is_agent_view_sender()) {
+      fail("Unauthorized");
+      return;
+    }
     Acp().CancelPrompt();
     ok();
     return;
   }
   if (method == "agent.acp.respondPermission") {
-    Acp().RespondPermission(p->GetString("requestId"), p->GetString("optionId"),
-                            p->GetBool("cancelled"));
+    if (!is_agent_view_sender()) {
+      fail("Unauthorized");
+      return;
+    }
+    if (!p->HasKey("requestId") || p->GetType("requestId") != VTYPE_STRING ||
+        (p->HasKey("optionId") && p->GetType("optionId") != VTYPE_STRING) ||
+        (p->HasKey("cancelled") && p->GetType("cancelled") != VTYPE_BOOL)) {
+      fail("Invalid permission response parameters");
+      return;
+    }
+    std::string req_id = p->GetString("requestId").ToString();
+    std::string opt_id = p->HasKey("optionId") ? p->GetString("optionId").ToString() : "";
+    bool cancelled = p->HasKey("cancelled") ? p->GetBool("cancelled") : false;
+    std::string err;
+    if (!Acp().RespondPermission(req_id, opt_id, cancelled, &err)) {
+      fail(err.empty() ? "Invalid permission response" : err);
+      return;
+    }
     ok();
     return;
   }
   if (method == "agent.readPage") {
+    if (!is_agent_view_sender()) {
+      fail("Unauthorized");
+      return;
+    }
     if (priv) {
       ok("{\"private\":true,\"title\":\"\",\"url\":\"\",\"selection\":\"\",\"text\":\"\"}");
       return;
@@ -3350,18 +3484,42 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "agent.send") {
-    std::string req_id = p->GetString("reqId");
-    std::string body = p->GetString("body");
+    if (!is_agent_view_sender()) {
+      fail("Unauthorized");
+      return;
+    }
+    if (!p->HasKey("reqId") || p->GetType("reqId") != VTYPE_STRING ||
+        !p->HasKey("body") || p->GetType("body") != VTYPE_STRING) {
+      fail("Invalid agent.send parameters");
+      return;
+    }
+    std::string req_id = p->GetString("reqId").ToString();
+    std::string body = p->GetString("body").ToString();
+    if (!IsValidAcpIdentifier(req_id, kMaxAcpIdBytes) || body.empty() ||
+        body.size() > kMaxAcpPromptTextBytes || body.find('\0') != std::string::npos) {
+      fail("Invalid or oversized agent.send payload");
+      return;
+    }
     CefRefPtr<QiWindow> self(this);
     StartAgentCompletion(
         req_id, body, ActiveContext(),
         [self, req_id](const std::string& delta) {
-          if (!self->alive) return;
+          if (!self->alive || !self->agent_view || !self->agent_view->GetBrowser() ||
+              !self->agent_view->GetBrowser()->GetMainFrame() ||
+              !IsSafeInternalQiPage(self->agent_view->GetBrowser()->GetMainFrame()->GetURL().ToString(),
+                                    "agent.html")) {
+            return;
+          }
           SendUiEvent(self->agent_view, "agent.delta",
                       "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"delta\":\"" + JsonEscape(delta) + "\"}");
         },
         [self, req_id](bool success, const std::string& err) {
-          if (!self->alive) return;
+          if (!self->alive || !self->agent_view || !self->agent_view->GetBrowser() ||
+              !self->agent_view->GetBrowser()->GetMainFrame() ||
+              !IsSafeInternalQiPage(self->agent_view->GetBrowser()->GetMainFrame()->GetURL().ToString(),
+                                    "agent.html")) {
+            return;
+          }
           SendUiEvent(self->agent_view, "agent.done",
                       "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"ok\":" + (success ? "true" : "false") +
                           ",\"error\":\"" + JsonEscape(err) + "\"}");
@@ -3380,8 +3538,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     if (sidebar_view && sidebar_view->GetBrowser() && sidebar_view->GetBrowser()->IsSame(sender)) {
       return true;
     }
-    std::string u = sender->GetMainFrame()->GetURL().ToString();
-    return IsSafeInternalQiPage(u, "settings.html");
+    return is_settings_ui_sender();
   };
   if (method == "permission.current") {
     if (!is_permission_view_sender()) { fail("Unauthorized"); return; }
@@ -4182,7 +4339,7 @@ void QiWindow::OnDestroyed() {
   chrome_view = nullptr;
   retired_chrome_view = nullptr;
   alloy_views.clear();
-  ui_alloy_tabs.clear();
+  ui_alloy_tab_pages.clear();
   pending_closed_views.clear();
   priv_setting_observer_reg = nullptr;
   window = nullptr;
@@ -4198,34 +4355,43 @@ void BroadcastAcpEvent(const std::string& event_name, const std::string& payload
   CEF_REQUIRE_UI_THREAD();
   for (auto& w : AllWindows()) {
     if (!w || !w->alive) continue;
-    SendUiEvent(w->agent_view, event_name, payload_json);
+    if (w->agent_view && w->agent_view->GetBrowser() &&
+        w->agent_view->GetBrowser()->GetMainFrame() &&
+        IsSafeInternalQiPage(w->agent_view->GetBrowser()->GetMainFrame()->GetURL().ToString(),
+                             "agent.html")) {
+      SendUiEvent(w->agent_view, event_name, payload_json);
+    }
     if (event_name == "agent.acp.state") {
-      auto notify_settings = [&](CefRefPtr<CefBrowserView> view) {
-        if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) return;
+      // Never send ACP state to PageClient/chrome_view or non-settings UiClient tabs.
+      for (auto& [tid, view] : w->alloy_views) {
+        if (!view || !view->GetBrowser() || !view->GetBrowser()->GetMainFrame()) continue;
+        auto pit = w->ui_alloy_tab_pages.find(tid);
+        if (pit == w->ui_alloy_tab_pages.end() || pit->second != "settings.html") continue;
         std::string u = view->GetBrowser()->GetMainFrame()->GetURL().ToString();
         if (IsSafeInternalQiPage(u, "settings.html")) SendUiEvent(view, event_name, payload_json);
-      };
-      notify_settings(w->chrome_view);
-      for (auto& [tid, view] : w->alloy_views) notify_settings(view);
+      }
     }
   }
 }
 
 void BroadcastAcpStateAndSyncConfig(const std::string& snapshot_json) {
   CEF_REQUIRE_UI_THREAD();
+  if (!AcpInstancePtr()) return;
   auto sess = Acp().SessionSnapshot();
-  if (sess.status == "ready" && !sess.harness_id.empty()) {
+  if (sess.status == "ready" && IsValidAcpIdentifier(sess.harness_id, kMaxAcpIdBytes)) {
     Config cfg = CurrentConfig();
     bool changed = false;
     if (cfg.agent_acp_harness != sess.harness_id) {
       cfg.agent_acp_harness = sess.harness_id;
       changed = true;
     }
-    if (!sess.current_model.empty() && cfg.agent_acp_model != sess.current_model) {
+    if (!sess.current_model.empty() && IsValidAcpModelId(sess.current_model) &&
+        cfg.agent_acp_model != sess.current_model) {
       cfg.agent_acp_model = sess.current_model;
       changed = true;
     }
-    if (cfg.agent_acp_effort != sess.current_effort) {
+    if ((sess.current_effort.empty() || IsValidAcpEffort(sess.current_effort)) &&
+        cfg.agent_acp_effort != sess.current_effort) {
       cfg.agent_acp_effort = sess.current_effort;
       changed = true;
     }
@@ -4277,6 +4443,8 @@ void InitShellSystem() {
 
 void ShutdownShellSystem() {
   if (auto& ptr = AcpInstancePtr()) {
+    // Clear callbacks before Shutdown so no PostToUi callback can resurrect AcpManager during CefShutdown.
+    ptr->SetCallbacks({});
     ptr->Shutdown();
     ptr.reset();
   }

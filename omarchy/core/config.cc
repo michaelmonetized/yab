@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -24,6 +25,56 @@
 namespace fs = std::filesystem;
 
 namespace qi {
+
+bool HasControlOrInvisibleUnicode(const std::string& s) {
+  const size_t n = s.size();
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x20 || b0 == 0x7f) return true;
+    if (b0 == 0xC2 && i + 1 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      if ((b1 >= 0x80 && b1 <= 0x9F) || b1 == 0xA0 || b1 == 0xAD) return true;
+    } else if (b0 == 0xE1 && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if (b1 == 0x9A && b2 == 0x80) return true;  // U+1680
+    } else if (b0 == 0xE2 && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if (b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8F) || (b2 >= 0xA8 && b2 <= 0xAF))) {
+        return true;
+      }
+      if (b1 == 0x81 && (b2 == 0x9F || (b2 >= 0xA0 && b2 <= 0xA9))) {
+        return true;
+      }
+    } else if (b0 == 0xE3 && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if (b1 == 0x80 && b2 == 0x80) return true;  // U+3000
+    } else if (b0 == 0xEF && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if (b1 == 0xBB && b2 == 0xBF) return true;  // U+FEFF BOM
+    }
+  }
+  return false;
+}
+
+bool HasDotOrDotDotComponent(const std::string& path) {
+  size_t pos = 0;
+  while (pos < path.size()) {
+    size_t slash = path.find('/', pos);
+    size_t len = (slash == std::string::npos) ? (path.size() - pos) : (slash - pos);
+    if ((len == 1 && path[pos] == '.') ||
+        (len == 2 && path[pos] == '.' && path[pos + 1] == '.')) {
+      return true;
+    }
+    if (slash == std::string::npos) break;
+    pos = slash + 1;
+  }
+  return false;
+}
+
 namespace {
 
 constexpr const char* kDefaultSearchTemplate = "https://duckduckgo.com/?q={}";
@@ -66,44 +117,6 @@ bool HasControlChars(const std::string& s) {
 bool HasAnyWhitespace(const std::string& s) {
   for (unsigned char c : s) {
     if (IsAsciiSpace(c)) return true;
-  }
-  return false;
-}
-
-// Detects ASCII C0/DEL controls, UTF-8 C1 controls (U+0080..U+009F),
-// non-ASCII whitespace (NBSP, Ogham, U+2000..U+200A, U+2028..U+2029, U+202F,
-// U+205F, U+3000), soft hyphen (U+00AD), BOM (U+FEFF), and zero-width / bidi
-// format controls (U+200B..U+200F, U+202A..U+202E, U+2060..U+2069).
-bool HasControlOrInvisibleUnicode(const std::string& s) {
-  const size_t n = s.size();
-  for (size_t i = 0; i < n; ++i) {
-    unsigned char b0 = static_cast<unsigned char>(s[i]);
-    if (b0 < 0x20 || b0 == 0x7f) return true;
-    if (b0 == 0xC2 && i + 1 < n) {
-      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
-      if ((b1 >= 0x80 && b1 <= 0x9F) || b1 == 0xA0 || b1 == 0xAD) return true;
-    } else if (b0 == 0xE1 && i + 2 < n) {
-      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
-      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
-      if (b1 == 0x9A && b2 == 0x80) return true;  // U+1680
-    } else if (b0 == 0xE2 && i + 2 < n) {
-      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
-      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
-      if (b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8F) || (b2 >= 0xA8 && b2 <= 0xAF))) {
-        return true;
-      }
-      if (b1 == 0x81 && (b2 == 0x9F || (b2 >= 0xA0 && b2 <= 0xA9))) {
-        return true;
-      }
-    } else if (b0 == 0xE3 && i + 2 < n) {
-      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
-      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
-      if (b1 == 0x80 && b2 == 0x80) return true;  // U+3000
-    } else if (b0 == 0xEF && i + 2 < n) {
-      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
-      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
-      if (b1 == 0xBB && b2 == 0xBF) return true;  // U+FEFF BOM
-    }
   }
   return false;
 }
@@ -163,7 +176,11 @@ int HexDigit(char c) {
 }
 
 void AppendUtf8(std::string* out, uint32_t cp) {
-  if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return;
+  if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return;
+  if (cp == 0) {
+    out->push_back('\0');
+    return;
+  }
   if (cp <= 0x7F) {
     out->push_back(static_cast<char>(cp));
   } else if (cp <= 0x7FF) {
@@ -670,6 +687,26 @@ Config SanitizeConfig(Config cfg) {
   if (!cfg.agent_api_key_env.empty() && !IsValidEnvVarName(cfg.agent_api_key_env)) {
     cfg.agent_api_key_env = kDefaultAgentApiKeyEnv;
   }
+  if (!cfg.agent_acp_harness.empty() &&
+      !IsValidAcpIdentifier(cfg.agent_acp_harness, kMaxAcpIdBytes)) {
+    cfg.agent_acp_harness.clear();
+  }
+  if (!cfg.agent_acp_model.empty() && !IsValidAcpModelId(cfg.agent_acp_model)) {
+    cfg.agent_acp_model.clear();
+  }
+  if (!cfg.agent_acp_effort.empty() && !IsValidAcpEffort(cfg.agent_acp_effort)) {
+    cfg.agent_acp_effort.clear();
+  }
+  if (!cfg.agent_acp_custom_command.empty()) {
+    if (NormalizeAcpCustomCommand(cfg.agent_acp_custom_command, &norm)) {
+      cfg.agent_acp_custom_command = std::move(norm);
+    } else {
+      cfg.agent_acp_custom_command.clear();
+    }
+  }
+  if (!cfg.agent_acp_custom_args.empty() && !IsValidAcpCustomArgs(cfg.agent_acp_custom_args)) {
+    cfg.agent_acp_custom_args.clear();
+  }
   return cfg;
 }
 
@@ -831,12 +868,238 @@ std::string BuildAgentCompletionsUrl(const std::string& raw_endpoint) {
 bool IsSafeInternalQiUrl(const std::string& raw) { return NormalizeInternalQiUrl(raw, nullptr); }
 
 bool IsSafeInternalQiPage(const std::string& raw, const std::string& page_filename) {
+  std::string page = ExtractInternalQiPageName(raw);
+  return !page.empty() && page == Lower(page_filename);
+}
+
+std::string ExtractInternalQiPageName(const std::string& raw) {
   std::string norm;
-  if (!NormalizeInternalQiUrl(raw, &norm)) return false;
+  if (!NormalizeInternalQiUrl(raw, &norm)) return "";
   std::string rest = norm.substr(8);  // after "qi://ui/"
   size_t end_page = rest.find_first_of("?#");
-  std::string page = rest.substr(0, end_page);
-  return Lower(page) == Lower(page_filename);
+  return Lower(rest.substr(0, end_page));
+}
+
+bool IsValidAcpIdentifier(const std::string& raw, size_t max_len) {
+  if (raw.empty() || raw.size() > max_len) return false;
+  if (HasControlOrInvisibleUnicode(raw) || HasAnyWhitespace(raw)) return false;
+  if (raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos ||
+      raw.find("..") != std::string::npos) {
+    return false;
+  }
+  return true;
+}
+
+bool IsValidAcpModelId(const std::string& raw) {
+  if (raw.empty() || raw.size() > kMaxAcpModelIdBytes) return false;
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  if (IsAsciiSpace(static_cast<unsigned char>(raw.front())) ||
+      IsAsciiSpace(static_cast<unsigned char>(raw.back()))) {
+    return false;
+  }
+  if (raw.find('\\') != std::string::npos || raw.find("..") != std::string::npos) {
+    return false;
+  }
+  return true;
+}
+
+bool IsValidAcpEffort(const std::string& raw) {
+  if (raw.empty() || raw.size() > kMaxAcpEffortBytes) return false;
+  if (raw.find("..") != std::string::npos) return false;
+  for (size_t i = 0; i < raw.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(raw[i]);
+    if (!IsAsciiAlnum(c) && c != '.' && c != '_' && c != ':' && c != '-') return false;
+  }
+  return true;
+}
+
+bool IsDisallowedCustomAcpBinaryName(const std::string& name) {
+  if (name.empty()) return true;
+  std::string lo = Lower(name);
+  static const std::set<std::string> kExactBlocked = {
+      "sh",         "bash",      "dash",      "zsh",           "fish",      "ksh",
+      "mksh",       "pdksh",     "oksh",      "csh",           "tcsh",      "ash",
+      "yash",       "rbash",     "rksh",      "rzsh",          "nu",        "nushell",
+      "pwsh",       "elvish",    "xonsh",     "busybox",       "toybox",    "coreutils",
+      "ld.so",      "env",       "sudo",      "su",            "doas",      "pkexec",
+      "run0",       "systemd-run", "bwrap",   "firejail",      "flatpak-spawn",
+      "nohup",      "setsid",    "stdbuf",    "timeout",       "nice",      "ionice",
+      "chrt",       "taskset",   "numactl",   "prlimit",       "unshare",   "nsenter",
+      "chroot",     "xargs",     "script",    "flock",         "time",      "watch",
+      "strace",     "ltrace",    "gdb",       "lldb",          "expect",    "find",
+      "awk",        "gawk",      "mawk",      "nawk",
+  };
+  if (kExactBlocked.count(lo) > 0) return true;
+  // Block dynamic linkers (e.g. ld-linux-x86-64.so.2, ld.so.1, ld-musl-x86_64.so.1).
+  if (lo.rfind("ld.so.", 0) == 0 || lo.rfind("ld-linux", 0) == 0 ||
+      lo.rfind("ld-musl", 0) == 0) {
+    return true;
+  }
+  // Block versioned shell/utility hardlinks (e.g. zsh-5.9.2, bash5, gawk-5.3.0, busybox-static)
+  // without false-positiving legitimate custom binaries like super-acp or shell-acp.
+  static const char* kVersionedBases[] = {
+      "bash", "zsh", "fish", "ksh", "mksh", "dash", "csh", "tcsh",
+      "yash", "pwsh", "awk", "gawk", "mawk", "nawk", "gdb", "lldb",
+  };
+  for (const char* base : kVersionedBases) {
+    size_t blen = std::strlen(base);
+    if (lo.size() > blen && lo.compare(0, blen, base) == 0) {
+      unsigned char next = static_cast<unsigned char>(lo[blen]);
+      if (IsAsciiDigit(next)) return true;
+      if ((next == '-' || next == '.') && blen + 1 < lo.size() &&
+          IsAsciiDigit(static_cast<unsigned char>(lo[blen + 1]))) {
+        return true;
+      }
+    }
+  }
+  for (const char* multi : {"busybox", "toybox"}) {
+    size_t mlen = std::strlen(multi);
+    if (lo.size() > mlen && lo.compare(0, mlen, multi) == 0) {
+      unsigned char next = static_cast<unsigned char>(lo[mlen]);
+      if (next == '-' || next == '.' || IsAsciiDigit(next)) return true;
+    }
+  }
+  return false;
+}
+
+bool NormalizeAcpCustomCommand(const std::string& raw,
+                               std::string* normalized_out,
+                               std::string* error_out) {
+  auto fail = [&](const std::string& msg) {
+    if (error_out) *error_out = msg;
+    return false;
+  };
+  if (HasControlOrInvisibleUnicode(raw)) {
+    return fail("Custom ACP command contains invalid control characters");
+  }
+  if (raw.empty()) {
+    if (normalized_out) normalized_out->clear();
+    return true;
+  }
+  std::string s = TrimAsciiSpaces(raw);
+  if (s.empty()) {
+    return fail("Custom ACP command cannot be whitespace-only");
+  }
+  if (s.size() > kMaxAcpCustomCommandBytes) {
+    return fail("Custom ACP command is too long");
+  }
+  if (HasAnyWhitespace(s)) {
+    return fail("Custom ACP command must be a single executable path or name");
+  }
+  if (s.front() == '-' || s.back() == '/' || s == "." || s == "..") {
+    return fail("Invalid custom ACP command");
+  }
+  if (s.find('\\') != std::string::npos || s.find("//") != std::string::npos) {
+    return fail("Custom ACP command contains disallowed path syntax");
+  }
+  static const char* kDisallowedMeta = ";|&$`<>()'\"";
+  if (s.find_first_of(kDisallowedMeta) != std::string::npos) {
+    return fail("Custom ACP command contains disallowed shell characters");
+  }
+  size_t slash = s.find('/');
+  std::string base = s;
+  if (slash != std::string::npos) {
+    if (s.front() != '/') {
+      return fail("Custom ACP command with '/' must be an absolute path");
+    }
+    if (HasDotOrDotDotComponent(s)) {
+      return fail("Custom ACP command must not contain '.' or '..' path segments");
+    }
+    base = s.substr(s.find_last_of('/') + 1);
+  }
+  if (base.empty() || IsDisallowedCustomAcpBinaryName(base)) {
+    return fail("Custom ACP command cannot invoke a shell or command wrapper directly");
+  }
+  if (normalized_out) *normalized_out = std::move(s);
+  return true;
+}
+
+bool IsValidAcpCustomCommand(const std::string& raw) {
+  return NormalizeAcpCustomCommand(raw, nullptr, nullptr);
+}
+
+bool ParseAcpCustomArgs(const std::string& raw,
+                        std::vector<std::string>* args_out,
+                        std::string* error_out) {
+  if (args_out) args_out->clear();
+  auto fail = [&](const std::string& msg) {
+    if (args_out) args_out->clear();
+    if (error_out) *error_out = msg;
+    return false;
+  };
+  if (raw.size() > kMaxAcpCustomArgsBytes) {
+    return fail("Custom ACP arguments exceed maximum length");
+  }
+  if (HasControlOrInvisibleUnicode(raw)) {
+    return fail("Custom ACP arguments contain invalid control characters");
+  }
+
+  std::vector<std::string> out;
+  std::string cur;
+  bool in_sq = false;
+  bool in_dq = false;
+  bool esc = false;
+  bool in_token = false;
+
+  for (size_t i = 0; i < raw.size(); ++i) {
+    char c = raw[i];
+    if (esc) {
+      if (cur.size() >= kMaxAcpCustomArgItemBytes) {
+        return fail("Custom ACP argument exceeds maximum token length");
+      }
+      cur.push_back(c);
+      esc = false;
+      in_token = true;
+      continue;
+    }
+    if (c == '\\' && !in_sq) {
+      esc = true;
+      in_token = true;
+      continue;
+    }
+    if (c == '\'' && !in_dq) {
+      in_sq = !in_sq;
+      in_token = true;
+      continue;
+    }
+    if (c == '"' && !in_sq) {
+      in_dq = !in_dq;
+      in_token = true;
+      continue;
+    }
+    if (!in_sq && !in_dq && c == ' ') {
+      if (in_token) {
+        if (out.size() >= kMaxAcpCustomArgsCount) {
+          return fail("Too many custom ACP arguments");
+        }
+        out.push_back(std::move(cur));
+        cur.clear();
+        in_token = false;
+      }
+      continue;
+    }
+    if (cur.size() >= kMaxAcpCustomArgItemBytes) {
+      return fail("Custom ACP argument exceeds maximum token length");
+    }
+    cur.push_back(c);
+    in_token = true;
+  }
+
+  if (esc || in_sq || in_dq) {
+    return fail("Unterminated quote or trailing escape in custom ACP arguments");
+  }
+  if (in_token) {
+    if (out.size() >= kMaxAcpCustomArgsCount) {
+      return fail("Too many custom ACP arguments");
+    }
+    out.push_back(std::move(cur));
+  }
+  if (args_out) *args_out = std::move(out);
+  return true;
+}
+
+bool IsValidAcpCustomArgs(const std::string& raw) {
+  return ParseAcpCustomArgs(raw, nullptr, nullptr);
 }
 
 bool IsSafeChromeUrl(const std::string& raw) { return NormalizeChromeUrl(raw, nullptr); }
@@ -1016,15 +1279,42 @@ bool ApplyConfigUpdateJson(const Config& base,
   if (!get_bool("blocker_enabled", &next.blocker_enabled)) return false;
   if (!get_bool("show_sidebar_extensions", &next.show_sidebar_extensions)) return false;
 
-  if (!get_clean_string("agent_acp_harness", &next.agent_acp_harness)) return false;
-  if (!get_clean_string("agent_acp_model", &next.agent_acp_model)) return false;
-  if (!get_clean_string("agent_acp_effort", &next.agent_acp_effort)) return false;
-  if (!get_clean_string("agent_acp_custom_command", &next.agent_acp_custom_command,
-                        &custom_changed)) {
-    return false;
+  if (const JsonValue* v = root.Find("agent_acp_harness")) {
+    if (!v->IsString() || (!v->str_val.empty() && !IsValidAcpIdentifier(v->str_val, kMaxAcpIdBytes))) {
+      return fail("Invalid agent_acp_harness");
+    }
+    next.agent_acp_harness = v->str_val;
   }
-  if (!get_clean_string("agent_acp_custom_args", &next.agent_acp_custom_args, &custom_changed)) {
-    return false;
+  if (const JsonValue* v = root.Find("agent_acp_model")) {
+    if (!v->IsString() || (!v->str_val.empty() && !IsValidAcpModelId(v->str_val))) {
+      return fail("Invalid agent_acp_model");
+    }
+    next.agent_acp_model = v->str_val;
+  }
+  if (const JsonValue* v = root.Find("agent_acp_effort")) {
+    if (!v->IsString() || (!v->str_val.empty() && !IsValidAcpEffort(v->str_val))) {
+      return fail("Invalid agent_acp_effort");
+    }
+    next.agent_acp_effort = v->str_val;
+  }
+  if (const JsonValue* v = root.Find("agent_acp_custom_command")) {
+    if (!v->IsString()) return fail("Invalid string for agent_acp_custom_command");
+    std::string norm;
+    std::string cmd_err;
+    if (!NormalizeAcpCustomCommand(v->str_val, &norm, &cmd_err)) {
+      return fail(cmd_err.empty() ? "Invalid agent_acp_custom_command" : cmd_err);
+    }
+    if (norm != next.agent_acp_custom_command) custom_changed = true;
+    next.agent_acp_custom_command = std::move(norm);
+  }
+  if (const JsonValue* v = root.Find("agent_acp_custom_args")) {
+    if (!v->IsString()) return fail("Invalid string for agent_acp_custom_args");
+    std::string args_err;
+    if (!ParseAcpCustomArgs(v->str_val, nullptr, &args_err)) {
+      return fail(args_err.empty() ? "Invalid agent_acp_custom_args" : args_err);
+    }
+    if (v->str_val != next.agent_acp_custom_args) custom_changed = true;
+    next.agent_acp_custom_args = v->str_val;
   }
   if (!get_clean_string("agent_model", &next.agent_model)) return false;
   if (!get_clamped_int("agent_max_page_chars", 1000, 100000, &next.agent_max_page_chars)) {
@@ -1129,18 +1419,20 @@ Config LoadConfig(const std::string& custom_path) {
       cfg.show_sidebar_extensions = ParseBool(val, cfg.show_sidebar_extensions);
     } else if (full == "agent.acp_harness") {
       std::string v = Unquote(val);
-      if (!HasControlChars(v)) cfg.agent_acp_harness = std::move(v);
+      if (v.empty() || IsValidAcpIdentifier(v, kMaxAcpIdBytes)) cfg.agent_acp_harness = std::move(v);
     } else if (full == "agent.acp_model") {
       std::string v = Unquote(val);
-      if (!HasControlChars(v)) cfg.agent_acp_model = std::move(v);
+      if (v.empty() || IsValidAcpModelId(v)) cfg.agent_acp_model = std::move(v);
     } else if (full == "agent.acp_effort") {
       std::string v = Unquote(val);
-      if (!HasControlChars(v)) cfg.agent_acp_effort = std::move(v);
+      if (v.empty() || IsValidAcpEffort(v)) cfg.agent_acp_effort = std::move(v);
     } else if (full == "agent.acp_custom_command") {
       std::string v = Unquote(val);
-      if (!HasControlChars(v)) cfg.agent_acp_custom_command = std::move(v);
+      std::string norm;
+      if (NormalizeAcpCustomCommand(v, &norm)) cfg.agent_acp_custom_command = std::move(norm);
     } else if (full == "agent.acp_custom_args") {
-      cfg.agent_acp_custom_args = Unquote(val);
+      std::string v = Unquote(val);
+      if (IsValidAcpCustomArgs(v)) cfg.agent_acp_custom_args = std::move(v);
     } else if (full == "agent.endpoint") {
       std::string u = Unquote(val);
       if (u.empty()) {
@@ -1418,14 +1710,19 @@ std::string ResolveAgentApiKey(const Config& cfg) {
     }
   }
   if (!cfg.agent_api_key_command.empty()) {
-    FILE* p = popen(cfg.agent_api_key_command.c_str(), "r");
+    FILE* p = popen(cfg.agent_api_key_command.c_str(), "re");
     if (p) {
+      static constexpr size_t kMaxApiKeyOutputBytes = 4096;
       char buf[512];
       std::string out;
-      while (fgets(buf, sizeof(buf), p)) out += buf;
+      while (out.size() < kMaxApiKeyOutputBytes && fgets(buf, sizeof(buf), p)) {
+        size_t len = std::strlen(buf);
+        size_t take = std::min(len, kMaxApiKeyOutputBytes - out.size());
+        out.append(buf, take);
+      }
       pclose(p);
       out = Trim(out);
-      if (!out.empty()) return out;
+      if (!out.empty() && !HasControlChars(out)) return out;
     }
   }
   return "";

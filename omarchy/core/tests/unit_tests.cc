@@ -14,6 +14,7 @@
 #include "workspace.h"
 
 #include <dbus/dbus.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sqlite3.h>
 #include <sys/stat.h>
@@ -21,15 +22,20 @@
 #include <unistd.h>
 #include <utime.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern char** environ;
@@ -1491,7 +1497,7 @@ for line in sys.stdin:
       CHECK(c.sidebar_width == 440);       // 64-bit long clamped to hi (no 32-bit int wrap!)
       CHECK(c.archive_after_hours == 12);  // ERANGE falls back to default 12
 
-      c.agent_acp_custom_args = "  --prompt \"hello \\\\ world\"\nline2\t\x01  ";
+      c.agent_acp_custom_args = "  --prompt \"hello \\\\ world\" --flag 'a b'  ";
       CHECK(qi::SaveConfig(c, cpath.string()));
       struct stat st {};
       CHECK(::lstat(cpath.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
@@ -1505,6 +1511,19 @@ for line in sys.stdin:
       CHECK(saved_toml.find("keep_me = \"yes\"") != std::string::npos);
       // Verify agent keys were flushed BEFORE [custom_section], not appended under it.
       CHECK(saved_toml.find("acp_custom_args") < saved_toml.find("[custom_section]"));
+
+      // TOML-escaped control characters (\n, \t, \u0001, \u0000) in acp_custom_args are decoded and rejected.
+      for (const char* bad_toml_args : {
+               "[agent]\nacp_custom_args = \"--a\\nb\"\n",
+               "[agent]\nacp_custom_args = \"--a\\tb\"\n",
+               "[agent]\nacp_custom_args = \"--a\\u0001b\"\n",
+               "[agent]\nacp_custom_args = \"--a\\u0000b\"\n",
+           }) {
+        fs::path bad_p = cdir / "bad-args.toml";
+        std::ofstream(bad_p, std::ios::trunc) << bad_toml_args;
+        auto bad_c = qi::LoadConfig(bad_p.string());
+        CHECK(bad_c.agent_acp_custom_args.empty());
+      }
 
       // Refuse existing-victim symlink target (victim untouched, zero temp files!)
       fs::path victim = tmp / "cfg-victim.txt";
@@ -2878,6 +2897,981 @@ for line in sys.stdin:
                  std::string("a\0b", 3), std::string(256, 'a'),
              }) {
           CHECK(!qi::ValidateProfileFolderName(bad_prof));
+        }
+      }
+    }
+
+    // 21. ACP subprocess, custom-command/args, env/FD, permission & IPC validation hardening
+    {
+      // 21a. Custom command/args & ACP identifier validators across config/acp
+      {
+        std::string norm, err;
+        CHECK(qi::NormalizeAcpCustomCommand("", &norm, &err) && norm.empty());
+        CHECK(qi::NormalizeAcpCustomCommand("my-acp", &norm, &err) && norm == "my-acp");
+        CHECK(qi::NormalizeAcpCustomCommand("  /usr/local/bin/custom-acp  ", &norm, &err) &&
+              norm == "/usr/local/bin/custom-acp");
+        CHECK(qi::NormalizeAcpCustomCommand("/home/u/.local/bin/my-acp", &norm, &err));
+        CHECK(qi::NormalizeAcpCustomCommand("/home/u/.vite-plus/bin/super-acp", &norm, &err));
+        CHECK(qi::NormalizeAcpCustomCommand("shell-acp", &norm, &err));
+        CHECK(qi::NormalizeAcpCustomCommand("env-acp", &norm, &err));
+        CHECK(qi::NormalizeAcpCustomCommand("ash-acp", &norm, &err));
+
+        const std::vector<std::string> bad_cmds = {
+            "   ",
+            std::string(qi::kMaxAcpCustomCommandBytes + 1, 'a'),
+            std::string("my\0acp", 6),
+            "my\nacp",
+            "my\racp",
+            "my\tacp",
+            "my\x01" "acp",
+            "\xEF\xBB\xBFmy-acp",
+            "my\xE2\x80\x8B" "acp",
+            "my\xE2\x80\xAE" "acp",
+            "/usr/local/bin/custom-acp --flag",
+            "my-acp --flag",
+            "/usr/local/bin\\custom-acp",
+            "/usr//bin/custom-acp",
+            "-my-acp",
+            "/usr/local/bin/",
+            ".",
+            "..",
+            "./my-acp",
+            "../my-acp",
+            "bin/my-acp",
+            "/usr/bin/../bin/my-acp",
+            "/usr/bin/./my-acp",
+            "my-acp;id",
+            "my-acp|cat",
+            "$(whoami)",
+            "sh",
+            "/bin/sh",
+            "/usr/bin/bash",
+            "BASH",
+            "/usr/bin/zsh-5.9.2",
+            "bash5",
+            "busybox-static",
+            "/lib64/ld-linux-x86-64.so.2",
+            "/usr/bin/ld.so",
+            "env",
+            "/usr/bin/env",
+            "sudo",
+            "run0",
+            "systemd-run",
+            "bwrap",
+            "gawk-5.3.0",
+            "awk",
+            "xargs",
+        };
+        for (const auto& bc : bad_cmds) {
+          err.clear();
+          CHECK(!qi::NormalizeAcpCustomCommand(bc, &norm, &err));
+          CHECK(!err.empty());
+        }
+
+        // Custom args parsing & SplitShellArgs fail-closed behavior
+        std::vector<std::string> parsed_args;
+        CHECK(qi::ParseAcpCustomArgs("", &parsed_args, &err) && parsed_args.empty());
+        CHECK(qi::ParseAcpCustomArgs("--acp --msg \"hello \\\\ world\" 'a b' \"\"", &parsed_args,
+                                     &err));
+        CHECK(parsed_args.size() == 5);
+        CHECK(parsed_args[0] == "--acp");
+        CHECK(parsed_args[1] == "--msg");
+        CHECK(parsed_args[2] == "hello \\ world");
+        CHECK(parsed_args[3] == "a b");
+        CHECK(parsed_args[4].empty());
+
+        auto split_ok = qi::SplitShellArgs("--acp --flag \"a b\"");
+        CHECK(split_ok.size() == 3 && split_ok[2] == "a b");
+
+        // Exact 64-arg cap passes; 65th fails closed.
+        std::string args64, args65;
+        for (int i = 0; i < 64; ++i) {
+          if (i) args64 += " ";
+          args64 += "a";
+        }
+        args65 = args64 + " a";
+        CHECK(qi::ParseAcpCustomArgs(args64, &parsed_args, &err) && parsed_args.size() == 64);
+        CHECK(!qi::ParseAcpCustomArgs(args65, &parsed_args, &err) && parsed_args.empty());
+        CHECK(qi::SplitShellArgs(args65).empty());
+
+        const std::vector<std::string> bad_args = {
+            "--unterminated 'single",
+            "--unterminated \"double",
+            "--trailing-escape \\",
+            std::string("--nul\0arg", 9),
+            "--newline\narg",
+            "--cr\rarg",
+            "--tab\targ",
+            "--ctrl\x01" "arg",
+            "\xEF\xBB\xBF--bom",
+            "--zwsp\xE2\x80\x8B",
+            std::string(qi::kMaxAcpCustomArgsBytes + 1, 'x'),
+            std::string(qi::kMaxAcpCustomArgItemBytes + 1, 'x'),
+        };
+        for (const auto& ba : bad_args) {
+          err.clear();
+          CHECK(!qi::ParseAcpCustomArgs(ba, &parsed_args, &err));
+          CHECK(!err.empty());
+          CHECK(parsed_args.empty());
+          CHECK(qi::SplitShellArgs(ba).empty());
+        }
+
+        // Model & effort identifier validators (real Vertex/OpenAI/Codex/budget formats)
+        CHECK(qi::IsValidAcpModelId("claude-sonnet-4@20250514"));
+        CHECK(qi::IsValidAcpModelId("openai/gpt-5.2"));
+        CHECK(qi::IsValidAcpModelId("gpt-6.1-sol[1m]"));
+        CHECK(qi::IsValidAcpModelId("model+plus(v1)"));
+        CHECK(!qi::IsValidAcpModelId(""));
+        CHECK(!qi::IsValidAcpModelId(" leading"));
+        CHECK(!qi::IsValidAcpModelId("trailing "));
+        CHECK(!qi::IsValidAcpModelId("bad\\model"));
+        CHECK(!qi::IsValidAcpModelId("bad..model"));
+        CHECK(!qi::IsValidAcpModelId("bad\nmodel"));
+        CHECK(!qi::IsValidAcpModelId(std::string("bad\0model", 9)));
+        CHECK(!qi::IsValidAcpModelId(std::string(qi::kMaxAcpModelIdBytes + 1, 'm')));
+
+        CHECK(qi::IsValidAcpEffort("xhigh"));
+        CHECK(qi::IsValidAcpEffort("0"));
+        CHECK(qi::IsValidAcpEffort("4096"));
+        CHECK(qi::IsValidAcpEffort("budget:1024"));
+        CHECK(!qi::IsValidAcpEffort(""));
+        CHECK(!qi::IsValidAcpEffort("bad effort"));
+        CHECK(!qi::IsValidAcpEffort("bad/effort"));
+        CHECK(!qi::IsValidAcpEffort("bad..effort"));
+        CHECK(!qi::IsValidAcpEffort("bad\neffort"));
+        CHECK(!qi::IsValidAcpEffort(std::string(qi::kMaxAcpEffortBytes + 1, 'e')));
+
+        // ExtractInternalQiPageName (anti-replaceState page binding helper)
+        CHECK(qi::ExtractInternalQiPageName("qi://ui/Settings.html#agent") == "settings.html");
+        CHECK(qi::ExtractInternalQiPageName("qi://ui/agent.html?x=1") == "agent.html");
+        CHECK(qi::ExtractInternalQiPageName("qi://ui/../settings.html").empty());
+        CHECK(qi::ExtractInternalQiPageName("https://example.com/settings.html").empty());
+
+        // UTF-8 preservation & incomplete-tail truncation in bounded ACP text cleaning (ExtractAcpRpcError)
+        CHECK(qi::ExtractAcpRpcError(qi::JsonValue::String("caf\xC3\xA9")) == "caf\xC3\xA9");
+        CHECK(qi::ExtractAcpRpcError(qi::JsonValue::String("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E")) ==
+              "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
+        CHECK(qi::ExtractAcpRpcError(qi::JsonValue::String("Model \xE2\x9C\x93")) == "Model \xE2\x9C\x93");
+        CHECK(qi::ExtractAcpRpcError(qi::JsonValue::String("\xF0\x9F\x9A\x80")) == "\xF0\x9F\x9A\x80");
+        std::string split_utf8 = std::string(1023, 'a') + "\xC3\xA9";  // 1025 bytes, splits 2-byte UTF-8 at 1024
+        CHECK(qi::ExtractAcpRpcError(qi::JsonValue::String(split_utf8)) == std::string(1023, 'a'));
+        std::string split_utf8_3 = std::string(1022, 'b') + "\xE6\x97\xA5";  // splits 3-byte UTF-8 at 1024
+        CHECK(qi::ExtractAcpRpcError(qi::JsonValue::String(split_utf8_3)) == std::string(1022, 'b'));
+
+        // ApplyConfigUpdateJson & LoadConfig/SaveConfig parity for ACP fields
+        qi::Config base;
+        qi::Config out;
+        bool acp_changed = false;
+        CHECK(qi::ApplyConfigUpdateJson(
+            base,
+            R"({"agent_acp_harness":"codex-acp","agent_acp_model":"claude-sonnet-4@20250514","agent_acp_effort":"4096","agent_acp_custom_command":"/usr/local/bin/custom-acp","agent_acp_custom_args":"--acp --name \"Qi ACP\""})",
+            &out, &err, &acp_changed));
+        CHECK(acp_changed);
+        CHECK(out.agent_acp_harness == "codex-acp");
+        CHECK(out.agent_acp_model == "claude-sonnet-4@20250514");
+        CHECK(out.agent_acp_effort == "4096");
+        CHECK(out.agent_acp_custom_command == "/usr/local/bin/custom-acp");
+        CHECK(out.agent_acp_custom_args == "--acp --name \"Qi ACP\"");
+
+        // Clearing all 5 ACP fields back to "" succeeds
+        qi::Config cleared;
+        acp_changed = false;
+        CHECK(qi::ApplyConfigUpdateJson(
+            out,
+            R"({"agent_acp_harness":"","agent_acp_model":"","agent_acp_effort":"","agent_acp_custom_command":"","agent_acp_custom_args":""})",
+            &cleared, &err, &acp_changed));
+        CHECK(acp_changed);
+        CHECK(cleared.agent_acp_harness.empty() && cleared.agent_acp_model.empty() &&
+              cleared.agent_acp_effort.empty() && cleared.agent_acp_custom_command.empty() &&
+              cleared.agent_acp_custom_args.empty());
+
+        const std::vector<std::string> bad_acp_patches = {
+            R"({"agent_acp_custom_command":"   "})",
+            R"({"agent_acp_custom_command":"/bin/sh"})",
+            R"({"agent_acp_custom_command":"../evil"})",
+            R"({"agent_acp_custom_command":"/usr/bin/../bin/acp"})",
+            R"({"agent_acp_custom_command":"my-acp --flag"})",
+            R"({"agent_acp_custom_args":"--broken 'quote"})",
+            R"({"agent_acp_custom_args":"--ctrl\u0001"})",
+            R"({"agent_acp_custom_args":"--nul\u0000"})",
+            R"({"agent_acp_custom_args":"--trail\\"})",
+            R"({"agent_acp_harness":"bad/harness"})",
+            R"({"agent_acp_model":"bad\\model"})",
+            R"({"agent_acp_effort":"bad effort"})",
+        };
+        for (const auto& patch : bad_acp_patches) {
+          qi::Config untouched = out;
+          bool flag = true;
+          err.clear();
+          CHECK(!qi::ApplyConfigUpdateJson(out, patch, &untouched, &err, &flag));
+          CHECK(!err.empty());
+          CHECK(!flag);
+          CHECK(untouched.agent_acp_custom_command == out.agent_acp_custom_command);
+          CHECK(untouched.agent_acp_custom_args == out.agent_acp_custom_args);
+        }
+
+        // Poisoned config.toml & poisoned in-memory SaveConfig both fail closed
+        fs::path pcfg = tmp / "acp-poisoned.toml";
+        {
+          std::ofstream f(pcfg, std::ios::trunc);
+          f << "[agent]\n"
+            << "acp_harness = \"bad/id\"\n"
+            << "acp_model = \"bad..model\"\n"
+            << "acp_effort = \"bad effort\"\n"
+            << "acp_custom_command = \"/bin/bash\"\n"
+            << "acp_custom_args = \"--unclosed 'quote\"\n";
+        }
+        auto pload = qi::LoadConfig(pcfg.string());
+        CHECK(pload.agent_acp_harness.empty());
+        CHECK(pload.agent_acp_model.empty());
+        CHECK(pload.agent_acp_effort.empty());
+        CHECK(pload.agent_acp_custom_command.empty());
+        CHECK(pload.agent_acp_custom_args.empty());
+
+        qi::Config mem_bad;
+        mem_bad.agent_acp_custom_command = "/bin/sh";
+        mem_bad.agent_acp_custom_args = "--bad \"quote";
+        mem_bad.agent_acp_effort = "bad effort";
+        fs::path scfg = tmp / "acp-sanitized.toml";
+        CHECK(qi::SaveConfig(mem_bad, scfg.string()));
+        auto sreload = qi::LoadConfig(scfg.string());
+        CHECK(sreload.agent_acp_custom_command.empty());
+        CHECK(sreload.agent_acp_custom_args.empty());
+        CHECK(sreload.agent_acp_effort.empty());
+      }
+
+      // 21b. Executable resolution, mise wrapper variants, symlinks & custom shell-symlink blocking
+      {
+        fs::path rhome = tmp / "res-home";
+        fs::path rbin = rhome / ".local" / "bin";
+        fs::path rreal = rhome / "real";
+        fs::path rmise = rhome / ".local" / "share" / "mise" / "installs";
+        fs::path rshims = rhome / ".local" / "share" / "mise" / "shims";
+        fs::path routside = tmp / "res-outside";
+        fs::create_directories(rbin);
+        fs::create_directories(rreal);
+        fs::create_directories(rmise / "codex" / "1.0.0" / "bin");
+        fs::create_directories(rmise / "codex" / "1.0.0" / "lib");
+        fs::create_directories(rmise / "bun" / "1.4.2" / "bin");
+        fs::create_directories(rmise / "escape" / "1.0.0" / "bin");
+        fs::create_directories(rshims);
+        fs::create_directories(routside);
+
+        auto mk_exec = [](const fs::path& p, const std::string& body, mode_t mode = 0755) {
+          std::ofstream out(p);
+          out << body;
+          out.close();
+          ::chmod(p.c_str(), mode);
+        };
+        // Real executable + relative symlink (legitimate Linux pattern: bunx -> ./bun, lib symlink)
+        mk_exec(rreal / "my-acp", "#!/bin/sh\nexit 0\n", 0755);
+        ::symlink((rreal / "my-acp").c_str(), (rbin / "my-acp").c_str());
+        mk_exec(rmise / "bun" / "1.4.2" / "bin" / "bun", "#!/bin/sh\nexit 0\n", 0755);
+        ::symlink("./bun", (rmise / "bun" / "1.4.2" / "bin" / "bunx").c_str());
+        mk_exec(rmise / "codex" / "1.0.0" / "lib" / "codex-real", "#!/bin/sh\nexit 0\n", 0755);
+        ::symlink("../lib/codex-real", (rmise / "codex" / "1.0.0" / "bin" / "codex").c_str());
+
+        // World-writable target & symlink to world-writable target -> rejected
+        mk_exec(rbin / "ww-bin", "#!/bin/sh\nexit 0\n", 0777);
+        ::symlink((rbin / "ww-bin").c_str(), (rbin / "ww-link").c_str());
+        // Non-executable file & directory -> rejected
+        mk_exec(rbin / "non-exec", "#!/bin/sh\nexit 0\n", 0644);
+        fs::create_directories(rbin / "dir-as-bin");
+
+        // Escape symlink inside mise version dir -> outside tool_dir -> rejected
+        mk_exec(routside / "escape", "#!/bin/sh\nexit 0\n", 0755);
+        ::symlink((routside / "escape").c_str(), (rmise / "escape" / "1.0.0" / "bin" / "escape").c_str());
+
+        // Real mise wrappers: single-quoted /usr/bin/mise x, unquoted mise x, bunx->bun tool, and multi-line poison
+        mk_exec(rbin / "codex",
+                "#!/bin/bash\n/usr/bin/mise use -g --quiet 'codex' >&2 || exit 1\n"
+                "exec /usr/bin/mise x 'codex' -- codex \"$@\"\n");
+        mk_exec(rbin / "bunx", "#!/bin/bash\nexec mise x \"bun\" -- bunx \"$@\"\n");
+        mk_exec(rbin / "codex-unq", "#!/bin/bash\nexec mise x codex -- codex \"$@\"\n");
+        mk_exec(rbin / "codex-poison",
+                "#!/bin/bash\nmise use -g \"../../evil\" || exit 1\nexec mise x \"codex\" -- codex \"$@\"\n");
+        // Chained symlink to fake `mise` binary (uninstalled tool -> fail closed)
+        mk_exec(rreal / "mise", "#!/bin/sh\nexit 0\n", 0755);
+        ::symlink((rreal / "mise").c_str(), (rreal / "mise-hop").c_str());
+        ::symlink((rreal / "mise-hop").c_str(), (rbin / "uninstalled-tool").c_str());
+
+        // Custom command symlink pointing to /bin/sh -> blocked by canonical check in DiscoverAcpHarnesses
+        ::symlink("/bin/sh", (rbin / "sneaky-acp").c_str());
+
+        qi::AcpDiscoveryEnv renv{rhome.string(), rbin.string(), rmise.string()};
+        CHECK(qi::ResolveInstalledExecutable("my-acp", &renv) == (rbin / "my-acp").string());
+        CHECK(qi::ResolveInstalledExecutable((rbin / "my-acp").string(), &renv) ==
+              (rbin / "my-acp").string());
+        CHECK(qi::ResolveInstalledExecutable("bunx", &renv) ==
+              (rmise / "bun" / "1.4.2" / "bin" / "bunx").string());
+        // Single-quoted /usr/bin/mise wrapper resolves both by bare name AND by absolute path!
+        CHECK(qi::ResolveInstalledExecutable("codex", &renv) ==
+              (rmise / "codex" / "1.0.0" / "bin" / "codex").string());
+        CHECK(qi::ResolveInstalledExecutable((rbin / "codex").string(), &renv) ==
+              (rmise / "codex" / "1.0.0" / "bin" / "codex").string());
+        // Poisoned multi-line mise wrapper, chained symlink to mise, escape symlink, ww, non-exec, dir, traversal
+        CHECK(qi::ResolveInstalledExecutable("codex-poison", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable((rbin / "codex-poison").string(), &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable("uninstalled-tool", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable("escape", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable("ww-bin", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable("ww-link", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable("non-exec", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable("dir-as-bin", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable("./my-acp", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable("../my-acp", &renv).empty());
+        CHECK(qi::ResolveInstalledExecutable((rbin / ".." / "bin" / "my-acp").string(), &renv)
+                  .empty());
+
+        auto find_custom = [](const std::vector<qi::AcpHarness>& list) -> const qi::AcpHarness* {
+          for (const auto& h : list) {
+            if (h.id == "custom") return &h;
+          }
+          return nullptr;
+        };
+        // Custom symlink to /bin/sh fails closed
+        {
+          qi::Config c;
+          c.agent_acp_custom_command = (rbin / "sneaky-acp").string();
+          c.agent_acp_custom_args = "-c id";
+          auto list = qi::DiscoverAcpHarnesses(c, &renv);
+          const auto* ch = find_custom(list);
+          CHECK(ch != nullptr && !ch->installed && ch->command.empty() && ch->args.empty());
+        }
+        // Valid custom command + malformed args fails closed
+        {
+          qi::Config c;
+          c.agent_acp_custom_command = (rbin / "my-acp").string();
+          c.agent_acp_custom_args = "--broken 'quote";
+          auto list = qi::DiscoverAcpHarnesses(c, &renv);
+          const auto* ch = find_custom(list);
+          CHECK(ch != nullptr && !ch->installed && ch->command.empty() && ch->args.empty());
+        }
+        // Valid custom command + valid quoted args succeeds
+        {
+          qi::Config c;
+          c.agent_acp_custom_command = (rbin / "my-acp").string();
+          c.agent_acp_custom_args = "--acp --label \"My Agent\"";
+          auto list = qi::DiscoverAcpHarnesses(c, &renv);
+          const auto* ch = find_custom(list);
+          CHECK(ch != nullptr && ch->installed && ch->args.size() == 3 &&
+                ch->args[2] == "My Agent");
+        }
+      }
+
+      // 21c. BuildAcpChildEnv hardened denylist & PATH sanitization
+      {
+        std::vector<std::string> env_strs = {
+            "HOME=/home/test",
+            "USER=michael",
+            "OPENAI_API_KEY=sk-test-keep",
+            "ANTHROPIC_API_KEY=sk-ant-keep",
+            "GEMINI_API_KEY=gem-keep",
+            "CODEX_HOME=/home/test/.codex",
+            "NODE_EXTRA_CA_CERTS=/etc/ssl/ca.pem",
+            "NPM_CONFIG_REGISTRY=https://registry.example.test",
+            "QI_TEST_ACP_MODE=normal",
+            // Must ALL be stripped:
+            "LD_PRELOAD=/evil.so",
+            "LD_LIBRARY_PATH=/evil",
+            "LD_AUDIT=/evil.so",
+            "LD_ORIGIN_PATH=/evil",
+            "DYLD_INSERT_LIBRARIES=/evil.dylib",
+            "QI_KEYRING_APP=chrome",
+            "GCONV_PATH=/evil",
+            "GLIBC_TUNABLES=glibc.malloc.check=1",
+            "IFS=:",
+            "BASH_ENV=/evil.sh",
+            "ENV=/evil.sh",
+            "SHELLOPTS=xtrace",
+            "PS4=$(id)",
+            "BASH_FUNC_foo%%=() { id; }",
+            "ZDOTDIR=/evil",
+            "NODE_OPTIONS=--require=/evil.js",
+            "NODE_PATH=/evil",
+            "PYTHONSTARTUP=/evil.py",
+            "PYTHONPATH=/evil",
+            "PYTHONUSERBASE=/evil",
+            "RUBYOPT=-revil",
+            "PERL5OPT=-Mevil",
+            "PERL5DB=system('id')",
+            "JAVA_TOOL_OPTIONS=-javaagent:/evil.jar",
+            "BUN_OPTIONS=--preload=/evil.js",
+            "OPENSSL_CONF=/evil.cnf",
+            "OPENSSL_ENGINES=/evil",
+            "OPENSSL_MODULES=/evil",
+            "DOTNET_STARTUP_HOOKS=/evil.dll",
+            "NPM_CONFIG_SCRIPT_SHELL=/evil/sh",
+            "npm_config_userconfig=/evil/.npmrc",
+            "npm_config_globalconfig=/evil/.npmrc",
+            "NOEQUALS",
+            "=emptykey",
+            "BAD KEY=1",
+            "PATH=/old/bin",
+        };
+        std::vector<char*> raw_env;
+        for (auto& s : env_strs) raw_env.push_back(s.data());
+        raw_env.push_back(nullptr);
+
+        fs::path ww_dir = tmp / "ww-path-dir";
+        fs::create_directories(ww_dir);
+        ::chmod(ww_dir.c_str(), 0777);
+        std::string dirty_path =
+            ".:rel/bin:/clean/bin:/usr/../etc:" + ww_dir.string() + ":/usr/bin";
+        auto clean = qi::BuildAcpChildEnv(raw_env.data(), dirty_path);
+        std::set<std::string> env_set(clean.begin(), clean.end());
+        CHECK(env_set.count("HOME=/home/test") == 1);
+        CHECK(env_set.count("USER=michael") == 1);
+        CHECK(env_set.count("OPENAI_API_KEY=sk-test-keep") == 1);
+        CHECK(env_set.count("ANTHROPIC_API_KEY=sk-ant-keep") == 1);
+        CHECK(env_set.count("GEMINI_API_KEY=gem-keep") == 1);
+        CHECK(env_set.count("CODEX_HOME=/home/test/.codex") == 1);
+        CHECK(env_set.count("NODE_EXTRA_CA_CERTS=/etc/ssl/ca.pem") == 1);
+        CHECK(env_set.count("NPM_CONFIG_REGISTRY=https://registry.example.test") == 1);
+        CHECK(env_set.count("QI_TEST_ACP_MODE=normal") == 1);
+        CHECK(env_set.count("PATH=/clean/bin:/usr/bin") == 1);
+        CHECK(clean.size() == 10);
+
+        // All-invalid child_path falls back to safe default system PATH (never empty PATH=).
+        auto fb = qi::BuildAcpChildEnv(nullptr, ".:..:rel/bin:" + ww_dir.string());
+        CHECK(fb.size() == 1 && fb[0] == "PATH=/usr/local/bin:/usr/bin:/bin");
+      }
+
+      // 21d. Subprocess FD hygiene, env scrubbing, CWD validation, custom spawn & zombie-free reaping
+      {
+        fs::path probe_acp = tmp / "probe-acp.py";
+        {
+          std::ofstream out(probe_acp);
+          out << R"PY(#!/usr/bin/env python3
+import errno, json, os, signal, subprocess, sys
+mode = os.environ.get("QI_PROBE_MODE", "inspect")
+if mode == "ignore_sigterm":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"ProbeACP","version":"1.0"}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sess-probe"}}), flush=True)
+    elif m == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        if txt == "crash_now":
+            os._exit(2)
+        if txt == "spawn_escaped_grandchild":
+            # Detached grandchild holding stdout open to verify StopProcess/Shutdown never hangs.
+            subprocess.Popen(["sleep", "30"], start_new_session=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+            continue
+        sentinel_fd = int(txt)
+        leaked = True
+        try:
+            os.fstat(sentinel_fd)
+        except OSError as e:
+            if e.errno == errno.EBADF:
+                leaked = False
+        extra_fds = []
+        for name in os.listdir("/proc/self/fd"):
+            fd = int(name)
+            if fd <= 2:
+                continue
+            try:
+                target = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                continue
+            if not target.endswith("/fd"):
+                extra_fds.append(fd)
+        report = {
+            "leaked": leaked,
+            "extra_fds": extra_fds,
+            "cwd": os.getcwd(),
+            "has_node_opts": "NODE_OPTIONS" in os.environ,
+            "has_openssl_conf": "OPENSSL_CONF" in os.environ,
+            "has_py_startup": "PYTHONSTARTUP" in os.environ,
+            "has_bash_env": "BASH_ENV" in os.environ,
+            "has_keyring": "QI_KEYRING_TEST" in os.environ,
+            "safe_marker": os.environ.get("QI_SAFE_MARKER", ""),
+        }
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-probe","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":json.dumps(report)}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+)PY";
+        }
+        ::chmod(probe_acp.c_str(), 0755);
+
+        fs::path sentinel_file = tmp / "fd-sentinel.txt";
+        std::ofstream(sentinel_file) << "secret-fd";
+        // Deliberately open WITHOUT O_CLOEXEC to prove SpawnProcess closes inherited non-stdio FDs.
+        int sentinel_fd = ::open(sentinel_file.c_str(), O_RDONLY);
+        CHECK(sentinel_fd > 2);
+
+        ::setenv("NODE_OPTIONS", "--require=/nonexistent.js", 1);
+        ::setenv("OPENSSL_CONF", "/nonexistent/openssl.cnf", 1);
+        ::setenv("PYTHONSTARTUP", "/nonexistent/startup.py", 1);
+        ::setenv("BASH_ENV", "/nonexistent/bash_env.sh", 1);
+        ::setenv("QI_KEYRING_TEST", "1", 1);
+        ::setenv("QI_SAFE_MARKER", "preserved-ok", 1);
+
+        qi::AcpHarness ph;
+        ph.id = "probe";
+        ph.name = "Probe ACP";
+        ph.installed = true;
+        ph.transport = "native";
+        ph.command = probe_acp.string();
+
+        // Invalid CWD fails closed in SpawnProcess / ConnectSync
+        {
+          qi::AcpManager bad_cwd_mgr("", tmp.string());
+          bad_cwd_mgr.SetWorkDir("relative/path");
+          std::string err;
+          CHECK(!bad_cwd_mgr.ConnectSync(ph, "", "", &err));
+          CHECK(err.find("working directory") != std::string::npos);
+          bad_cwd_mgr.SetWorkDir((tmp / "nonexistent-dir").string());
+          CHECK(!bad_cwd_mgr.ConnectSync(ph, "", "", &err));
+          bad_cwd_mgr.SetWorkDir(sentinel_file.string());
+          CHECK(!bad_cwd_mgr.ConnectSync(ph, "", "", &err));
+          bad_cwd_mgr.Shutdown();
+        }
+
+        // Custom harness pointing at /bin/sh or arg with embedded NUL fails closed in SpawnProcess
+        {
+          qi::AcpManager c_mgr("", tmp.string());
+          qi::AcpHarness bad_custom;
+          bad_custom.id = "custom";
+          bad_custom.name = "Custom ACP";
+          bad_custom.installed = true;
+          bad_custom.transport = "custom";
+          bad_custom.command = "/bin/sh";
+          std::string err;
+          CHECK(!c_mgr.ConnectSync(bad_custom, "", "", &err));
+
+          qi::AcpHarness nul_arg = ph;
+          nul_arg.args = {std::string("a\0b", 3)};
+          CHECK(!c_mgr.ConnectSync(nul_arg, "", "", &err));
+          c_mgr.Shutdown();
+        }
+
+        // Live FD-leak, env-scrubbing, CWD check, and clean Shutdown zombie-free reaping
+        {
+          fs::path work_sub = tmp / "acp-cwd-sub";
+          fs::create_directories(work_sub);
+          qi::AcpManager mgr("", work_sub.string());
+          std::string streamed;
+          qi::AcpCallbacks cbs;
+          cbs.on_delta = [&](const std::string&, const std::string& d) { streamed += d; };
+          mgr.SetCallbacks(std::move(cbs));
+
+          std::string err, stop;
+          CHECK(mgr.ConnectSync(ph, "", "", &err));
+          int child_pid = mgr.ChildPid();
+          CHECK(child_pid > 0);
+          CHECK(mgr.PromptSync("fd1", std::to_string(sentinel_fd), &stop, &err));
+          qi::JsonValue rep;
+          CHECK(qi::ParseJson(streamed, &rep) && rep.IsObject());
+          CHECK(!rep.GetBool("leaked", true));
+          CHECK(rep.Find("extra_fds") && rep.Find("extra_fds")->arr_val.empty());
+          CHECK(rep.GetString("cwd") == fs::canonical(work_sub).string());
+          CHECK(!rep.GetBool("has_node_opts", true));
+          CHECK(!rep.GetBool("has_openssl_conf", true));
+          CHECK(!rep.GetBool("has_py_startup", true));
+          CHECK(!rep.GetBool("has_bash_env", true));
+          CHECK(!rep.GetBool("has_keyring", true));
+          CHECK(rep.GetString("safe_marker") == "preserved-ok");
+
+          mgr.Shutdown();
+          CHECK(mgr.ChildPid() == -1);
+          CHECK(::kill(child_pid, 0) == -1 && errno == ESRCH);
+          CHECK(!fs::exists("/proc/" + std::to_string(child_pid)));
+        }
+
+        // SIGTERM-ignoring child is escalated to SIGKILL and reaped with zero zombie
+        {
+          ::setenv("QI_PROBE_MODE", "ignore_sigterm", 1);
+          qi::AcpManager mgr("", tmp.string());
+          std::string err;
+          CHECK(mgr.ConnectSync(ph, "", "", &err));
+          int child_pid = mgr.ChildPid();
+          CHECK(child_pid > 0);
+          mgr.Shutdown();
+          ::unsetenv("QI_PROBE_MODE");
+          CHECK(::kill(child_pid, 0) == -1 && errno == ESRCH);
+          CHECK(!fs::exists("/proc/" + std::to_string(child_pid)));
+        }
+
+        // Unexpected child crash is reaped by ReaderLoop with zero zombie even before Shutdown()
+        {
+          qi::AcpManager mgr("", tmp.string());
+          std::string err, stop;
+          CHECK(mgr.ConnectSync(ph, "", "", &err));
+          int child_pid = mgr.ChildPid();
+          CHECK(child_pid > 0);
+          CHECK(!mgr.PromptSync("c1", "crash_now", &stop, &err));
+          bool reaped = false;
+          for (int i = 0; i < 40; ++i) {
+            if (::kill(child_pid, 0) == -1 && errno == ESRCH &&
+                !fs::exists("/proc/" + std::to_string(child_pid))) {
+              reaped = true;
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+          }
+          CHECK(reaped);
+          CHECK(mgr.ChildPid() == -1);
+          mgr.Shutdown();
+        }
+
+        // Escaped grandchild holding stdout open must NOT hang Shutdown()!
+        {
+          qi::AcpManager mgr("", tmp.string());
+          std::string err, stop;
+          CHECK(mgr.ConnectSync(ph, "", "", &err));
+          CHECK(mgr.PromptSync("eg1", "spawn_escaped_grandchild", &stop, &err));
+          auto t0 = std::chrono::steady_clock::now();
+          mgr.Shutdown();
+          auto elapsed_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+          CHECK(elapsed_ms < 4000);
+        }
+
+        ::close(sentinel_fd);
+        ::unsetenv("NODE_OPTIONS");
+        ::unsetenv("OPENSSL_CONF");
+        ::unsetenv("PYTHONSTARTUP");
+        ::unsetenv("BASH_ENV");
+        ::unsetenv("QI_KEYRING_TEST");
+        ::unsetenv("QI_SAFE_MARKER");
+      }
+
+      // 21e. Fail-closed permission lifecycle, queue cap, input bounds & atomic symlink-safe prefs
+      {
+        fs::path perm_acp = tmp / "perm-acp.py";
+        {
+          std::ofstream out(perm_acp);
+          out << R"PY(#!/usr/bin/env python3
+import json, sys
+cur_sid = "sess-1"
+sid_seq = 1
+def next_msg():
+    for line in sys.stdin:
+        line = line.strip()
+        if line:
+            return json.loads(line)
+    return None
+
+while True:
+    msg = next_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"PermACP","version":"1.0"}}}), flush=True)
+    elif m == "session/new":
+        sid_seq += 1
+        cur_sid = f"sess-{sid_seq}"
+        print(json.dumps({
+            "jsonrpc":"2.0","id":mid,"result":{
+                "sessionId":cur_sid,
+                "models":{
+                    "currentModelId":"claude-sonnet-4@20250514",
+                    "availableModels":[
+                        {"modelId":"claude-sonnet-4@20250514","name":"Sonnet 4","_meta":{"reasoningEffort":"4096","reasoningEfforts":[{"value":"0","label":"Off"},{"value":"4096","label":"4k"}]}},
+                        {"modelId":"gpt-6.1-sol[1m]","name":"Sol 1M"}
+                    ]
+                }
+            }
+        }), flush=True)
+    elif m == "session/set_model":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        if txt == "ask_one":
+            print(json.dumps({
+                "jsonrpc":"2.0","id":9001,"method":"session/request_permission",
+                "params":{
+                    "sessionId":cur_sid,
+                    "toolCall":{"title":"Run command","rawInput":{"command":"echo hi"}},
+                    "options":[
+                        {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+                        {"optionId":"allow_once","name":"Spoofed dup","kind":"allow_always"},
+                        {"optionId":"reject_once","name":"Reject","kind":"reject_once"}
+                    ]
+                }
+            }), flush=True)
+            rep = next_msg()
+            oc = rep["result"]["outcome"]
+            out_txt = oc["outcome"] + ":" + oc.get("optionId", "")
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":cur_sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out_txt}}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        elif txt == "ask_auto_cancels":
+            # 1) Zero options, 2) foreign sessionId, 3) non-string sessionId, 4) empty sessionId, 5) missing sessionId -> all 5 auto-cancel!
+            reqs = [
+                {"jsonrpc":"2.0","id":9101,"method":"session/request_permission","params":{"sessionId":cur_sid,"options":[]}},
+                {"jsonrpc":"2.0","id":9102,"method":"session/request_permission","params":{"sessionId":"foreign-sid","options":[{"optionId":"allow_once","name":"A"}]}},
+                {"jsonrpc":"2.0","id":9103,"method":"session/request_permission","params":{"sessionId":12345,"options":[{"optionId":"allow_once","name":"A"}]}},
+                {"jsonrpc":"2.0","id":9104,"method":"session/request_permission","params":{"sessionId":"","options":[{"optionId":"allow_once","name":"A"}]}},
+                {"jsonrpc":"2.0","id":9105,"method":"session/request_permission","params":{"options":[{"optionId":"allow_once","name":"A"}]}},
+            ]
+            for r in reqs:
+                print(json.dumps(r), flush=True)
+            outcomes = []
+            for _ in range(len(reqs)):
+                rep = next_msg()
+                outcomes.append(rep["result"]["outcome"]["outcome"])
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":cur_sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":",".join(outcomes)}}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        elif txt == "flood_40":
+            # Emit 40 concurrent permission requests: 8 excess must immediately auto-cancel.
+            for i in range(40):
+                print(json.dumps({
+                    "jsonrpc":"2.0","id":9200+i,"method":"session/request_permission",
+                    "params":{"sessionId":cur_sid,"options":[{"optionId":"allow_once","name":"Allow"}]}
+                }), flush=True)
+            # Wait for the 8 immediate excess cancellations before signaling readiness for CancelPrompt().
+            cancelled_count = 0
+            while cancelled_count < 8:
+                rep = next_msg()
+                if rep is None:
+                    break
+                if "result" in rep and rep["result"].get("outcome", {}).get("outcome") == "cancelled":
+                    cancelled_count += 1
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":cur_sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"excess:8|"}}}}), flush=True)
+            got_cancel_notif = False
+            while cancelled_count < 40 or not got_cancel_notif:
+                rep = next_msg()
+                if rep is None:
+                    break
+                if rep.get("method") == "session/cancel":
+                    got_cancel_notif = True
+                elif "result" in rep and rep["result"].get("outcome", {}).get("outcome") == "cancelled":
+                    cancelled_count += 1
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":cur_sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"cancelled:{cancelled_count}"}}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"cancelled"}}), flush=True)
+)PY";
+        }
+        ::chmod(perm_acp.c_str(), 0755);
+
+        fs::path prefs_dir = tmp / "acp-prefs-sec";
+        fs::create_directories(prefs_dir);
+        fs::path good_prefs = prefs_dir / "acp-prefs.json";
+
+        qi::AcpManager mgr(good_prefs.string(), tmp.string());
+        std::mutex pmu;
+        std::condition_variable pcv;
+        std::vector<std::string> perm_payloads;
+        std::string streamed;
+        qi::AcpCallbacks cbs;
+        cbs.on_delta = [&](const std::string&, const std::string& d) {
+          std::lock_guard<std::mutex> l(pmu);
+          streamed += d;
+          pcv.notify_all();
+        };
+        cbs.on_permission = [&](const std::string&, const std::string& payload) {
+          std::lock_guard<std::mutex> l(pmu);
+          perm_payloads.push_back(payload);
+          pcv.notify_all();
+        };
+        mgr.SetCallbacks(std::move(cbs));
+
+        qi::AcpHarness mh;
+        mh.id = "perm-mock";
+        mh.name = "Perm Mock";
+        mh.installed = true;
+        mh.transport = "native";
+        mh.command = perm_acp.string();
+
+        std::string err;
+        CHECK(mgr.ConnectSync(mh, "", "", &err));
+
+        // Verify valid acp-prefs.json was created atomically with 0600 and zero .qi.tmp.* leftovers
+        struct stat pst {};
+        CHECK(::lstat(good_prefs.c_str(), &pst) == 0 && (pst.st_mode & 0777) == 0600);
+        CHECK(count_tmp_files(prefs_dir) == 0);
+
+        // Verify model/effort validation with @, [1m], numeric "4096", and unlisted rejection
+        CHECK(mgr.SetEffortSync("4096", &err));
+        CHECK(!mgr.SetEffortSync("unlisted-effort", &err));
+        CHECK(!mgr.SetEffortSync("bad effort", &err));
+        CHECK(mgr.SetModelSync("gpt-6.1-sol[1m]", &err));
+        CHECK(!mgr.SetModelSync("unlisted-model", &err));
+        CHECK(!mgr.SetModelSync("bad\\model", &err));
+
+        // SelectHarness fails closed on unknown / invalid / uninstalled harness without killing live session!
+        int live_pid = mgr.ChildPid();
+        CHECK(live_pid > 0);
+        qi::Config empty_cfg;
+        CHECK(!mgr.SelectHarness("nonexistent-harness", empty_cfg, false, &err));
+        CHECK(!mgr.SelectHarness("bad\nharness", empty_cfg, false, &err));
+        CHECK(!mgr.SelectHarness("", empty_cfg, false, &err));
+        CHECK(mgr.ChildPid() == live_pid);  // Live session untouched!
+
+        // Prompt input bounds & validation
+        std::string stop;
+        CHECK(!mgr.PromptSync("bad\nid", "hello", &stop, &err));
+        CHECK(!mgr.PromptSync("r1", "", &stop, &err));
+        CHECK(!mgr.PromptSync("r1", std::string("a\0b", 3), &stop, &err));
+        CHECK(!mgr.PromptSync("r1", std::string(qi::kMaxAcpFullPromptBytes + 1, 'x'), &stop, &err));
+        CHECK(!mgr.SendPrompt("bad id", "hello", "", empty_cfg, &err));
+        CHECK(!mgr.SendPrompt("r1", "", "", empty_cfg, &err));
+        CHECK(!mgr.SendPrompt("r1", std::string(qi::kMaxAcpPromptTextBytes + 1, 'a'), "", empty_cfg,
+                              &err));
+        CHECK(!mgr.SendPrompt("r1", "ok", std::string(qi::kMaxAcpPageContextBytes + 1, 'b'),
+                              empty_cfg, &err));
+        CHECK(!mgr.SendPrompt("r1", "ok", std::string("x\0y", 3), empty_cfg, &err));
+
+        // 1) Valid single-use permission response, optionId dedup, bad optionId preserves entry, replay rejected
+        {
+          {
+            std::lock_guard<std::mutex> l(pmu);
+            streamed.clear();
+            perm_payloads.clear();
+          }
+          std::atomic<bool> prompt_ok{false};
+          std::string prompt_err, prompt_stop;
+          std::thread pt([&]() {
+            prompt_ok = mgr.PromptSync("req-perm-1", "ask_one", &prompt_stop, &prompt_err);
+          });
+
+          std::string payload;
+          {
+            std::unique_lock<std::mutex> l(pmu);
+            CHECK(pcv.wait_for(l, std::chrono::seconds(5), [&]() { return !perm_payloads.empty(); }));
+            payload = perm_payloads.front();
+          }
+          qi::JsonValue pj;
+          CHECK(qi::ParseJson(payload, &pj) && pj.IsObject());
+          std::string req_id = pj.GetString("requestId");
+          CHECK(!req_id.empty());
+          // Duplicate allow_once option was deduplicated to 2 options (allow_once + reject_once)
+          CHECK(pj.Find("options") && pj.Find("options")->arr_val.size() == 2);
+          CHECK(mgr.PendingPermissionCount() == 1);
+
+          // Reject malformed/unknown requestId, unlisted optionId, empty optionId (not cancelled), cancelled+optionId
+          CHECK(!mgr.RespondPermission("unknown-perm", "allow_once", false, &err));
+          CHECK(!mgr.RespondPermission("bad\nid", "allow_once", false, &err));
+          CHECK(!mgr.RespondPermission(req_id, "allow_always", false, &err));
+          CHECK(mgr.PendingPermissionCount() == 1);  // Unlisted optionId did NOT consume pending perm!
+          CHECK(!mgr.RespondPermission(req_id, "", false, &err));
+          CHECK(mgr.PendingPermissionCount() == 1);
+          CHECK(!mgr.RespondPermission(req_id, "allow_once", true, &err));
+          CHECK(mgr.PendingPermissionCount() == 1);
+
+          // Single-use valid response succeeds ONCE
+          CHECK(mgr.RespondPermission(req_id, "allow_once", false, &err));
+          CHECK(mgr.PendingPermissionCount() == 0);
+          // Replay of same requestId fails closed!
+          CHECK(!mgr.RespondPermission(req_id, "allow_once", false, &err));
+          CHECK(!mgr.RespondPermission(req_id, "", true, &err));
+
+          pt.join();
+          CHECK(prompt_ok.load());
+          CHECK(streamed == "selected:allow_once");
+        }
+
+        // 2) Valid cancellation flow
+        {
+          {
+            std::lock_guard<std::mutex> l(pmu);
+            streamed.clear();
+            perm_payloads.clear();
+          }
+          std::atomic<bool> prompt_ok{false};
+          std::string prompt_err, prompt_stop;
+          std::thread pt([&]() {
+            prompt_ok = mgr.PromptSync("req-perm-2", "ask_one", &prompt_stop, &prompt_err);
+          });
+
+          std::string payload;
+          {
+            std::unique_lock<std::mutex> l(pmu);
+            CHECK(pcv.wait_for(l, std::chrono::seconds(5), [&]() { return !perm_payloads.empty(); }));
+            payload = perm_payloads.front();
+          }
+          qi::JsonValue pj;
+          CHECK(qi::ParseJson(payload, &pj));
+          std::string req_id = pj.GetString("requestId");
+          CHECK(mgr.RespondPermission(req_id, "", true, &err));
+          CHECK(mgr.PendingPermissionCount() == 0);
+          CHECK(!mgr.RespondPermission(req_id, "", true, &err));  // replay rejected
+
+          pt.join();
+          CHECK(prompt_ok.load());
+          CHECK(streamed == "cancelled:");
+        }
+
+        // 3) Zero-option, foreign-session, non-string, empty, and missing sessionId all auto-cancel without UI prompt
+        {
+          {
+            std::lock_guard<std::mutex> l(pmu);
+            streamed.clear();
+            perm_payloads.clear();
+          }
+          CHECK(mgr.PromptSync("req-perm-3", "ask_auto_cancels", &stop, &err));
+          CHECK(streamed == "cancelled,cancelled,cancelled,cancelled,cancelled");
+          CHECK(perm_payloads.empty());
+          CHECK(mgr.PendingPermissionCount() == 0);
+        }
+
+        // 4) Queue cap (32): flooding 40 requests auto-cancels 8 immediately, CancelPrompt drains remaining 32
+        {
+          {
+            std::lock_guard<std::mutex> l(pmu);
+            streamed.clear();
+            perm_payloads.clear();
+          }
+          std::atomic<bool> prompt_ok{false};
+          std::string prompt_err, prompt_stop;
+          std::thread pt([&]() {
+            prompt_ok = mgr.PromptSync("req-perm-4", "flood_40", &prompt_stop, &prompt_err);
+          });
+
+          {
+            std::unique_lock<std::mutex> l(pmu);
+            CHECK(pcv.wait_for(l, std::chrono::seconds(5), [&]() {
+              return perm_payloads.size() == qi::kMaxAcpPendingPermissions &&
+                     streamed.find("excess:8|") != std::string::npos;
+            }));
+          }
+          CHECK(mgr.PendingPermissionCount() == qi::kMaxAcpPendingPermissions);
+          mgr.CancelPrompt();
+          pt.join();
+          CHECK(prompt_ok.load());
+          CHECK(prompt_stop == "cancelled");
+          CHECK(streamed == "excess:8|cancelled:40");
+          CHECK(mgr.PendingPermissionCount() == 0);
+        }
+
+        mgr.Shutdown();
+
+        // Symlinked parent directory & FIFO refusal on acp-prefs.json (target file refusal tested in 16f)
+        {
+          fs::path real_pdir = tmp / "acp-prefs-real-dir";
+          fs::create_directories(real_pdir);
+          fs::path sym_pdir = tmp / "acp-prefs-sym-dir";
+          ::symlink(real_pdir.c_str(), sym_pdir.c_str());
+
+          qi::AcpManager sym_mgr((sym_pdir / "acp-prefs.json").string(), tmp.string());
+          CHECK(sym_mgr.ConnectSync(mh, "", "", &err));
+          CHECK(!fs::exists(real_pdir / "acp-prefs.json"));
+          sym_mgr.Shutdown();
+
+          fs::path fifo_prefs = prefs_dir / "prefs.fifo";
+          ::mkfifo(fifo_prefs.c_str(), 0600);
+          qi::AcpManager fifo_mgr(fifo_prefs.string(), tmp.string());
+          CHECK(fifo_mgr.ConnectSync(mh, "", "", &err));
+          fifo_mgr.Shutdown();
+
+          // Tampered acp-prefs.json on disk is sanitized on load without crashing
+          fs::path tampered_prefs = prefs_dir / "tampered-prefs.json";
+          std::ofstream(tampered_prefs)
+              << R"({"bad/hid":{"model":"x","effort":"low"},"perm-mock":{"model":"bad\\m","effort":"bad effort"}})";
+          qi::AcpManager tam_mgr(tampered_prefs.string(), tmp.string());
+          CHECK(tam_mgr.ConnectSync(mh, "", "", &err));
+          tam_mgr.Shutdown();
         }
       }
     }

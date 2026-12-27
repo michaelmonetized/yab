@@ -13,11 +13,20 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace qi {
+
+inline constexpr size_t kMaxAcpRpcLineBytes = 4 * 1024 * 1024;
+inline constexpr size_t kMaxAcpOutgoingRpcBytes = 2 * 1024 * 1024;
+inline constexpr size_t kMaxAcpPromptTextBytes = 256 * 1024;
+inline constexpr size_t kMaxAcpPageContextBytes = 512 * 1024;
+inline constexpr size_t kMaxAcpFullPromptBytes = 768 * 1024;
+inline constexpr size_t kMaxAcpPendingPermissions = 32;
+inline constexpr size_t kMaxAcpPendingOps = 64;
 
 struct AcpOption {
   std::string value;
@@ -80,6 +89,9 @@ std::string ResolveInstalledExecutable(const std::string& bin_name,
                                        const AcpDiscoveryEnv* env_override = nullptr);
 std::vector<AcpHarness> DiscoverAcpHarnesses(const Config& cfg,
                                              const AcpDiscoveryEnv* env_override = nullptr);
+bool ParseShellArgs(const std::string& raw,
+                    std::vector<std::string>* out,
+                    std::string* error_out = nullptr);
 std::vector<std::string> SplitShellArgs(const std::string& raw);
 std::vector<std::string> BuildAcpChildEnv(char* const* parent_env, const std::string& child_path);
 void ParseAcpSessionCapabilities(const JsonValue& result, AcpSessionState* state);
@@ -125,22 +137,30 @@ class AcpManager {
   AcpSessionState SessionSnapshot();
 
   // Async operations (safe to call from UI thread; emit on_state / streaming callbacks).
-  void SelectHarness(const std::string& harness_id,
+  // Note: AcpCallbacks must never synchronously re-enter StopProcess/SelectHarness/Shutdown/ConnectSync.
+  bool SelectHarness(const std::string& harness_id,
                      const Config& cfg,
-                     bool force_reconnect = false);
+                     bool force_reconnect = false,
+                     std::string* error_out = nullptr);
   void EnsureConnected(const Config& cfg);
-  void SetModel(const std::string& model_id);
-  void SetEffort(const std::string& effort_val);
-  void NewSession(const Config& cfg);
-  void SendPrompt(const std::string& req_id,
+  bool SetModel(const std::string& model_id, std::string* error_out = nullptr);
+  bool SetEffort(const std::string& effort_val, std::string* error_out = nullptr);
+  bool NewSession(const Config& cfg, std::string* error_out = nullptr);
+  bool SendPrompt(const std::string& req_id,
                   const std::string& user_text,
                   const std::string& page_context,
-                  const Config& cfg);
+                  const Config& cfg,
+                  std::string* error_out = nullptr);
   void CancelPrompt();
-  void RespondPermission(const std::string& request_id,
+  bool RespondPermission(const std::string& request_id,
                          const std::string& option_id,
-                         bool cancelled);
+                         bool cancelled,
+                         std::string* error_out = nullptr);
   void Shutdown();
+
+  // Read-only state helpers for diagnostics and hermetic unit tests.
+  size_t PendingPermissionCount();
+  int ChildPid();
 
   // Synchronous helpers useful for tests and scripted verification.
   bool ConnectSync(const AcpHarness& harness,
@@ -168,6 +188,9 @@ class AcpManager {
   struct PendingPermission {
     JsonValue rpc_id;
     std::string req_id;
+    std::string session_id;
+    uint64_t gen = 0;
+    std::set<std::string> allowed_option_ids;
   };
 
   void LoadPrefsLocked();
@@ -175,28 +198,52 @@ class AcpManager {
   void EmitState();
   bool SpawnProcess(const AcpHarness& harness, std::string* error_out);
   void StopProcess();
+  void StopProcessLocked();
   void ReaderLoop(int stdout_fd, int stderr_fd, uint64_t gen);
-  bool WriteJsonLine(const JsonValue& msg);
+  bool WriteJsonLine(const JsonValue& msg,
+                     uint64_t expected_gen = 0,
+                     bool* partial_write_out = nullptr);
   bool CallRpc(const std::string& method,
                const JsonValue& params,
                int timeout_ms,
                JsonValue* out_result,
                std::string* out_error,
                int64_t* out_error_code = nullptr);
-  void SendNotification(const std::string& method, const JsonValue& params);
+  void SendNotification(const std::string& method,
+                        const JsonValue& params,
+                        uint64_t expected_gen = 0);
+  bool SendPermissionReply(const JsonValue& rpc_id,
+                           const std::string& option_id,
+                           bool cancelled,
+                           uint64_t expected_gen);
+  void CancelAllPendingPermissions(bool send_cancel_reply);
   void HandleIncomingJson(const JsonValue& msg, uint64_t gen);
-  void HandleServerRequest(const JsonValue& msg);
+  void HandleServerRequest(const JsonValue& msg, uint64_t gen);
   void HandleServerNotification(const JsonValue& msg);
   void ApplyPreferredModelAndEffort(const std::string& pref_model, const std::string& pref_effort);
   void PersistActiveSelectionLocked();
-  void EnqueueOp(std::function<void()> fn);
+  bool EnqueueOp(std::function<void()> fn);
+  bool HasOpCapacity();
   void WorkerLoop();
   std::string BuildChildPathEnv(const AcpHarness& harness) const;
   std::string StderrTail();
 
-  std::mutex mu_;
+  // Strict lock hierarchy (never acquire in reverse order):
+  //   shutdown_mu_ (Shutdown only) -> proc_mu_ -> write_mu_ -> mu_ -> rpc_mu_
+  //   -> leaf mutexes (PendingRpc::mu, stderr_mu_, cb_mu_, op_mu_).
+  std::mutex shutdown_mu_;
+  std::mutex proc_mu_;
   std::mutex write_mu_;
+  std::mutex mu_;
+  std::mutex rpc_mu_;
   std::mutex cb_mu_;
+  std::mutex stderr_mu_;
+  std::mutex op_mu_;
+  std::condition_variable op_cv_;
+
+  std::atomic<bool> stopping_{false};
+  std::atomic<bool> prompt_inflight_{false};
+
   AcpCallbacks cbs_;
 
   std::string prefs_path_;
@@ -211,23 +258,19 @@ class AcpManager {
   int child_pid_ = -1;
   uint64_t gen_ = 0;
   int64_t next_rpc_id_ = 1;
-  std::thread reader_thread_;
 
-  std::mutex rpc_mu_;
   std::map<int64_t, std::shared_ptr<PendingRpc>> pending_rpcs_;
   std::map<std::string, PendingPermission> pending_perms_;
   int64_t perm_seq_ = 1;
 
-  std::mutex stderr_mu_;
   std::string stderr_tail_;
-
   std::string active_prompt_req_id_;
+  bool active_prompt_cancelled_ = false;
 
-  // Serial worker thread for async lifecycle/prompt ops.
-  std::mutex op_mu_;
-  std::condition_variable op_cv_;
   std::deque<std::function<void()>> op_queue_;
-  bool stopping_ = false;
+
+  // Declared last so threads are stopped before any mutex/state is destroyed.
+  std::thread reader_thread_;
   std::thread worker_thread_;
 };
 
