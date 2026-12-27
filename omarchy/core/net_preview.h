@@ -2,6 +2,7 @@
 
 #include "net_preview_parse.h"
 
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -17,10 +18,20 @@ void FetchLinkPreview(const std::string& url,
 
 // Streams an OpenAI-compatible chat completion via CefURLRequest.
 // API key is injected in C++ and never exposed to JS.
-void StartAgentCompletion(const std::string& request_id,
+// Returns false synchronously (populating sync_error_out without invoking on_done) if the
+// payload, endpoint, env key, or concurrency/duplicate-request gate fails immediately.
+bool StartAgentCompletion(uint64_t owner_id,
+                          const std::string& request_id,
                           const std::string& body_json,
                           CefRefPtr<CefRequestContext> ctx,
                           std::function<void(const std::string& delta)> on_delta,
-                          std::function<void(bool ok, const std::string& error)> on_done);
+                          std::function<void(bool ok, const std::string& error)> on_done,
+                          std::string* sync_error_out = nullptr);
+
+// Cancels all in-flight non-ACP completions associated with a QiWindow owner_id.
+void CancelAgentCompletionsForOwner(uint64_t owner_id);
+
+// Cancels all in-flight non-ACP completions across all windows (called on shutdown).
+void CancelAllAgentCompletions();
 
 }  // namespace qi

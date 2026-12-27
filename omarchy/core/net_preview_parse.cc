@@ -1,6 +1,9 @@
-// Pure CEF-free HTML metadata parsing and SSRF-safe URL validation for Link Preview Cards.
+// Pure CEF-free HTML metadata parsing, SSRF-safe URL validation, and non-ACP Agent HTTP
+// payload/SSE/concurrency helpers.
 #include "net_preview_parse.h"
 #include "blocker.h"
+#include "config.h"
+#include "mini_json.h"
 #include "theme.h"
 
 #include <arpa/inet.h>
@@ -357,9 +360,20 @@ bool IsSafeLinkPreviewUrl(const std::string& url) {
   auto last_dot = host.rfind('.');
   if (last_dot == std::string::npos) return false;
 
-  // Reject reserved local/internal suffixes.
+  // Reject reserved local/internal/metadata suffixes.
   std::string last_label = host.substr(last_dot + 1);
-  if (last_label == "localhost" || last_label == "local" || last_label == "internal") {
+  if (last_label == "localhost" || last_label == "local" || last_label == "internal" ||
+      last_label == "localdomain") {
+    return false;
+  }
+  auto has_suffix_or_exact = [&](const char* dom) -> bool {
+    size_t dlen = std::strlen(dom);
+    if (host.size() == dlen) return host == dom;
+    return host.size() > dlen &&
+           host.compare(host.size() - dlen, dlen, dom) == 0 &&
+           host[host.size() - dlen - 1] == '.';
+  };
+  if (has_suffix_or_exact("metadata.goog") || has_suffix_or_exact("home.arpa")) {
     return false;
   }
 
@@ -594,6 +608,550 @@ LinkPreviewData ParseHtmlMetadata(const std::string& url, const std::string& htm
     d.image = og_img;
   }
   return d;
+}
+
+namespace {
+
+bool IsTokenChar(unsigned char c) {
+  return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '+' || c == '/' ||
+         c == '=';
+}
+
+bool IsAsciiAlnumLocal(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+bool StartsWithCaseInsensitive(const std::string& s, size_t pos, const char* lit) {
+  size_t n = std::strlen(lit);
+  if (pos + n > s.size()) return false;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char a = static_cast<unsigned char>(s[pos + i]);
+    unsigned char b = static_cast<unsigned char>(lit[i]);
+    if (std::tolower(a) != std::tolower(b)) return false;
+  }
+  return true;
+}
+
+std::string NormalizeMimeType(const std::string& mime) {
+  std::string m = Lower(mime);
+  auto semi = m.find(';');
+  if (semi != std::string::npos) m.resize(semi);
+  size_t b = 0;
+  size_t e = m.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(m[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(m[e - 1]))) --e;
+  return m.substr(b, e - b);
+}
+
+void RedactHeaderValuesCaseInsensitive(std::string* text, const char* header_prefix) {
+  if (!text || text->empty()) return;
+  const size_t plen = std::strlen(header_prefix);
+  size_t pos = 0;
+  while (pos < text->size()) {
+    if (StartsWithCaseInsensitive(*text, pos, header_prefix) &&
+        (pos == 0 || !IsAsciiAlnumLocal(static_cast<unsigned char>((*text)[pos - 1])))) {
+      size_t val_start = pos + plen;
+      while (val_start < text->size() &&
+             ((*text)[val_start] == ' ' || (*text)[val_start] == '\t')) {
+        ++val_start;
+      }
+      size_t val_end = val_start;
+      while (val_end < text->size()) {
+        char c = (*text)[val_end];
+        if (c == '\r' || c == '\n' || c == '"' || c == '\'' || c == ',' || c == '}' || c == ';') {
+          break;
+        }
+        ++val_end;
+      }
+      if (val_end > val_start) {
+        static constexpr const char kRedacted[] = "[REDACTED]";
+        text->replace(val_start, val_end - val_start, kRedacted);
+        pos = val_start + sizeof(kRedacted) - 1;
+        continue;
+      }
+    }
+    ++pos;
+  }
+}
+
+void RedactSchemeTokensCaseInsensitive(std::string* text, const char* scheme_prefix) {
+  if (!text || text->empty()) return;
+  const size_t plen = std::strlen(scheme_prefix);
+  size_t pos = 0;
+  while (pos < text->size()) {
+    if (StartsWithCaseInsensitive(*text, pos, scheme_prefix) &&
+        (pos == 0 || !IsAsciiAlnumLocal(static_cast<unsigned char>((*text)[pos - 1])))) {
+      size_t tok_start = pos + plen;
+      while (tok_start < text->size() &&
+             ((*text)[tok_start] == ' ' || (*text)[tok_start] == '\t')) {
+        ++tok_start;
+      }
+      size_t tok_end = tok_start;
+      while (tok_end < text->size() && IsTokenChar(static_cast<unsigned char>((*text)[tok_end]))) {
+        ++tok_end;
+      }
+      if (tok_end > tok_start) {
+        static constexpr const char kRedacted[] = "[REDACTED]";
+        text->replace(tok_start, tok_end - tok_start, kRedacted);
+        pos = tok_start + sizeof(kRedacted) - 1;
+        continue;
+      }
+    }
+    ++pos;
+  }
+}
+
+void RedactPrefixedSecrets(std::string* text) {
+  if (!text || text->empty()) return;
+  static constexpr const char* kPrefixes[] = {
+      "github_pat_",
+      "sk-",
+      "gsk_",
+      "AIza",
+      "ghp_",
+      "hf_",
+      "pplx-",
+      "xai-",
+  };
+  size_t pos = 0;
+  while (pos < text->size()) {
+    bool matched = false;
+    if (pos == 0 || !IsAsciiAlnumLocal(static_cast<unsigned char>((*text)[pos - 1]))) {
+      for (const char* pfx : kPrefixes) {
+        size_t plen = std::strlen(pfx);
+        if (pos + plen < text->size() && text->compare(pos, plen, pfx) == 0) {
+          size_t end = pos + plen;
+          while (end < text->size() && IsTokenChar(static_cast<unsigned char>((*text)[end]))) {
+            ++end;
+          }
+          if (end - (pos + plen) >= 8) {
+            static constexpr const char kRedacted[] = "[REDACTED]";
+            text->replace(pos, end - pos, kRedacted);
+            pos += sizeof(kRedacted) - 1;
+            matched = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!matched) ++pos;
+  }
+}
+
+}  // namespace
+
+bool ValidateAgentSendRequest(const std::string& req_id,
+                              const std::string& body_json,
+                              std::string* error_out) {
+  auto fail = [&](const std::string& msg) {
+    if (error_out) *error_out = msg;
+    return false;
+  };
+  if (!IsValidAcpIdentifier(req_id, kMaxAcpIdBytes)) {
+    return fail("Invalid agent request identifier");
+  }
+  if (body_json.empty()) {
+    return fail("Agent request payload is empty");
+  }
+  if (body_json.size() > kMaxAgentSendBodyBytes) {
+    return fail("Agent request payload exceeds maximum size");
+  }
+  if (body_json.find('\0') != std::string::npos) {
+    return fail("Agent request payload contains NUL byte");
+  }
+
+  JsonValue root;
+  std::string parse_err;
+  if (!ParseJson(body_json, &root, &parse_err) || !root.IsObject()) {
+    return fail("Agent request payload must be a valid JSON object");
+  }
+
+  if (const JsonValue* model = root.Find("model")) {
+    if (!model->IsString() || model->str_val.empty() ||
+        model->str_val.size() > kMaxAcpModelIdBytes ||
+        HasControlOrInvisibleUnicode(model->str_val)) {
+      return fail("Invalid model field in agent request payload");
+    }
+    unsigned char first = static_cast<unsigned char>(model->str_val.front());
+    unsigned char last = static_cast<unsigned char>(model->str_val.back());
+    if (std::isspace(first) || std::isspace(last)) {
+      return fail("Invalid model field in agent request payload");
+    }
+  }
+
+  if (const JsonValue* messages = root.Find("messages")) {
+    if (!messages->IsArray() || messages->arr_val.size() > kMaxAgentSendMessages) {
+      return fail("Invalid or oversized messages array in agent request payload");
+    }
+    for (const auto& item : messages->arr_val) {
+      if (!item.IsObject()) {
+        return fail("Invalid message entry in agent request payload");
+      }
+    }
+  }
+
+  return true;
+}
+
+bool IsChromiumTlsError(int net_error) {
+  if (net_error <= -200 && net_error >= -299) return true;  // ERR_CERT_*
+  switch (net_error) {
+    case -107:  // ERR_SSL_PROTOCOL_ERROR
+    case -113:  // ERR_SSL_VERSION_OR_CIPHER_MISMATCH
+    case -136:  // ERR_PROXY_CERTIFICATE_INVALID
+    case -150:  // ERR_SSL_PINNED_KEY_NOT_IN_CERT_CHAIN
+    case -156:  // ERR_SSL_SERVER_CERT_CHANGED
+    case -167:  // ERR_SSL_SERVER_CERT_BAD_FORMAT
+    case -180:  // ERR_TLS13_DOWNGRADE_DETECTED
+    case -181:  // ERR_SSL_KEY_USAGE_INCOMPATIBLE
+    case -184:  // ERR_ECH_FALLBACK_CERTIFICATE_INVALID
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::string SanitizeAgentErrorMessage(const std::string& raw, const std::string& secret_key) {
+  std::string text = raw;
+
+  // Scrub secrets strictly BEFORE truncating so a secret straddling byte 512 never leaks its prefix.
+  if (!secret_key.empty()) {
+    static constexpr const char kRedacted[] = "[REDACTED]";
+    size_t pos = 0;
+    while ((pos = text.find(secret_key, pos)) != std::string::npos) {
+      text.replace(pos, secret_key.size(), kRedacted);
+      pos += sizeof(kRedacted) - 1;
+    }
+  }
+
+  RedactHeaderValuesCaseInsensitive(&text, "authorization:");
+  RedactHeaderValuesCaseInsensitive(&text, "x-api-key:");
+  RedactSchemeTokensCaseInsensitive(&text, "bearer ");
+  RedactSchemeTokensCaseInsensitive(&text, "basic ");
+  RedactPrefixedSecrets(&text);
+
+  // Strip control characters (< 0x20, 0x7f) and collapse whitespace.
+  std::string clean;
+  clean.reserve(std::min(text.size(), kMaxAgentErrorMsgBytes + 32));
+  bool prev_ws = false;
+  for (unsigned char c : text) {
+    if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+      if (!prev_ws && !clean.empty()) clean.push_back(' ');
+      prev_ws = true;
+      continue;
+    }
+    if (c < 0x20 || c == 0x7f) continue;
+    clean.push_back(static_cast<char>(c));
+    prev_ws = false;
+  }
+  while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+  if (clean.empty()) return "Request failed";
+  return TruncateUtf8(clean, kMaxAgentErrorMsgBytes);
+}
+
+void AgentSseStreamParser::Reset() {
+  mode_ = Mode::Unknown;
+  non_2xx_status_ = 0;
+  line_buf_.clear();
+  line_buf_.shrink_to_fit();
+  raw_.clear();
+  raw_.shrink_to_fit();
+  error_buf_.clear();
+  error_buf_.shrink_to_fit();
+  total_bytes_ = 0;
+  total_delta_bytes_ = 0;
+  sse_events_ = 0;
+  got_stream_ = false;
+  saw_done_ = false;
+}
+
+AgentSseStreamParser::FeedResult AgentSseStreamParser::ProcessSseLine(
+    std::string line,
+    const std::function<void(const std::string&)>& on_delta,
+    std::string* error_out) {
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  if (line.empty()) return FeedResult::Ok;
+  // SSE comment keep-alives (e.g. ": OPENROUTER PROCESSING") do not count toward event cap.
+  if (line.front() == ':') return FeedResult::Ok;
+  if (line.rfind("data:", 0) != 0) return FeedResult::Ok;
+
+  if (mode_ != Mode::Sse) {
+    mode_ = Mode::Sse;
+    raw_.clear();
+    raw_.shrink_to_fit();
+  }
+
+  std::string payload = line.substr(5);
+  size_t skip = 0;
+  while (skip < payload.size() && payload[skip] == ' ') ++skip;
+  if (skip > 0) payload.erase(0, skip);
+  if (payload.empty()) return FeedResult::Ok;
+  if (payload == "[DONE]") {
+    saw_done_ = true;
+    return FeedResult::Ok;
+  }
+
+  // Count ALL parsed data: JSON lines (including empty objects) to prevent CPU DoS.
+  if (sse_events_ >= kMaxAgentSseEvents) {
+    if (error_out) *error_out = "Agent stream exceeded maximum event count";
+    return FeedResult::LimitExceeded;
+  }
+  ++sse_events_;
+
+  JsonValue parsed;
+  if (!ParseJson(payload, &parsed) || !parsed.IsObject()) return FeedResult::Ok;
+  const JsonValue* choices = parsed.Find("choices");
+  if (!choices || !choices->IsArray() || choices->arr_val.empty()) return FeedResult::Ok;
+  const JsonValue& c0 = choices->arr_val[0];
+  if (!c0.IsObject()) return FeedResult::Ok;
+  const JsonValue* delta = c0.Find("delta");
+  if (!delta || !delta->IsObject()) return FeedResult::Ok;
+  const JsonValue* content = delta->Find("content");
+  if (!content || !content->IsString() || content->str_val.empty()) return FeedResult::Ok;
+
+  if (content->str_val.size() > kMaxAgentDeltaBytes - total_delta_bytes_) {
+    if (error_out) *error_out = "Agent response exceeded maximum output size";
+    return FeedResult::LimitExceeded;
+  }
+  total_delta_bytes_ += content->str_val.size();
+  got_stream_ = true;
+  if (on_delta) on_delta(content->str_val);
+  return FeedResult::Ok;
+}
+
+AgentSseStreamParser::FeedResult AgentSseStreamParser::Feed(
+    int http_status,
+    const std::string& mime_type,
+    const void* data,
+    size_t len,
+    const std::function<void(const std::string&)>& on_delta,
+    std::string* error_out) {
+  if (http_status >= 300 && http_status < 400) {
+    non_2xx_status_ = http_status;
+    if (error_out) *error_out = "Agent endpoint redirected; redirects are disabled";
+    return FeedResult::RedirectRejected;
+  }
+
+  if (http_status < 200 || http_status >= 300) {
+    if (http_status > 0) non_2xx_status_ = http_status;
+    if (!data || len == 0) return FeedResult::Ok;
+    if (error_buf_.size() < kMaxAgentErrorBodyBytes) {
+      size_t rem = kMaxAgentErrorBodyBytes - error_buf_.size();
+      size_t take = std::min(len, rem);
+      error_buf_.append(static_cast<const char*>(data), take);
+      if (len > rem || error_buf_.size() >= kMaxAgentErrorBodyBytes) {
+        return FeedResult::ErrorBodyCapped;
+      }
+      return FeedResult::Ok;
+    }
+    return FeedResult::ErrorBodyCapped;
+  }
+
+  if (!data || len == 0) return FeedResult::Ok;
+
+  if (len > kMaxAgentResponseBytes - total_bytes_) {
+    if (error_out) *error_out = "Agent response exceeded maximum download size";
+    return FeedResult::LimitExceeded;
+  }
+  total_bytes_ += len;
+
+  if (mode_ == Mode::Unknown && !mime_type.empty()) {
+    std::string m = NormalizeMimeType(mime_type);
+    if (m == "text/event-stream") {
+      mode_ = Mode::Sse;
+      raw_.clear();
+      raw_.shrink_to_fit();
+    } else if (m == "application/json" ||
+               (m.size() > 5 && m.compare(m.size() - 5, 5, "+json") == 0)) {
+      mode_ = Mode::Json;
+    }
+  }
+
+  const char* bytes = static_cast<const char*>(data);
+  if (mode_ == Mode::Json) {
+    raw_.append(bytes, len);
+    return FeedResult::Ok;
+  }
+
+  if (mode_ == Mode::Unknown) {
+    raw_.append(bytes, len);
+  }
+
+  if (saw_done_) return FeedResult::Ok;
+
+  size_t pos = 0;
+  while (pos < len) {
+    if (saw_done_) break;
+    const char* nl_ptr = static_cast<const char*>(std::memchr(bytes + pos, '\n', len - pos));
+    if (!nl_ptr) {
+      size_t rem = len - pos;
+      if (rem > kMaxAgentSseLineBytes - line_buf_.size()) {
+        if (error_out) *error_out = "Agent stream line exceeded maximum size";
+        return FeedResult::LimitExceeded;
+      }
+      line_buf_.append(bytes + pos, rem);
+      return FeedResult::Ok;
+    }
+    size_t seg = static_cast<size_t>(nl_ptr - (bytes + pos));
+    if (seg > kMaxAgentSseLineBytes - line_buf_.size()) {
+      if (error_out) *error_out = "Agent stream line exceeded maximum size";
+      return FeedResult::LimitExceeded;
+    }
+    line_buf_.append(bytes + pos, seg);
+    pos = static_cast<size_t>(nl_ptr - bytes) + 1;
+    std::string line = std::move(line_buf_);
+    line_buf_.clear();
+    FeedResult r = ProcessSseLine(std::move(line), on_delta, error_out);
+    if (r != FeedResult::Ok) return r;
+  }
+  return FeedResult::Ok;
+}
+
+bool AgentSseStreamParser::Finish(int http_status,
+                                  int net_error,
+                                  bool request_succeeded,
+                                  const std::string& secret_key,
+                                  const std::function<void(const std::string&)>& on_delta,
+                                  std::string* error_out) {
+  const int eff_status = (http_status != 0) ? http_status : non_2xx_status_;
+  if (eff_status >= 300 && eff_status < 400) {
+    if (error_out) *error_out = "Agent endpoint redirected; redirects are disabled";
+    return false;
+  }
+
+  if (!request_succeeded || eff_status < 200 || eff_status >= 300) {
+    if (eff_status == 0 && IsChromiumTlsError(net_error)) {
+      if (error_out) *error_out = "TLS certificate verification failed";
+      return false;
+    }
+    std::string msg = (eff_status > 0) ? ("HTTP " + std::to_string(eff_status))
+                                       : "Agent network request failed";
+    if (!error_buf_.empty()) {
+      JsonValue parsed;
+      if (ParseJson(error_buf_, &parsed) && parsed.IsObject()) {
+        if (const JsonValue* err = parsed.Find("error")) {
+          if (err->IsObject()) {
+            std::string em = err->GetString("message");
+            if (!em.empty()) msg = std::move(em);
+          } else if (err->IsString() && !err->str_val.empty()) {
+            msg = err->str_val;
+          }
+        }
+      }
+    }
+    if (error_out) *error_out = SanitizeAgentErrorMessage(msg, secret_key);
+    return false;
+  }
+
+  // Flush trailing unterminated SSE line at 2xx EOF.
+  if (mode_ != Mode::Json && !saw_done_ && !line_buf_.empty()) {
+    std::string tail = std::move(line_buf_);
+    line_buf_.clear();
+    FeedResult r = ProcessSseLine(std::move(tail), on_delta, error_out);
+    if (r != FeedResult::Ok) return false;
+  }
+
+  // Non-streaming JSON fallback if server returned plain JSON completion.
+  if (!got_stream_ && mode_ != Mode::Sse && !raw_.empty()) {
+    JsonValue parsed;
+    if (ParseJson(raw_, &parsed) && parsed.IsObject()) {
+      const JsonValue* choices = parsed.Find("choices");
+      if (choices && choices->IsArray() && !choices->arr_val.empty() &&
+          choices->arr_val[0].IsObject()) {
+        const JsonValue* msg = choices->arr_val[0].Find("message");
+        if (msg && msg->IsObject()) {
+          const JsonValue* content = msg->Find("content");
+          if (content && content->IsString() && !content->str_val.empty()) {
+            if (content->str_val.size() > kMaxAgentDeltaBytes - total_delta_bytes_) {
+              if (error_out) *error_out = "Agent response exceeded maximum output size";
+              return false;
+            }
+            total_delta_bytes_ += content->str_val.size();
+            if (on_delta) on_delta(content->str_val);
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+AgentCompletionRegistry::AgentCompletionRegistry(size_t max_concurrent)
+    : max_concurrent_(max_concurrent == 0 ? 1 : max_concurrent) {}
+
+uint64_t AgentCompletionRegistry::TryRegister(uint64_t owner_id,
+                                              const std::string& req_id,
+                                              std::function<void()> cancel_fn,
+                                              std::string* error_out) {
+  if (owner_id == 0 || req_id.empty()) {
+    if (error_out) *error_out = "Invalid agent request registration";
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  for (const auto& e : entries_) {
+    if (e.owner_id == owner_id && e.req_id == req_id) {
+      if (error_out) *error_out = "Duplicate in-flight agent request identifier";
+      return 0;
+    }
+  }
+  if (entries_.size() >= max_concurrent_) {
+    if (error_out) *error_out = "Too many concurrent agent requests in flight";
+    return 0;
+  }
+  uint64_t tok = next_token_++;
+  if (tok == 0) tok = next_token_++;
+  entries_.push_back(Entry{tok, owner_id, req_id, std::move(cancel_fn)});
+  return tok;
+}
+
+bool AgentCompletionRegistry::Unregister(uint64_t token) {
+  if (token == 0) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+    if (it->token == token) {
+      entries_.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+void AgentCompletionRegistry::CancelOwner(uint64_t owner_id) {
+  std::vector<std::function<void()>> to_cancel;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      if (it->owner_id == owner_id) {
+        if (it->cancel_fn) to_cancel.push_back(std::move(it->cancel_fn));
+        it = entries_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& fn : to_cancel) {
+    if (fn) fn();
+  }
+}
+
+void AgentCompletionRegistry::CancelAll() {
+  std::vector<std::function<void()>> to_cancel;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    to_cancel.reserve(entries_.size());
+    for (auto& e : entries_) {
+      if (e.cancel_fn) to_cancel.push_back(std::move(e.cancel_fn));
+    }
+    entries_.clear();
+  }
+  for (auto& fn : to_cancel) {
+    if (fn) fn();
+  }
+}
+
+size_t AgentCompletionRegistry::ActiveCount() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return entries_.size();
 }
 
 }  // namespace qi

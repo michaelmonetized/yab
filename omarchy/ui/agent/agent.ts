@@ -55,6 +55,17 @@ interface ChatMsg {
 
 const VALID_ACP_STATUSES = ["idle", "connecting", "ready", "auth_required", "error"] as const;
 const READ_PAGE_TIMEOUT_MS = 5000;
+const MAX_ACP_ID_LEN = 128;
+const MAX_PERMISSION_OPTIONS = 32;
+const MAX_RESOLVED_PERM_IDS = 256;
+
+function isValidAcpId(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  if (raw.length === 0 || raw.length > MAX_ACP_ID_LEN) return false;
+  if (/[\x00-\x1f\x7f\uFEFF\u200B-\u200D\s]/.test(raw)) return false;
+  if (raw.includes("/") || raw.includes("\\") || raw.includes("..")) return false;
+  return true;
+}
 
 function emptyAcpSnapshot(): AcpSnapshot {
   return {
@@ -154,20 +165,26 @@ function normalizeTool(raw: unknown): ToolItem | null {
 function normalizePermission(raw: unknown): PermissionItem | null {
   if (!raw || typeof raw !== "object") return null;
   const p = raw as Record<string, unknown>;
+  if (!isValidAcpId(p.requestId)) return null;
   const options: PermissionOption[] = [];
+  const seenOptionIds = new Set<string>();
   if (Array.isArray(p.options)) {
     for (const opt of p.options) {
+      if (options.length >= MAX_PERMISSION_OPTIONS) break;
       if (!opt || typeof opt !== "object") continue;
       const o = opt as Record<string, unknown>;
+      if (!isValidAcpId(o.optionId) || seenOptionIds.has(o.optionId)) continue;
+      seenOptionIds.add(o.optionId);
       options.push({
-        optionId: asText(o.optionId),
-        name: asText(o.name) || asText(o.optionId),
+        optionId: o.optionId,
+        name: asText(o.name) || o.optionId,
         kind: asText(o.kind),
       });
     }
   }
+  if (options.length === 0) return null;
   return {
-    requestId: asText(p.requestId),
+    requestId: p.requestId,
     title: asText(p.title) || "Permission requested",
     detail: asText(p.detail),
     options,
@@ -237,12 +254,34 @@ export function mountAgent(): () => void {
   let history: ChatMsg[] = [];
   let busy = false;
   let activeReqId = "";
+  let promptCancelled = false;
   let seq = 1;
   let promptGen = 0;
+  const resolvedPermissionIds = new Set<string>();
   let openPicker: null | "harness" | "model" | "effort" = null;
   let modelSearchQuery = "";
   let spinTimer: ReturnType<typeof setTimeout> | null = null;
   let searchFocusTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function markPermissionResolved(requestId: string) {
+    if (!isValidAcpId(requestId)) return;
+    if (resolvedPermissionIds.has(requestId)) return;
+    if (resolvedPermissionIds.size >= MAX_RESOLVED_PERM_IDS) {
+      const oldest = resolvedPermissionIds.values().next().value;
+      if (oldest !== undefined) resolvedPermissionIds.delete(oldest);
+    }
+    resolvedPermissionIds.add(requestId);
+  }
+
+  function clearPendingPermissions(reason: string) {
+    const label = reason || "Cancelled";
+    for (const m of history) {
+      if (m.permission && !m.permission.resolved) {
+        m.permission.resolved = label;
+        markPermissionResolved(m.permission.requestId);
+      }
+    }
+  }
 
   function installedHarnesses(): AcpHarnessInfo[] {
     return acp.harnesses.filter((h) => h.installed);
@@ -286,6 +325,8 @@ export function mountAgent(): () => void {
 
   function cancelInFlightSessionWork() {
     promptGen++;
+    clearPendingPermissions("Cancelled");
+    promptCancelled = false;
     if (busy) {
       if (activeReqId) {
         invoke("agent.acp.cancel").catch(() => {});
@@ -356,6 +397,7 @@ export function mountAgent(): () => void {
           closePopover();
           if (h.id !== acp.session.harness_id || acp.session.status !== "ready") {
             cancelInFlightSessionWork();
+            resolvedPermissionIds.clear();
             history = [];
             renderAcpControls();
             renderMessages();
@@ -724,7 +766,12 @@ export function mountAgent(): () => void {
             const b = el("button", "perm-btn" + (asText(opt.kind).includes("allow") ? " primary" : ""), opt.name);
             b.type = "button";
             b.onclick = () => {
-              p.resolved = opt.name;
+              if (disposed || p.resolved || resolvedPermissionIds.has(p.requestId)) return;
+              if (!isValidAcpId(p.requestId) || !p.options.some((o) => o.optionId === opt.optionId)) {
+                return;
+              }
+              p.resolved = opt.name || opt.optionId || "Resolved";
+              markPermissionResolved(p.requestId);
               invoke("agent.acp.respondPermission", {
                 requestId: p.requestId,
                 optionId: opt.optionId,
@@ -737,7 +784,10 @@ export function mountAgent(): () => void {
           const deny = el("button", "perm-btn", "Cancel");
           deny.type = "button";
           deny.onclick = () => {
+            if (disposed || p.resolved || resolvedPermissionIds.has(p.requestId)) return;
+            if (!isValidAcpId(p.requestId)) return;
             p.resolved = "Cancelled";
+            markPermissionResolved(p.requestId);
             invoke("agent.acp.respondPermission", {
               requestId: p.requestId,
               optionId: "",
@@ -803,6 +853,7 @@ export function mountAgent(): () => void {
     closePopover();
     busy = true;
     activeReqId = "";
+    promptCancelled = false;
     const gen = ++promptGen;
     promptEl!.value = "";
     // Show Stop button immediately while optional agent.readPage runs.
@@ -843,6 +894,8 @@ export function mountAgent(): () => void {
       await invoke("agent.acp.prompt", { reqId, text: q, pageContext: pageCtx });
     } catch (err) {
       if (disposed || gen !== promptGen || activeReqId !== reqId) return;
+      clearPendingPermissions("Failed");
+      promptCancelled = false;
       busy = false;
       activeReqId = "";
       const errMsg = err instanceof Error ? err.message : "ACP request failed";
@@ -884,10 +937,15 @@ export function mountAgent(): () => void {
   sendBtn.onclick = () => {
     if (busy) {
       if (activeReqId) {
+        promptCancelled = true;
+        clearPendingPermissions("Cancelled");
+        renderMessages();
         invoke("agent.acp.cancel").catch(() => {});
       } else {
         // Extraction (agent.readPage) still in flight before ACP prompt started.
         promptGen++;
+        promptCancelled = false;
+        clearPendingPermissions("Cancelled");
         busy = false;
         renderAcpControls();
       }
@@ -906,6 +964,7 @@ export function mountAgent(): () => void {
 
   newBtn.onclick = () => {
     cancelInFlightSessionWork();
+    resolvedPermissionIds.clear();
     history = [];
     invoke("agent.acp.newSession").catch(() => {});
     renderAcpControls();
@@ -942,7 +1001,9 @@ export function mountAgent(): () => void {
 
   function applyAcpSnapshot(snap: AcpSnapshot | null | undefined) {
     if (!snap || typeof snap !== "object" || disposed) return;
+    const prevStatus = acp.session.status;
     const prevHarnessId = acp.session.harness_id;
+    const prevSessionId = acp.session.session_id;
     acp = normalizeAcpSnapshot(snap);
     if (
       (openPicker === "model" || openPicker === "effort") &&
@@ -950,10 +1011,22 @@ export function mountAgent(): () => void {
     ) {
       closePopover(false);
     }
-    if (acp.session.status === "error" || acp.session.status === "auth_required") {
+    const harnessRotated = Boolean(prevHarnessId && acp.session.harness_id !== prevHarnessId);
+    const sessionRotated = Boolean(prevSessionId && acp.session.session_id !== prevSessionId);
+    const terminalOrReset =
+      acp.session.status === "error" ||
+      acp.session.status === "auth_required" ||
+      acp.session.status === "idle" ||
+      (prevStatus === "ready" && acp.session.status === "connecting");
+    if (terminalOrReset || harnessRotated || sessionRotated) {
       promptGen++;
       busy = false;
       activeReqId = "";
+      promptCancelled = false;
+      clearPendingPermissions("Closed");
+      if (harnessRotated || sessionRotated) {
+        resolvedPermissionIds.clear();
+      }
     }
     renderAcpControls();
     renderMessages();
@@ -1014,17 +1087,27 @@ export function mountAgent(): () => void {
       }
     }),
     onEvent<{ reqId?: string; permission?: PermissionItem }>("agent.permission", (ev) => {
-      if (disposed || !ev || typeof ev !== "object" || !activeReqId || ev.reqId !== activeReqId) return;
+      if (disposed || promptCancelled || !ev || typeof ev !== "object" || !activeReqId || ev.reqId !== activeReqId) {
+        return;
+      }
       const perm = normalizePermission(ev.permission);
       if (!perm) return;
+      if (resolvedPermissionIds.has(perm.requestId)) return;
       const last = history[history.length - 1];
       if (last && last.role === "assistant") {
+        if (last.permission && !last.permission.resolved) {
+          if (last.permission.requestId === perm.requestId) return;
+          last.permission.resolved = "Superseded";
+          markPermissionResolved(last.permission.requestId);
+        }
         last.permission = perm;
         renderMessages();
       }
     }),
     onEvent<{ reqId?: string; ok?: boolean; stopReason?: string; error?: string }>("agent.done", (ev) => {
       if (disposed || !ev || typeof ev !== "object" || !activeReqId || ev.reqId !== activeReqId) return;
+      clearPendingPermissions(ev.ok ? "Completed" : "Failed");
+      promptCancelled = false;
       busy = false;
       activeReqId = "";
       if (!ev.ok) {
@@ -1065,6 +1148,9 @@ export function mountAgent(): () => void {
   return () => {
     disposed = true;
     promptGen++;
+    promptCancelled = false;
+    clearPendingPermissions("Disposed");
+    resolvedPermissionIds.clear();
     if (spinTimer !== null) clearTimeout(spinTimer);
     if (searchFocusTimer !== null) clearTimeout(searchFocusTimer);
     promptEl.removeEventListener("keydown", onPromptKeyDown);

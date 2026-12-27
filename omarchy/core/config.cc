@@ -7,10 +7,21 @@
 #include "theme.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,7 +31,10 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <vector>
+
+extern char** environ;
 
 namespace fs = std::filesystem;
 
@@ -707,6 +721,10 @@ Config SanitizeConfig(Config cfg) {
   if (!cfg.agent_acp_custom_args.empty() && !IsValidAcpCustomArgs(cfg.agent_acp_custom_args)) {
     cfg.agent_acp_custom_args.clear();
   }
+  if (!cfg.agent_api_key_command.empty() &&
+      !IsValidAgentApiKeyCommand(cfg.agent_api_key_command)) {
+    cfg.agent_api_key_command.clear();
+  }
   return cfg;
 }
 
@@ -832,19 +850,213 @@ bool IsSafeSearchTemplateUrl(const std::string& raw) {
   return NormalizeSearchTemplateUrl(raw, nullptr);
 }
 
-bool NormalizeAgentEndpointUrl(const std::string& raw, std::string* out) {
+namespace {
+
+bool IsExactLoopbackIpv6(const struct in6_addr& a) {
+  for (int i = 0; i < 15; ++i) {
+    if (a.s6_addr[i] != 0) return false;
+  }
+  return a.s6_addr[15] == 1;
+}
+
+bool IsBlockedAgentIpv4(uint32_t ip) {
+  const uint32_t first = ip >> 24;
+  if (first == 0) return true;                             // 0.0.0.0/8 unspecified
+  if ((ip >> 16) == 0xA9FEu) return true;                  // 169.254.0.0/16 link-local / IMDS
+  if (ip == 0x646464C8u) return true;                      // 100.100.100.200 Alibaba IMDS
+  if (first >= 224) return true;                           // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+bool IsBlockedAgentIpv6(const struct in6_addr& addr6) {
+  const unsigned char* b = addr6.s6_addr;
+  auto bytes_zero = [&](int from, int to) {
+    for (int i = from; i < to; ++i) {
+      if (b[i] != 0) return false;
+    }
+    return true;
+  };
+
+  // Allow exact loopback ::1; block everything else in ::/96 (:: unspecified + deprecated IPv4-compatible).
+  if (IsExactLoopbackIpv6(addr6)) return false;
+  if (bytes_zero(0, 12)) return true;
+
+  // IPv4-mapped ::ffff:0:0/96
+  if (bytes_zero(0, 10) && b[10] == 0xff && b[11] == 0xff) return true;
+  // IPv4-translated ::ffff:0:0:0/96
+  if (bytes_zero(0, 8) && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0) return true;
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b) {
+    if (bytes_zero(4, 12)) return true;
+    if (b[4] == 0x00 && b[5] == 0x01) return true;
+  }
+  // Link-local fe80::/10 and deprecated site-local fec0::/10
+  if (b[0] == 0xfe && (b[1] & 0x80) == 0x80) return true;
+  // Multicast ff00::/8
+  if (b[0] == 0xff) return true;
+  // AWS IMDSv2 fd00:ec2::254 (checked on parsed 16-byte address, immune to textual variants)
+  static constexpr unsigned char kAwsImdsV6[16] = {
+      0xfd, 0x00, 0x0e, 0xc2, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x54,
+  };
+  if (std::memcmp(b, kAwsImdsV6, 16) == 0) return true;
+  return false;
+}
+
+bool HasDomainSuffixOrExact(const std::string& lower_host, const char* domain) {
+  size_t dlen = std::strlen(domain);
+  if (lower_host.size() == dlen) return lower_host == domain;
+  if (lower_host.size() > dlen &&
+      lower_host.compare(lower_host.size() - dlen, dlen, domain) == 0 &&
+      lower_host[lower_host.size() - dlen - 1] == '.') {
+    return true;
+  }
+  return false;
+}
+
+bool IsBlockedAgentDnsHost(const std::string& lower_host_no_dot) {
+  if (lower_host_no_dot == "metadata" || lower_host_no_dot == "instance-data") return true;
+  if (HasDomainSuffixOrExact(lower_host_no_dot, "metadata.google.internal")) return true;
+  if (HasDomainSuffixOrExact(lower_host_no_dot, "metadata.goog")) return true;
+  if (HasDomainSuffixOrExact(lower_host_no_dot, "metadata.azure.internal")) return true;
+  if (HasDomainSuffixOrExact(lower_host_no_dot, "instance-data.ec2.internal")) return true;
+  return false;
+}
+
+bool ParseAgentEndpointInternal(const std::string& raw,
+                                std::string* canonical_out,
+                                bool* is_loopback_out,
+                                std::string* scheme_out) {
+  if (is_loopback_out) *is_loopback_out = false;
+  if (scheme_out) scheme_out->clear();
   if (HasControlOrInvisibleUnicode(raw)) return false;
   std::string s = TrimAsciiSpaces(raw);
-  if (s.empty() || s.size() > kMaxConfigUrlBytes) return false;
+  if (s.size() < 8 || s.size() > kMaxConfigUrlBytes) return false;
+  if (HasAnyWhitespace(s) || s.find('\\') != std::string::npos) return false;
   if (s.find('?') != std::string::npos || s.find('#') != std::string::npos) return false;
-  std::string norm;
-  if (!NormalizeWebUrl(s, &norm, /*allow_userinfo=*/false)) return false;
-  if (out) *out = std::move(norm);
+
+  auto sep = s.find("://");
+  if (sep != 4 && sep != 5) return false;
+  std::string scheme = Lower(s.substr(0, sep));
+  if (scheme != "http" && scheme != "https") return false;
+
+  std::string rest = s.substr(sep + 3);
+  if (rest.empty()) return false;
+  size_t path_pos = rest.find('/');
+  std::string auth = (path_pos == std::string::npos) ? rest : rest.substr(0, path_pos);
+  std::string path = (path_pos == std::string::npos) ? "" : rest.substr(path_pos);
+  if (auth.empty() || auth.find('@') != std::string::npos) return false;
+  if (!path.empty() && HasDotOrDotDotComponent(path)) return false;
+
+  std::string canon_host;
+  std::string port_str;
+  bool strict_loopback = false;
+
+  if (auth.front() == '[') {
+    auto close = auth.find(']');
+    if (close == std::string::npos || close <= 1) return false;
+    std::string inner = auth.substr(1, close - 1);
+    std::string after = auth.substr(close + 1);
+    if (!after.empty()) {
+      if (after[0] != ':') return false;
+      port_str = after.substr(1);
+      if (!IsValidPort(port_str, /*allow_empty=*/false)) return false;
+    }
+    if (inner.find('%') != std::string::npos) return false;
+    struct in6_addr addr6 {};
+    if (::inet_pton(AF_INET6, inner.c_str(), &addr6) != 1) return false;
+    if (IsBlockedAgentIpv6(addr6)) return false;
+    strict_loopback = IsExactLoopbackIpv6(addr6);
+    char ntop_buf[INET6_ADDRSTRLEN] = {};
+    if (!::inet_ntop(AF_INET6, &addr6, ntop_buf, sizeof(ntop_buf))) return false;
+    canon_host = std::string("[") + ntop_buf + "]";
+  } else {
+    auto colon = auth.find(':');
+    std::string host_part = auth;
+    if (colon != std::string::npos) {
+      if (auth.find(':', colon + 1) != std::string::npos) return false;
+      port_str = auth.substr(colon + 1);
+      if (!IsValidPort(port_str, /*allow_empty=*/false)) return false;
+      host_part = auth.substr(0, colon);
+    }
+    if (host_part.empty()) return false;
+
+    std::string lo_host = Lower(std::move(host_part));
+    const bool had_trailing_dot = (!lo_host.empty() && lo_host.back() == '.');
+    std::string no_dot = had_trailing_dot ? lo_host.substr(0, lo_host.size() - 1) : lo_host;
+    if (no_dot.empty() || no_dot.front() == '.' || no_dot.back() == '.' ||
+        no_dot.find("..") != std::string::npos) {
+      return false;
+    }
+
+    uint32_t ip4 = 0;
+    if (ParseStrictIpv4(no_dot, &ip4)) {
+      // Reject trailing dot on IP literals (e.g. "127.0.0.1.").
+      if (had_trailing_dot) return false;
+      if (IsBlockedAgentIpv4(ip4)) return false;
+      strict_loopback = (ip4 == 0x7F000001u);  // strict 127.0.0.1
+      canon_host = std::move(no_dot);
+    } else {
+      // Reject non-canonical / hex / octal / shorthand IPv4 obfuscations (e.g. 0x7f000001, 127.1).
+      struct in_addr in4 {};
+      if (::inet_aton(no_dot.c_str(), &in4) != 0) return false;
+
+      std::vector<std::string> labels;
+      size_t pos = 0;
+      while (pos <= no_dot.size()) {
+        size_t dot = no_dot.find('.', pos);
+        std::string lab = no_dot.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+        if (!IsValidDomainLabel(lab)) return false;
+        labels.push_back(std::move(lab));
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+      }
+      if (labels.empty()) return false;
+      if (labels.size() == 1 && LooksNumericOrHexLabel(labels[0])) return false;
+      if (labels.size() > 1 && LooksNumericOrHexLabel(labels.back())) return false;
+      if (IsBlockedAgentDnsHost(no_dot)) return false;
+
+      strict_loopback = (no_dot == "localhost");
+      // Canonicalize trailing dot on localhost; preserve clean lowercase host otherwise.
+      canon_host = strict_loopback ? std::string("localhost") : std::move(lo_host);
+    }
+  }
+
+  // Require HTTPS for all non-loopback hosts; plaintext HTTP allowed ONLY for strict loopback.
+  if (scheme == "http" && !strict_loopback) return false;
+
+  // Strip default port (:443 for https, :80 for http) for exact GURL canonicalization parity.
+  std::string canon_port;
+  if (!port_str.empty()) {
+    unsigned int pnum = static_cast<unsigned int>(std::strtoul(port_str.c_str(), nullptr, 10));
+    bool is_default = (scheme == "https" && pnum == 443u) || (scheme == "http" && pnum == 80u);
+    if (!is_default) {
+      canon_port = ":" + std::to_string(pnum);
+    }
+  }
+
+  if (is_loopback_out) *is_loopback_out = strict_loopback;
+  if (scheme_out) *scheme_out = scheme;
+  if (canonical_out) {
+    *canonical_out = scheme + "://" + canon_host + canon_port + path;
+  }
   return true;
+}
+
+}  // namespace
+
+bool NormalizeAgentEndpointUrl(const std::string& raw, std::string* out) {
+  return ParseAgentEndpointInternal(raw, out, nullptr, nullptr);
 }
 
 bool IsSafeAgentEndpointUrl(const std::string& raw) {
   return NormalizeAgentEndpointUrl(raw, nullptr);
+}
+
+bool IsLoopbackAgentEndpointUrl(const std::string& raw) {
+  bool is_loopback = false;
+  if (!ParseAgentEndpointInternal(raw, nullptr, &is_loopback, nullptr)) return false;
+  return is_loopback;
 }
 
 std::string BuildAgentCompletionsUrl(const std::string& raw_endpoint) {
@@ -1452,7 +1664,12 @@ Config LoadConfig(const std::string& custom_path) {
         cfg.agent_api_key_env = std::move(env_name);
       }
     } else if (full == "agent.api_key_command") {
-      cfg.agent_api_key_command = Unquote(val);
+      std::string cmd = Unquote(val);
+      if (cmd.empty()) {
+        cfg.agent_api_key_command.clear();
+      } else if (IsValidAgentApiKeyCommand(cmd)) {
+        cfg.agent_api_key_command = std::move(cmd);
+      }
     } else if (full == "agent.max_page_chars") {
       cfg.agent_max_page_chars = ParseInt(val, cfg.agent_max_page_chars, 1000, 100000);
     }
@@ -1561,7 +1778,8 @@ bool SaveConfig(const Config& raw_cfg, const std::string& custom_path) {
             continue;
           }
           if (section == "agent" &&
-              (key == "acp_custom_command" || key == "acp_custom_args" || key == "endpoint")) {
+              (key == "acp_custom_command" || key == "acp_custom_args" || key == "endpoint" ||
+               key == "api_key_command")) {
             continue;
           }
         }
@@ -1693,49 +1911,769 @@ std::string NormalizeInputToUrl(const std::string& raw, const Config& cfg) {
   return make_search(s);
 }
 
-std::string ResolveAgentApiKey(const Config& cfg) {
-  std::vector<std::string> vars;
-  if (!cfg.agent_api_key_env.empty() && IsValidEnvVarName(cfg.agent_api_key_env)) {
-    vars.push_back(cfg.agent_api_key_env);
+void SecureZeroBytes(void* data, size_t len) {
+  if (!data || len == 0) return;
+  volatile unsigned char* p = static_cast<volatile unsigned char*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    p[i] = 0;
   }
-  vars.push_back("QI_AGENT_API_KEY");
-  vars.push_back("OMAWEB_AGENT_API_KEY");
-  vars.push_back("OPENAI_API_KEY");
-  vars.push_back("XAI_API_KEY");
-  for (const auto& name : vars) {
-    const char* v = std::getenv(name.c_str());
-    if (v && *v) {
-      std::string t = Trim(v);
-      if (!t.empty()) return t;
-    }
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
+void SecureZeroString(std::string* s) {
+  if (!s) return;
+  if (!s->empty()) {
+    SecureZeroBytes(s->data(), s->size());
   }
-  if (!cfg.agent_api_key_command.empty()) {
-    FILE* p = popen(cfg.agent_api_key_command.c_str(), "re");
-    if (p) {
-      static constexpr size_t kMaxApiKeyOutputBytes = 4096;
-      char buf[512];
-      std::string out;
-      while (out.size() < kMaxApiKeyOutputBytes && fgets(buf, sizeof(buf), p)) {
-        size_t len = std::strlen(buf);
-        size_t take = std::min(len, kMaxApiKeyOutputBytes - out.size());
-        out.append(buf, take);
+  s->clear();
+}
+
+namespace {
+
+bool IsSafeAbsoluteDirPathLocal(const std::string& path, bool allow_colon) {
+  if (path.empty() || path.size() > 4096 || path[0] != '/') return false;
+  if (HasControlOrInvisibleUnicode(path) || HasDotOrDotDotComponent(path)) return false;
+  if (!allow_colon && path.find(':') != std::string::npos) return false;
+  return true;
+}
+
+std::vector<std::string> SplitPathListLocal(const std::string& path_env) {
+  std::vector<std::string> dirs;
+  size_t pos = 0;
+  while (pos <= path_env.size()) {
+    size_t sep = path_env.find(':', pos);
+    std::string part = path_env.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+    if (!part.empty()) dirs.push_back(std::move(part));
+    if (sep == std::string::npos) break;
+    pos = sep + 1;
+  }
+  return dirs;
+}
+
+bool IsSafePathDirEntryLocal(const std::string& dir) {
+  if (!IsSafeAbsoluteDirPathLocal(dir, /*allow_colon=*/false)) return false;
+  struct stat st {};
+  if (::stat(dir.c_str(), &st) == 0) {
+    if (!S_ISDIR(st.st_mode) || (st.st_mode & S_IWOTH) != 0) return false;
+  }
+  return true;
+}
+
+bool IsExecutableFileLocal(const std::string& path) {
+  if (path.empty() || HasControlOrInvisibleUnicode(path)) return false;
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) return false;
+  if (!S_ISREG(st.st_mode)) return false;
+  if ((st.st_mode & S_IWOTH) != 0) return false;
+  if ((st.st_mode & (S_ISUID | S_ISGID)) != 0) return false;
+  return ::access(path.c_str(), X_OK) == 0;
+}
+
+bool IsUsableHomeDirLocal(const std::string& home, bool allow_colon) {
+  if (!IsSafeAbsoluteDirPathLocal(home, allow_colon)) return false;
+  if (home == "/tmp" || home == "/var/tmp" || home == "/") return false;
+  struct stat st {};
+  if (::stat(home.c_str(), &st) != 0) return false;
+  if (!S_ISDIR(st.st_mode)) return false;
+  if ((st.st_mode & S_IWOTH) != 0) return false;
+  return ::access(home.c_str(), X_OK) == 0;
+}
+
+std::string BuildDefaultKeyCmdPath() {
+  std::vector<std::string> dirs;
+  auto push_unique = [&](const std::string& d) {
+    if (!IsSafePathDirEntryLocal(d)) return;
+    if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
+  };
+  if (const char* pe = std::getenv("PATH"); pe && *pe) {
+    for (const auto& d : SplitPathListLocal(pe)) push_unique(d);
+  }
+  std::string home = HomeDir();
+  if (IsUsableHomeDirLocal(home, /*allow_colon=*/false)) {
+    push_unique(home + "/.local/bin");
+    push_unique(home + "/.cargo/bin");
+    push_unique(home + "/go/bin");
+  }
+  push_unique("/usr/local/bin");
+  push_unique("/usr/bin");
+  push_unique("/bin");
+
+  std::string out;
+  for (const auto& d : dirs) {
+    if (!out.empty()) out.push_back(':');
+    out += d;
+  }
+  if (out.empty()) out = "/usr/local/bin:/usr/bin:/bin";
+  return out;
+}
+
+int ComputeFallbackMaxFdLocal() {
+  int highest = -1;
+  if (DIR* d = ::opendir("/proc/self/fd")) {
+    int dir_fd = ::dirfd(d);
+    while (struct dirent* ent = ::readdir(d)) {
+      if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+      errno = 0;
+      char* end = nullptr;
+      long fd = std::strtol(ent->d_name, &end, 10);
+      if (errno == 0 && end && *end == '\0' && fd >= 0 && fd <= INT_MAX &&
+          static_cast<int>(fd) != dir_fd) {
+        highest = std::max(highest, static_cast<int>(fd));
       }
-      pclose(p);
-      out = Trim(out);
-      if (!out.empty() && !HasControlChars(out)) return out;
     }
+    ::closedir(d);
+    if (highest >= 0) {
+      return std::clamp<int>(highest + 64, 1024, 65536);
+    }
+  }
+  struct rlimit rl {};
+  if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+    uint64_t cur = static_cast<uint64_t>(rl.rlim_cur);
+    if (cur > 65536) cur = 65536;
+    if (cur < 1024) cur = 1024;
+    return static_cast<int>(cur);
+  }
+  return 4096;
+}
+
+bool RelocateFdAboveStdio(int* fd) {
+  if (!fd || *fd < 0) return false;
+  if (*fd > STDERR_FILENO) return true;
+  int relocated = ::fcntl(*fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+  if (relocated < 0) return false;
+  ::close(*fd);
+  *fd = relocated;
+  return true;
+}
+
+bool IsAmbientDefaultApiKeyEnv(const std::string& name) {
+  return name == "QI_AGENT_API_KEY" || name == "OMAWEB_AGENT_API_KEY" ||
+         name == "OPENAI_API_KEY" || name == "XAI_API_KEY";
+}
+
+bool NeedsShellForKeyCommand(const std::string& cmd) {
+  static constexpr const char* kShellChars = "|&;<>()$`~*?[]{}#='\"\\\t";
+  return cmd.find_first_of(kShellChars) != std::string::npos;
+}
+
+bool IsPosixShellBuiltin(const std::string& name) {
+  static constexpr const char* kBuiltins[] = {
+      ".",       ":",       "alias",  "bg",     "break",  "builtin", "cd",
+      "command", "continue","eval",   "exec",   "exit",   "export",  "fc",
+      "fg",      "getopts", "hash",   "jobs",   "kill",   "local",   "pwd",
+      "read",    "readonly","return", "set",    "shift",  "source",  "times",
+      "trap",    "type",    "typeset","ulimit", "umask",  "unalias", "unset",
+      "wait",
+  };
+  for (const char* b : kBuiltins) {
+    if (name == b) return true;
+  }
+  return false;
+}
+
+std::string ResolveExecutableInPathLocal(const std::string& bin_name,
+                                         const std::string& clean_path) {
+  if (bin_name.empty() || bin_name.find('/') != std::string::npos ||
+      bin_name == "." || bin_name == "..") {
+    return "";
+  }
+  for (const auto& dir : SplitPathListLocal(clean_path)) {
+    if (!IsSafePathDirEntryLocal(dir)) continue;
+    std::string cand = dir + "/" + bin_name;
+    if (IsExecutableFileLocal(cand)) return cand;
+  }
+  return "";
+}
+
+void KillAndReapProcessGroup(pid_t pid) {
+  if (pid <= 0) return;
+  auto poll_reap = [&](int iters, int sleep_ms) -> bool {
+    for (int i = 0; i < iters; ++i) {
+      int st = 0;
+      pid_t r = -1;
+      do {
+        r = ::waitpid(pid, &st, WNOHANG);
+      } while (r < 0 && errno == EINTR);
+      if (r == pid || (r < 0 && errno == ECHILD)) return true;
+      if (r < 0) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+    }
+    return false;
+  };
+
+  ::kill(-pid, SIGTERM);
+  ::kill(pid, SIGTERM);
+  if (poll_reap(10, 15)) return;
+
+  ::kill(-pid, SIGKILL);
+  ::kill(pid, SIGKILL);
+  int st = 0;
+  pid_t r = -1;
+  do {
+    r = ::waitpid(pid, &st, 0);
+  } while (r < 0 && errno == EINTR);
+}
+
+struct ScopedZeroBuf {
+  void* ptr = nullptr;
+  size_t len = 0;
+  ~ScopedZeroBuf() { SecureZeroBytes(ptr, len); }
+};
+
+struct ScopedFdClose {
+  int fd = -1;
+  ~ScopedFdClose() {
+    if (fd >= 0) ::close(fd);
+  }
+  void Close() {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+};
+
+}  // namespace
+
+std::vector<std::string> BuildSanitizedChildEnv(char* const* parent_env,
+                                                const std::string& child_path) {
+  std::vector<std::string> out;
+  auto should_strip = [](const std::string& entry) -> bool {
+    size_t eq = entry.find('=');
+    if (eq == std::string::npos || eq == 0) return true;
+    std::string key = entry.substr(0, eq);
+    if (HasControlOrInvisibleUnicode(key)) return true;
+    for (unsigned char c : key) {
+      if (IsAsciiSpace(c)) return true;
+    }
+
+    static constexpr const char* kStripPrefixes[] = {
+        "LD_",
+        "DYLD_",
+        "QI_KEYRING_",
+        "BASH_FUNC_",
+        "LUA_INIT",
+        "CORECLR_PROFILER",
+        "COR_PROFILER",
+    };
+    for (const char* pfx : kStripPrefixes) {
+      if (key.rfind(pfx, 0) == 0) return true;
+    }
+
+    // POD table (safe under -fno-threadsafe-statics) stripping dynamic-linker, glibc,
+    // shell-startup, OpenSSL-module, and runtime injection vars while preserving user API keys,
+    // OAuth/keyring/desktop/GPG/1Password/secret-tool vars, proxy vars, and NODE_EXTRA_CA_CERTS.
+    static constexpr const char* kExactKeys[] = {
+        "ELECTRON_RUN_AS_NODE",
+        "APPDIR",
+        "APPIMAGE",
+        "OWD",
+        "PATH",
+        "GCONV_PATH",
+        "GETCONF_DIR",
+        "GLIBC_TUNABLES",
+        "HOSTALIASES",
+        "LOCALDOMAIN",
+        "LOCPATH",
+        "MALLOC_TRACE",
+        "NIS_PATH",
+        "NLSPATH",
+        "RESOLV_HOST_CONF",
+        "RES_OPTIONS",
+        "IFS",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "GLOBIGNORE",
+        "EXECIGNORE",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "BASH_XTRACEFD",
+        "PS4",
+        "BASH_LOADABLES_PATH",
+        "ZDOTDIR",
+        "FPATH",
+        "NODE_OPTIONS",
+        "NODE_REPL_EXTERNAL_MODULE",
+        "NODE_PATH",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONINSPECT",
+        "PYTHONUSERBASE",
+        "PYTHONBREAKPOINT",
+        "RUBYOPT",
+        "RUBYLIB",
+        "PERL5OPT",
+        "PERL5LIB",
+        "PERLLIB",
+        "PERL5DB",
+        "PERL5DB_CMD",
+        "PERLOPT",
+        "LUA_PATH",
+        "LUA_CPATH",
+        "AWKLIBPATH",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "BUN_OPTIONS",
+        "OPENSSL_CONF",
+        "OPENSSL_CONF_INCLUDE",
+        "OPENSSL_ENGINES",
+        "OPENSSL_MODULES",
+        "P11_KIT_MODULE_PATH",
+        "PKCS11_MODULE_PATH",
+        "DOTNET_STARTUP_HOOKS",
+    };
+    for (const char* blocked : kExactKeys) {
+      if (key == blocked) return true;
+    }
+
+    std::string lo = Lower(key);
+    if (lo == "npm_config_script_shell" || lo == "npm_config_userconfig" ||
+        lo == "npm_config_globalconfig" || lo == "npm_config_onload_script") {
+      return true;
+    }
+    return false;
+  };
+
+  if (parent_env) {
+    for (size_t i = 0; parent_env[i] != nullptr; ++i) {
+      std::string entry(parent_env[i]);
+      if (!should_strip(entry)) out.push_back(std::move(entry));
+    }
+  }
+  std::string clean_path;
+  for (const auto& d : SplitPathListLocal(child_path)) {
+    if (!IsSafePathDirEntryLocal(d)) continue;
+    if (!clean_path.empty()) clean_path.push_back(':');
+    clean_path += d;
+  }
+  if (clean_path.empty()) clean_path = "/usr/local/bin:/usr/bin:/bin";
+  out.push_back("PATH=" + clean_path);
+  return out;
+}
+
+bool IsValidAgentApiKeyCommand(const std::string& raw) {
+  if (raw.empty()) return true;
+  if (raw.size() > kMaxAgentApiKeyCommandBytes) return false;
+  if (HasControlOrInvisibleUnicode(raw)) return false;
+  std::string trimmed = TrimAsciiSpaces(raw);
+  return !trimmed.empty();
+}
+
+bool NormalizeAndValidateAgentApiKey(const std::string& raw, std::string* out) {
+  if (out) SecureZeroString(out);
+  if (raw.empty() || raw.size() > kMaxAgentApiKeyBytes + 64) return false;
+  if (raw.find('\0') != std::string::npos) return false;
+
+  // Strip optional trailing CR/LF first (single trailing line ending from command stdout),
+  // then leading/trailing spaces/tabs. Leading CR/LF or internal newlines remain and fail closed.
+  size_t b = 0;
+  size_t e = raw.size();
+  if (e > b && raw[e - 1] == '\n') --e;
+  if (e > b && raw[e - 1] == '\r') --e;
+  while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+
+  const size_t len = e - b;
+  if (len == 0 || len > kMaxAgentApiKeyBytes) return false;
+  for (size_t i = b; i < e; ++i) {
+    unsigned char c = static_cast<unsigned char>(raw[i]);
+    // Strictly printable non-whitespace ASCII (RFC 6750 / HTTP Authorization header-safe).
+    if (c < 0x21 || c > 0x7E) return false;
+  }
+  if (out) out->assign(raw.data() + b, len);
+  return true;
+}
+
+AgentEnvKeyLookup ResolveAgentApiKeyFromEnv(const Config& cfg,
+                                            bool plaintext_loopback,
+                                            std::string* key_out) {
+  if (key_out) SecureZeroString(key_out);
+
+  auto check_var = [&](const std::string& name, bool fail_closed_on_invalid) -> AgentEnvKeyLookup {
+    const char* v = std::getenv(name.c_str());
+    if (!v || !*v) return AgentEnvKeyLookup::NotSet;
+    size_t vlen = std::strlen(v);
+    if (vlen > kMaxAgentApiKeyBytes + 64) {
+      return fail_closed_on_invalid ? AgentEnvKeyLookup::Invalid : AgentEnvKeyLookup::NotSet;
+    }
+    SecretString raw_copy(std::string(v, vlen));
+    std::string clean;
+    if (NormalizeAndValidateAgentApiKey(raw_copy.value, &clean)) {
+      if (key_out) {
+        *key_out = std::move(clean);
+      } else {
+        SecureZeroString(&clean);
+      }
+      return AgentEnvKeyLookup::Found;
+    }
+    return fail_closed_on_invalid ? AgentEnvKeyLookup::Invalid : AgentEnvKeyLookup::NotSet;
+  };
+
+  if (plaintext_loopback) {
+    // Never leak ambient cloud/default API keys over plaintext http:// loopback.
+    // Honor only an explicitly configured non-default custom env var name.
+    if (!cfg.agent_api_key_env.empty() && IsValidEnvVarName(cfg.agent_api_key_env) &&
+        !IsAmbientDefaultApiKeyEnv(cfg.agent_api_key_env)) {
+      return check_var(cfg.agent_api_key_env, /*fail_closed_on_invalid=*/true);
+    }
+    return AgentEnvKeyLookup::NotSet;
+  }
+
+  if (!cfg.agent_api_key_env.empty() && IsValidEnvVarName(cfg.agent_api_key_env)) {
+    AgentEnvKeyLookup r = check_var(cfg.agent_api_key_env, /*fail_closed_on_invalid=*/true);
+    if (r != AgentEnvKeyLookup::NotSet) return r;
+  }
+
+  static constexpr const char* kFallbacks[] = {
+      "QI_AGENT_API_KEY",
+      "OMAWEB_AGENT_API_KEY",
+      "OPENAI_API_KEY",
+      "XAI_API_KEY",
+  };
+  for (const char* name : kFallbacks) {
+    if (cfg.agent_api_key_env == name) continue;
+    AgentEnvKeyLookup r = check_var(name, /*fail_closed_on_invalid=*/false);
+    if (r == AgentEnvKeyLookup::Found) return r;
+  }
+  return AgentEnvKeyLookup::NotSet;
+}
+
+std::string ResolveAgentApiKeyCommand(const std::string& command,
+                                      int timeout_ms,
+                                      const std::atomic<bool>* cancel_flag) {
+  if (command.empty() || !IsValidAgentApiKeyCommand(command)) return "";
+  if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) return "";
+
+  const int clamped_timeout_ms = std::clamp(timeout_ms, 50, 30000);
+  const std::string clean_path = BuildDefaultKeyCmdPath();
+
+  // Decide direct execve vs hardened `/bin/sh -c -- <cmd>` BEFORE fork().
+  std::string exec_path;
+  std::vector<std::string> argv_storage;
+  bool use_shell = NeedsShellForKeyCommand(command);
+  if (!use_shell) {
+    std::vector<std::string> tokens;
+    if (!ParseAcpCustomArgs(command, &tokens, nullptr) || tokens.empty()) {
+      use_shell = true;
+    } else if (IsPosixShellBuiltin(tokens[0])) {
+      use_shell = true;
+    } else {
+      const std::string& bin = tokens[0];
+      if (bin.find('/') != std::string::npos) {
+        // Reject relative paths with '/' (CWD hijacking) and dot segments.
+        if (bin.front() != '/' || HasDotOrDotDotComponent(bin) || !IsExecutableFileLocal(bin)) {
+          return "";
+        }
+        exec_path = bin;
+      } else {
+        exec_path = ResolveExecutableInPathLocal(bin, clean_path);
+        if (exec_path.empty()) return "";
+      }
+      argv_storage = std::move(tokens);
+    }
+  }
+
+  if (use_shell) {
+    if (!IsExecutableFileLocal("/bin/sh")) return "";
+    exec_path = "/bin/sh";
+    argv_storage.clear();
+    argv_storage.push_back("/bin/sh");
+    argv_storage.push_back("-c");
+    argv_storage.push_back("--");
+    argv_storage.push_back(command);
+  }
+
+  int raw_pipe[2] = {-1, -1};
+  if (::pipe2(raw_pipe, O_CLOEXEC) != 0) return "";
+  ScopedFdClose out_read{raw_pipe[0]};
+  ScopedFdClose out_write{raw_pipe[1]};
+
+  ScopedFdClose devnull{::open("/dev/null", O_RDWR | O_CLOEXEC)};
+  if (devnull.fd < 0) return "";
+
+  // Relocate all child-bound FDs strictly above STDERR_FILENO BEFORE fork() to eliminate
+  // the POSIX dup2(fd, fd) O_CLOEXEC no-op trap when stdio FDs are closed in a GUI session.
+  if (!RelocateFdAboveStdio(&out_read.fd) || !RelocateFdAboveStdio(&out_write.fd) ||
+      !RelocateFdAboveStdio(&devnull.fd)) {
+    return "";
+  }
+
+  // Apply O_NONBLOCK ONLY to the parent read end.
+  int fl = ::fcntl(out_read.fd, F_GETFL, 0);
+  if (fl < 0 || ::fcntl(out_read.fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+    return "";
+  }
+
+  // Build argv, sanitized envp, work_dir, and fallback_max_fd BEFORE fork() (async-signal-safe).
+  std::vector<char*> argv_ptrs;
+  argv_ptrs.reserve(argv_storage.size() + 1);
+  for (auto& a : argv_storage) argv_ptrs.push_back(a.data());
+  argv_ptrs.push_back(nullptr);
+
+  std::vector<std::string> env_storage = BuildSanitizedChildEnv(environ, clean_path);
+  std::vector<char*> envp_ptrs;
+  envp_ptrs.reserve(env_storage.size() + 1);
+  for (auto& e : env_storage) envp_ptrs.push_back(e.data());
+  envp_ptrs.push_back(nullptr);
+
+  std::string work_dir = HomeDir();
+  if (!IsUsableHomeDirLocal(work_dir, /*allow_colon=*/true)) {
+    work_dir = "/";
+  }
+
+  const char* exec_cstr = exec_path.c_str();
+  const char* cwd_cstr = work_dir.c_str();
+  char* const* argv_cptr = argv_ptrs.data();
+  char* const* envp_cptr = envp_ptrs.data();
+  const int child_out_fd = out_write.fd;
+  const int child_null_fd = devnull.fd;
+  const int fallback_max_fd = ComputeFallbackMaxFdLocal();
+
+  pid_t pid = ::fork();
+  if (pid < 0) return "";
+
+  if (pid == 0) {
+    ::setpgid(0, 0);
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    ::sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
+    ::signal(SIGPIPE, SIG_DFL);
+    ::signal(SIGTERM, SIG_DFL);
+    ::signal(SIGINT, SIG_DFL);
+    ::signal(SIGHUP, SIG_DFL);
+    ::signal(SIGQUIT, SIG_DFL);
+    ::signal(SIGCHLD, SIG_DFL);
+
+    auto safe_dup2 = [](int oldfd, int newfd) -> bool {
+      int rc = -1;
+      do {
+        rc = ::dup2(oldfd, newfd);
+      } while (rc < 0 && errno == EINTR);
+      return rc >= 0;
+    };
+    if (!safe_dup2(child_out_fd, STDOUT_FILENO) || !safe_dup2(child_null_fd, STDIN_FILENO) ||
+        !safe_dup2(child_null_fd, STDERR_FILENO)) {
+      ::_exit(126);
+    }
+
+    bool closed_all = false;
+#ifdef SYS_close_range
+    if (::syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
+      closed_all = true;
+    }
+#endif
+    if (!closed_all) {
+      for (int fd = 3; fd < fallback_max_fd; ++fd) {
+        ::close(fd);
+      }
+    }
+
+    if (::chdir(cwd_cstr) != 0 && ::chdir("/") != 0) {
+      ::_exit(126);
+    }
+    ::execve(exec_cstr, argv_cptr, envp_cptr);
+    ::_exit(127);
+  }
+
+  // Parent: close child ends immediately and close setpgid race.
+  out_write.Close();
+  devnull.Close();
+  (void)::setpgid(pid, pid);
+
+  // Read directly into a fixed RAII-zeroed stack buffer (avoids std::string reallocation copies).
+  static constexpr size_t kMaxRawKeyRead = kMaxAgentApiKeyBytes + 64;
+  char raw_buf[kMaxRawKeyRead + 1] = {};
+  ScopedZeroBuf zero_raw{raw_buf, sizeof(raw_buf)};
+  size_t raw_len = 0;
+
+  bool overflow = false;
+  bool saw_nul = false;
+  bool timed_out = false;
+  bool cancelled = false;
+  bool io_error = false;
+  bool eof = false;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped_timeout_ms);
+
+  auto remaining_ms = [&]() -> int {
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    return static_cast<int>(std::clamp<int64_t>(ms, 1, 30000));
+  };
+
+  while (!eof && !overflow && !saw_nul && !timed_out && !cancelled && !io_error) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      cancelled = true;
+      break;
+    }
+    int rem = remaining_ms();
+    if (rem <= 0) {
+      timed_out = true;
+      break;
+    }
+    int slice = cancel_flag ? std::min(rem, 50) : rem;
+    struct pollfd pfd {};
+    pfd.fd = out_read.fd;
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, slice);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      io_error = true;
+      break;
+    }
+    if (pr == 0) {
+      if (remaining_ms() <= 0) timed_out = true;
+      continue;
+    }
+    if (pfd.revents & (POLLIN | POLLHUP)) {
+      for (;;) {
+        size_t space = sizeof(raw_buf) - raw_len;
+        if (space == 0) {
+          overflow = true;
+          break;
+        }
+        ssize_t n = ::read(out_read.fd, raw_buf + raw_len, space);
+        if (n > 0) {
+          if (std::memchr(raw_buf + raw_len, '\0', static_cast<size_t>(n)) != nullptr) {
+            saw_nul = true;
+            break;
+          }
+          raw_len += static_cast<size_t>(n);
+          if (raw_len > kMaxRawKeyRead) {
+            overflow = true;
+            break;
+          }
+          continue;
+        }
+        if (n == 0) {
+          eof = true;
+          break;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        io_error = true;
+        break;
+      }
+    } else if (pfd.revents & (POLLERR | POLLNVAL)) {
+      io_error = true;
+    }
+  }
+
+  out_read.Close();
+
+  if (overflow || saw_nul || timed_out || cancelled || io_error) {
+    KillAndReapProcessGroup(pid);
+    return "";
+  }
+
+  // Bounded post-EOF wait so a child that closes stdout early then hangs cannot block forever.
+  int status = 0;
+  bool reaped = false;
+  while (true) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      cancelled = true;
+      break;
+    }
+    pid_t wr = -1;
+    do {
+      wr = ::waitpid(pid, &status, WNOHANG);
+    } while (wr < 0 && errno == EINTR);
+    if (wr == pid) {
+      reaped = true;
+      break;
+    }
+    if (wr < 0) {
+      if (errno == ECHILD) return "";
+      break;
+    }
+    if (remaining_ms() <= 0) {
+      timed_out = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  if (!reaped || timed_out || cancelled) {
+    KillAndReapProcessGroup(pid);
+    return "";
+  }
+
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return "";
+  }
+
+  // Validate trimmed output in place on raw_buf, copying once only on success.
+  size_t b = 0;
+  size_t e = raw_len;
+  if (e > b && raw_buf[e - 1] == '\n') --e;
+  if (e > b && raw_buf[e - 1] == '\r') --e;
+  while (b < e && (raw_buf[b] == ' ' || raw_buf[b] == '\t')) ++b;
+  while (e > b && (raw_buf[e - 1] == ' ' || raw_buf[e - 1] == '\t')) --e;
+  const size_t key_len = e - b;
+  if (key_len == 0 || key_len > kMaxAgentApiKeyBytes) return "";
+  for (size_t i = b; i < e; ++i) {
+    unsigned char c = static_cast<unsigned char>(raw_buf[i]);
+    if (c < 0x21 || c > 0x7E) return "";
+  }
+  return std::string(raw_buf + b, key_len);
+}
+
+std::string ResolveAgentApiKey(const Config& cfg,
+                               int timeout_ms,
+                               const std::atomic<bool>* cancel_flag) {
+  std::string key;
+  AgentEnvKeyLookup env_res =
+      ResolveAgentApiKeyFromEnv(cfg, /*plaintext_loopback=*/false, &key);
+  if (env_res == AgentEnvKeyLookup::Found) return key;
+  if (env_res == AgentEnvKeyLookup::Invalid) return "";
+  if (!cfg.agent_api_key_command.empty()) {
+    return ResolveAgentApiKeyCommand(cfg.agent_api_key_command, timeout_ms, cancel_flag);
+  }
+  return "";
+}
+
+std::string ResolveAgentApiKeyForEndpoint(const Config& cfg,
+                                          const std::string& endpoint_url,
+                                          int timeout_ms,
+                                          const std::atomic<bool>* cancel_flag) {
+  std::string norm;
+  bool is_loopback = false;
+  std::string scheme;
+  if (!ParseAgentEndpointInternal(endpoint_url, &norm, &is_loopback, &scheme)) {
+    return "";
+  }
+  const bool plaintext_loopback = (scheme == "http" && is_loopback);
+  std::string key;
+  AgentEnvKeyLookup env_res = ResolveAgentApiKeyFromEnv(cfg, plaintext_loopback, &key);
+  if (env_res == AgentEnvKeyLookup::Found) return key;
+  if (env_res == AgentEnvKeyLookup::Invalid) return "";
+  if (!cfg.agent_api_key_command.empty()) {
+    return ResolveAgentApiKeyCommand(cfg.agent_api_key_command, timeout_ms, cancel_flag);
   }
   return "";
 }
 
 bool HasAgentApiKey(const Config& cfg) {
   std::string ep;
-  if (!NormalizeAgentEndpointUrl(cfg.agent_endpoint, &ep)) return false;
-  std::string host = Blocker::ExtractHost(ep);
-  if (host == "localhost" || host == "127.0.0.1" || host == "[::1]") {
+  bool is_loopback = false;
+  if (!ParseAgentEndpointInternal(cfg.agent_endpoint, &ep, &is_loopback, nullptr)) {
+    return false;
+  }
+  if (is_loopback) {
     return true;  // local Ollama / llama.cpp needs no key
   }
-  return !ResolveAgentApiKey(cfg).empty();
+  AgentEnvKeyLookup env_res =
+      ResolveAgentApiKeyFromEnv(cfg, /*plaintext_loopback=*/false, nullptr);
+  if (env_res == AgentEnvKeyLookup::Found) return true;
+  if (env_res == AgentEnvKeyLookup::Invalid) return false;
+  return !cfg.agent_api_key_command.empty() &&
+         IsValidAgentApiKeyCommand(cfg.agent_api_key_command);
 }
 
 }  // namespace qi

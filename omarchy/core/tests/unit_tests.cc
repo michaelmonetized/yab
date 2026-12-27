@@ -3876,6 +3876,721 @@ while True:
       }
     }
   }
+
+  // 22. Non-ACP agent.send / StartAgentCompletion & ResolveAgentApiKey hardening
+  {
+    struct ScopedEnvVar {
+      std::string name;
+      bool had = false;
+      std::string prev;
+      ScopedEnvVar(std::string n, const char* val) : name(std::move(n)) {
+        if (const char* cur = std::getenv(name.c_str())) {
+          had = true;
+          prev = cur;
+        }
+        if (val) {
+          ::setenv(name.c_str(), val, 1);
+        } else {
+          ::unsetenv(name.c_str());
+        }
+      }
+      ~ScopedEnvVar() {
+        if (had) {
+          ::setenv(name.c_str(), prev.c_str(), 1);
+        } else {
+          ::unsetenv(name.c_str());
+        }
+      }
+    };
+    struct ScopedFd {
+      int fd = -1;
+      explicit ScopedFd(int f) : fd(f) {}
+      ~ScopedFd() {
+        if (fd >= 0) ::close(fd);
+      }
+    };
+
+    // Dynamically assemble test tokens so zero literal provider keys exist in source/history.
+    auto make_tok = [](const char* p1, const char* p2, const char* body) {
+      return std::string(p1) + std::string(p2) + std::string(body);
+    };
+    const std::string dyn_key_a = make_tok("tok", "_demo_", "alpha0123456789");
+    const std::string dyn_key_b = make_tok("tok", "_demo_", "beta9876543210");
+    const std::string dyn_sk_like = make_tok("s", "k-", "unitTestRedaction012345");
+    const std::string dyn_gsk_like = make_tok("g", "sk_", "unitTestRedaction678901");
+    const std::string dyn_xai_like = make_tok("x", "ai-", "unitTestRedaction234567");
+
+    // 22a. Agent endpoint SSRF, scheme, IPv6/canonicalization & Link Preview parity
+    {
+      std::string norm;
+      // Valid real-world providers & self-hosted HTTPS endpoints
+      for (const char* good_https : {
+               "https://api.openai.com/v1",
+               "https://api.anthropic.com/v1",
+               "https://openrouter.ai/api/v1",
+               "https://api.x.ai/v1",
+               "https://192.168.1.50:8443/v1",
+               "https://100.64.0.2:8443/v1",
+               "https://ollama.local/v1",
+               "https://gpu-box:8443/v1",
+               "https://127.0.0.1:8443/v1",
+               "https://[::1]:8443/v1",
+           }) {
+        CHECK(qi::NormalizeAgentEndpointUrl(good_https, &norm));
+        CHECK(!qi::BuildAgentCompletionsUrl(good_https).empty());
+      }
+
+      // Canonicalization parity with Chromium GURL (lowercase host, strip default port, IPv6 ntop)
+      CHECK(qi::NormalizeAgentEndpointUrl("https://API.OpenAI.COM:443/v1", &norm) &&
+            norm == "https://api.openai.com/v1");
+      CHECK(qi::NormalizeAgentEndpointUrl("http://LOCALHOST:80/v1/", &norm) &&
+            norm == "http://localhost/v1/");
+      CHECK(qi::BuildAgentCompletionsUrl("http://LOCALHOST:80/v1/") ==
+            "http://localhost/v1/chat/completions");
+      CHECK(qi::NormalizeAgentEndpointUrl("http://[0:0:0:0:0:0:0:1]:11434/v1", &norm) &&
+            norm == "http://[::1]:11434/v1");
+      CHECK(qi::IsLoopbackAgentEndpointUrl("http://[0:0:0:0:0:0:0:1]:11434/v1"));
+      CHECK(qi::IsLoopbackAgentEndpointUrl("http://localhost:11434/v1"));
+      CHECK(qi::IsLoopbackAgentEndpointUrl("http://127.0.0.1:8080/v1"));
+      CHECK(qi::IsLoopbackAgentEndpointUrl("https://[::1]:8443/v1"));
+      CHECK(qi::NormalizeAgentEndpointUrl("http://localhost.:11434/v1", &norm) &&
+            norm == "http://localhost:11434/v1");
+      CHECK(!qi::IsLoopbackAgentEndpointUrl("https://api.openai.com/v1"));
+
+      // Rejected endpoints: non-loopback cleartext HTTP, IMDS, unspecified, multicast, IPv6 bypasses, parser diffs
+      for (const char* bad_ep : {
+               "http://api.openai.com/v1",
+               "http://example.com/v1",
+               "http://192.168.1.10:11434/v1",
+               "http://10.0.0.5:8080/v1",
+               "http://127.0.0.2:8080/v1",
+               "http://foo.localhost:8080/v1",
+               "http://0.0.0.0:11434/v1",
+               "https://0.0.0.0/v1",
+               "http://[::]:11434/v1",
+               "https://[::]/v1",
+               "http://[::ffff:127.0.0.1]:11434/v1",
+               "https://[::ffff:169.254.169.254]/v1",
+               "http://169.254.169.254/latest/meta-data",
+               "https://169.254.169.254/v1",
+               "https://100.100.100.200/v1",
+               "https://[fe80::1]/v1",
+               "https://[fec0::1]/v1",
+               "https://[fd00:ec2::254]/v1",
+               "https://[fd00:0ec2:0:0:0:0:0:254]/v1",
+               "https://metadata/v1",
+               "https://metadata.google.internal/v1",
+               "https://sub.metadata.google.internal/v1",
+               "https://metadata.goog/v1",
+               "https://sub.metadata.goog/v1",
+               "https://metadata.azure.internal/v1",
+               "https://instance-data/v1",
+               "https://instance-data.ec2.internal/v1",
+               "https://224.0.0.1/v1",
+               "https://255.255.255.255/v1",
+               "https://[ff02::1]/v1",
+               "https://[64:ff9b::169.254.169.254]/v1",
+               "https://api.openai.com:/v1",
+               "http://127.0.0.1.:8080/v1",
+               "https://api.openai.com/v1/../admin",
+               "https://api.openai.com/./v1",
+               "https://api.openai.com/v1\r\nX-Evil: 1",
+               "https://user:pass@api.openai.com/v1",
+           }) {
+        CHECK(!qi::NormalizeAgentEndpointUrl(bad_ep, &norm));
+        CHECK(!qi::IsLoopbackAgentEndpointUrl(bad_ep));
+        CHECK(qi::BuildAgentCompletionsUrl(bad_ep).empty());
+      }
+
+      // Link preview SSRF parity additions
+      CHECK(!qi::IsSafeLinkPreviewUrl("http://metadata.goog/"));
+      CHECK(!qi::IsSafeLinkPreviewUrl("https://sub.metadata.goog/computeMetadata"));
+      CHECK(!qi::IsSafeLinkPreviewUrl("http://localhost.localdomain/"));
+      CHECK(!qi::IsSafeLinkPreviewUrl("https://router.home.arpa/"));
+    }
+
+    // 22b. API key validation, env-var precedence, plaintext-loopback suppression & in-process HasAgentApiKey
+    {
+      std::string clean;
+      CHECK(qi::NormalizeAndValidateAgentApiKey(dyn_key_a, &clean) && clean == dyn_key_a);
+      CHECK(qi::NormalizeAndValidateAgentApiKey(dyn_key_a + "\n", &clean) && clean == dyn_key_a);
+      CHECK(qi::NormalizeAndValidateAgentApiKey(dyn_key_a + "\r\n", &clean) && clean == dyn_key_a);
+      CHECK(qi::NormalizeAndValidateAgentApiKey(" \t" + dyn_key_a + " \r\n", &clean) &&
+            clean == dyn_key_a);
+      CHECK(qi::NormalizeAndValidateAgentApiKey(std::string(qi::kMaxAgentApiKeyBytes, 'K') + "\r\n",
+                                                &clean) &&
+            clean.size() == qi::kMaxAgentApiKeyBytes);
+
+      CHECK(!qi::NormalizeAndValidateAgentApiKey("", &clean));
+      CHECK(!qi::NormalizeAndValidateAgentApiKey("   \t\r\n", &clean));
+      CHECK(!qi::NormalizeAndValidateAgentApiKey("\r\n" + dyn_key_a, &clean));
+      CHECK(!qi::NormalizeAndValidateAgentApiKey(dyn_key_a + "\n   ", &clean));
+      CHECK(!qi::NormalizeAndValidateAgentApiKey(dyn_key_a + "\nsecond-line", &clean));
+      CHECK(!qi::NormalizeAndValidateAgentApiKey(dyn_key_a + " extra", &clean));
+      CHECK(!qi::NormalizeAndValidateAgentApiKey(dyn_key_a + "\x7f", &clean));
+      CHECK(!qi::NormalizeAndValidateAgentApiKey("\xEF\xBB\xBF" + dyn_key_a, &clean));
+      CHECK(!qi::NormalizeAndValidateAgentApiKey(std::string(qi::kMaxAgentApiKeyBytes + 1, 'K'),
+                                                 &clean));
+      {
+        std::string with_nul = dyn_key_a;
+        with_nul.push_back('\0');
+        with_nul += "tail";
+        CHECK(!qi::NormalizeAndValidateAgentApiKey(with_nul, &clean));
+      }
+
+      // Env resolution & plaintext loopback ambient-key suppression
+      {
+        ScopedEnvVar e_openai("OPENAI_API_KEY", dyn_key_a.c_str());
+        ScopedEnvVar e_qi("QI_AGENT_API_KEY", dyn_key_b.c_str());
+        ScopedEnvVar e_custom("QI_TEST_CUSTOM_LOCAL_KEY", dyn_key_a.c_str());
+
+        qi::Config cfg;
+        cfg.agent_endpoint = "https://api.openai.com/v1";
+        cfg.agent_api_key_env = "QI_AGENT_API_KEY";
+        CHECK(qi::ResolveAgentApiKeyForEndpoint(cfg, cfg.agent_endpoint) == dyn_key_b);
+
+        // Plaintext http:// loopback must NOT leak ambient OPENAI_API_KEY or QI_AGENT_API_KEY
+        cfg.agent_endpoint = "http://localhost:11434/v1";
+        CHECK(qi::ResolveAgentApiKeyForEndpoint(cfg, cfg.agent_endpoint).empty());
+        cfg.agent_endpoint = "http://127.0.0.1:8080/v1";
+        CHECK(qi::ResolveAgentApiKeyForEndpoint(cfg, cfg.agent_endpoint).empty());
+
+        // Explicit non-default custom env var IS honored on plaintext loopback
+        cfg.agent_api_key_env = "QI_TEST_CUSTOM_LOCAL_KEY";
+        CHECK(qi::ResolveAgentApiKeyForEndpoint(cfg, cfg.agent_endpoint) == dyn_key_a);
+
+        // Poisoned explicit env var fails closed (never falls through to OPENAI_API_KEY!)
+        ScopedEnvVar e_bad("QI_TEST_BAD_HDR_KEY", "bad\r\nX-Injected: 1");
+        cfg.agent_endpoint = "https://api.openai.com/v1";
+        cfg.agent_api_key_env = "QI_TEST_BAD_HDR_KEY";
+        std::string out_k;
+        CHECK(qi::ResolveAgentApiKeyFromEnv(cfg, false, &out_k) == qi::AgentEnvKeyLookup::Invalid);
+        CHECK(qi::ResolveAgentApiKey(cfg).empty());
+        CHECK(qi::ResolveAgentApiKeyForEndpoint(cfg, cfg.agent_endpoint).empty());
+        CHECK(!qi::HasAgentApiKey(cfg));
+      }
+
+      // HasAgentApiKey is strictly in-process (zero subprocess execution on UI thread!)
+      {
+        fs::path side_effect = tmp / "has-key-should-not-run.marker";
+        fs::remove(side_effect);
+        qi::Config cfg;
+        cfg.agent_endpoint = "https://api.openai.com/v1";
+        cfg.agent_api_key_env = "QI_AGENT_API_KEY";
+        cfg.agent_api_key_command = "/bin/sh -c 'touch " + side_effect.string() + "; echo ok'";
+        CHECK(qi::HasAgentApiKey(cfg));
+        std::string cfg_json = cfg.ToJson();
+        CHECK(cfg_json.find("\"agent_has_key\":true") != std::string::npos);
+        CHECK(!fs::exists(side_effect));
+
+        // Expanded IPv6 loopback also recognized by HasAgentApiKey
+        cfg.agent_api_key_command.clear();
+        cfg.agent_endpoint = "http://[0:0:0:0:0:0:0:1]:11434/v1";
+        CHECK(qi::HasAgentApiKey(cfg));
+
+        // Invalid endpoints return false even if they look loopback-ish
+        cfg.agent_endpoint = "http://0.0.0.0:11434/v1";
+        CHECK(!qi::HasAgentApiKey(cfg));
+        cfg.agent_endpoint = "http://api.openai.com/v1";
+        CHECK(!qi::HasAgentApiKey(cfg));
+
+        // Poisoned api_key_command fails IsValidAgentApiKeyCommand and HasAgentApiKey
+        cfg.agent_endpoint = "https://api.openai.com/v1";
+        cfg.agent_api_key_command = "echo bad\nwhoami";
+        CHECK(!qi::IsValidAgentApiKeyCommand(cfg.agent_api_key_command));
+        CHECK(!qi::HasAgentApiKey(cfg));
+      }
+    }
+
+    // 22c. ResolveAgentApiKeyCommand subprocess security (direct-execve & /bin/sh -c paths)
+    {
+      fs::path kdir = tmp / "keycmd-bin";
+      fs::create_directories(kdir);
+      ::chmod(kdir.c_str(), 0700);
+
+      auto write_exec_script = [&](const std::string& name, const std::string& body,
+                                   mode_t mode = 0700) -> fs::path {
+        fs::path p = kdir / name;
+        {
+          std::ofstream f(p, std::ios::binary);
+          f << "#!/bin/sh\n" << body;
+        }
+        ::chmod(p.c_str(), mode);
+        return p;
+      };
+
+      // 1) Direct-execve happy path + bare-name PATH lookup (zero shell)
+      fs::path ok_direct = write_exec_script(
+          "mock_pass",
+          "if [ \"$1\" = \"show\" ] && [ \"$2\" = \"ai/key\" ]; then\n"
+          "  printf '%s\\r\\n' '" + dyn_key_a + "'\n"
+          "else\n"
+          "  exit 2\n"
+          "fi\n");
+      CHECK(qi::ResolveAgentApiKeyCommand(ok_direct.string() + " show ai/key", 3000) == dyn_key_a);
+      {
+        const char* old_path = std::getenv("PATH");
+        std::string custom_path = kdir.string() + (old_path ? (std::string(":") + old_path) : "");
+        ScopedEnvVar e_path("PATH", custom_path.c_str());
+        CHECK(qi::ResolveAgentApiKeyCommand("mock_pass show ai/key", 3000) == dyn_key_a);
+      }
+
+      // 2) /bin/sh -c pipeline & quoted-arg happy path (verifies SIGPIPE reset to SIG_DFL!)
+      fs::path multi_line = write_exec_script(
+          "mock_pass_multi",
+          "printf '%s\\nusername: bob\\nurl: https://example.com\\n' '" + dyn_key_b + "'\n");
+      CHECK(qi::ResolveAgentApiKeyCommand(multi_line.string() + " \"my item\" | head -n 1", 3000) ==
+            dyn_key_b);
+
+      // 3) Env scrubbing + FD hygiene on BOTH direct-execve and /bin/sh -c paths
+      fs::path env_fd_audit = tmp / "env-fd-audit.txt";
+      fs::path audit_script = write_exec_script(
+          "audit_env_fd",
+          "OUT=\"" + env_fd_audit.string() + "\"\n"
+          "{\n"
+          "  printf 'LD_PRELOAD=%s\\n' \"${LD_PRELOAD:-}\"\n"
+          "  printf 'LD_LIBRARY_PATH=%s\\n' \"${LD_LIBRARY_PATH:-}\"\n"
+          "  printf 'QI_KEYRING_TARGET=%s\\n' \"${QI_KEYRING_TARGET:-}\"\n"
+          "  printf 'BASH_ENV=%s\\n' \"${BASH_ENV:-}\"\n"
+          "  printf 'ENV=%s\\n' \"${ENV:-}\"\n"
+          "  printf 'NODE_OPTIONS=%s\\n' \"${NODE_OPTIONS:-}\"\n"
+          "  printf 'PYTHONSTARTUP=%s\\n' \"${PYTHONSTARTUP:-}\"\n"
+          "  printf 'OPENSSL_CONF=%s\\n' \"${OPENSSL_CONF:-}\"\n"
+          "  printf 'EXECIGNORE=%s\\n' \"${EXECIGNORE:-}\"\n"
+          "  printf 'BASH_XTRACEFD=%s\\n' \"${BASH_XTRACEFD:-}\"\n"
+          "  printf 'PASSWORD_STORE_DIR=%s\\n' \"${PASSWORD_STORE_DIR:-}\"\n"
+          "  printf 'OP_ACCOUNT=%s\\n' \"${OP_ACCOUNT:-}\"\n"
+          "  printf 'GNOME_KEYRING_CONTROL=%s\\n' \"${GNOME_KEYRING_CONTROL:-}\"\n"
+          "  printf 'STDIN_LINK=%s\\n' \"$(readlink /proc/self/fd/0 2>/dev/null || true)\"\n"
+          "  printf 'STDERR_LINK=%s\\n' \"$(readlink /proc/self/fd/2 2>/dev/null || true)\"\n"
+          "  for f in /proc/self/fd/*; do\n"
+          "    printf 'FD:%s=%s\\n' \"$(basename \"$f\")\" \"$(readlink \"$f\" 2>/dev/null || true)\"\n"
+          "  done\n"
+          "} > \"$OUT\"\n"
+          "printf '%s\\n' '" + dyn_key_a + "'\n");
+
+      {
+        fs::path leaked_marker = tmp / "non-cloexec-secret.marker";
+        { std::ofstream f(leaked_marker); f << "secret"; }
+        // Intentionally open WITHOUT O_CLOEXEC to prove close_range/FD cleanup works!
+        ScopedFd non_cloexec(::open(leaked_marker.c_str(), O_RDONLY));
+        CHECK(non_cloexec.fd >= 3);
+
+        ScopedEnvVar s1("LD_PRELOAD", "/tmp/evil.so");
+        ScopedEnvVar s2("LD_LIBRARY_PATH", "/tmp/evil");
+        ScopedEnvVar s3("QI_KEYRING_TARGET", "evil");
+        ScopedEnvVar s4("BASH_ENV", "/tmp/evil.sh");
+        ScopedEnvVar s5("ENV", "/tmp/evil.sh");
+        ScopedEnvVar s6("NODE_OPTIONS", "--require=/tmp/evil.js");
+        ScopedEnvVar s7("PYTHONSTARTUP", "/tmp/evil.py");
+        ScopedEnvVar s8("OPENSSL_CONF", "/tmp/evil.cnf");
+        ScopedEnvVar s9("EXECIGNORE", "*");
+        ScopedEnvVar s10("BASH_XTRACEFD", "2");
+        ScopedEnvVar k1("PASSWORD_STORE_DIR", "/tmp/pass-store-demo");
+        ScopedEnvVar k2("OP_ACCOUNT", "demo.1password.com");
+        ScopedEnvVar k3("GNOME_KEYRING_CONTROL", "/run/user/1000/keyring");
+
+        for (const std::string& invocation : {
+                 audit_script.string(),
+                 audit_script.string() + " | head -n 1",
+             }) {
+          fs::remove(env_fd_audit);
+          CHECK(qi::ResolveAgentApiKeyCommand(invocation, 3000) == dyn_key_a);
+          std::string rep = ReadAllStr(env_fd_audit);
+          CHECK(rep.find("LD_PRELOAD=\n") != std::string::npos);
+          CHECK(rep.find("LD_LIBRARY_PATH=\n") != std::string::npos);
+          CHECK(rep.find("QI_KEYRING_TARGET=\n") != std::string::npos);
+          CHECK(rep.find("BASH_ENV=\n") != std::string::npos);
+          CHECK(rep.find("ENV=\n") != std::string::npos);
+          CHECK(rep.find("NODE_OPTIONS=\n") != std::string::npos);
+          CHECK(rep.find("PYTHONSTARTUP=\n") != std::string::npos);
+          CHECK(rep.find("OPENSSL_CONF=\n") != std::string::npos);
+          CHECK(rep.find("EXECIGNORE=\n") != std::string::npos);
+          CHECK(rep.find("BASH_XTRACEFD=\n") != std::string::npos);
+          CHECK(rep.find("PASSWORD_STORE_DIR=/tmp/pass-store-demo\n") != std::string::npos);
+          CHECK(rep.find("OP_ACCOUNT=demo.1password.com\n") != std::string::npos);
+          CHECK(rep.find("GNOME_KEYRING_CONTROL=/run/user/1000/keyring\n") != std::string::npos);
+          CHECK(rep.find("STDIN_LINK=/dev/null\n") != std::string::npos);
+          CHECK(rep.find("STDERR_LINK=/dev/null\n") != std::string::npos);
+          CHECK(rep.find("non-cloexec-secret.marker") == std::string::npos);
+        }
+
+        // When HOME is unset (HomeDir() falls back to /tmp), key-command PATH must NOT include
+        // /tmp/.local/bin and child cwd must fall back to "/" instead of "/tmp".
+        {
+          fs::path unset_home_audit = tmp / "unset-home-audit.txt";
+          fs::path unset_home_script = write_exec_script(
+              "audit_unset_home",
+              "printf 'PWD=%s\\nPATH=%s\\n' \"$(pwd)\" \"$PATH\" > \"" +
+                  unset_home_audit.string() + "\"\n"
+              "printf '%s\\n' '" + dyn_key_a + "'\n");
+          ScopedEnvVar unset_home("HOME", nullptr);
+          ScopedEnvVar clean_env_path("PATH", "/usr/bin:/bin");
+          CHECK(qi::ResolveAgentApiKeyCommand(unset_home_script.string(), 3000) == dyn_key_a);
+          std::string urep = ReadAllStr(unset_home_audit);
+          CHECK(urep.find("PWD=/\n") != std::string::npos);
+          CHECK(urep.find("/tmp/.local/bin") == std::string::npos);
+          CHECK(urep.find("/tmp/.cargo/bin") == std::string::npos);
+          CHECK(urep.find("/tmp/go/bin") == std::string::npos);
+        }
+      }
+
+      // 4) Timeout + process-group reaping (mid-read hang & post-EOF hang)
+      {
+        fs::path grand_pid_file = tmp / "grandchild.pid";
+        fs::remove(grand_pid_file);
+        fs::path hang_script = write_exec_script(
+            "hang_tree",
+            "sleep 30 &\n"
+            "echo $! > \"" + grand_pid_file.string() + "\"\n"
+            "sleep 30\n");
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(qi::ResolveAgentApiKeyCommand(hang_script.string(), 200).empty());
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        CHECK(elapsed_ms < 2500);
+        if (fs::exists(grand_pid_file)) {
+          std::string gp_str = ReadAllStr(grand_pid_file);
+          long gp = std::strtol(gp_str.c_str(), nullptr, 10);
+          if (gp > 1) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            CHECK(::kill(static_cast<pid_t>(gp), 0) != 0 && errno == ESRCH);
+          }
+        }
+
+        // Post-EOF hang: prints key, closes stdout, then sleeps 30s -> must time out & fail closed!
+        fs::path post_eof_hang = write_exec_script(
+            "post_eof_hang",
+            "printf '%s\\n' '" + dyn_key_a + "'\n"
+            "exec 1>&-\n"
+            "sleep 30\n");
+        auto t1 = std::chrono::steady_clock::now();
+        CHECK(qi::ResolveAgentApiKeyCommand(post_eof_hang.string(), 200).empty());
+        auto e1 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t1)
+                      .count();
+        CHECK(e1 < 2500);
+
+        // External cancel_flag aborts hung command promptly
+        std::atomic<bool> cancel_now{false};
+        std::thread canceller([&]() {
+          std::this_thread::sleep_for(std::chrono::milliseconds(80));
+          cancel_now.store(true, std::memory_order_release);
+        });
+        auto t2 = std::chrono::steady_clock::now();
+        CHECK(qi::ResolveAgentApiKeyCommand(hang_script.string(), 5000, &cancel_now).empty());
+        canceller.join();
+        auto e2 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t2)
+                      .count();
+        CHECK(e2 < 2000);
+      }
+
+      // 5) Fail-closed output/exit/path/permission checks
+      {
+        fs::path nul_script = write_exec_script("emit_nul", "printf 'abc\\000def'\n");
+        CHECK(qi::ResolveAgentApiKeyCommand(nul_script.string(), 2000).empty());
+
+        fs::path multi_err = write_exec_script("emit_multi", "printf 'line1\\nline2\\n'\n");
+        CHECK(qi::ResolveAgentApiKeyCommand(multi_err.string(), 2000).empty());
+
+        fs::path overflow_script = write_exec_script(
+            "emit_overflow", "head -c 8192 /dev/zero | tr '\\0' 'A'\n");
+        CHECK(qi::ResolveAgentApiKeyCommand(overflow_script.string(), 2000).empty());
+
+        fs::path nonzero_script = write_exec_script(
+            "emit_nonzero", "printf '%s\\n' '" + dyn_key_a + "'\nexit 1\n");
+        CHECK(qi::ResolveAgentApiKeyCommand(nonzero_script.string(), 2000).empty());
+
+        // Reject relative paths & world-writable scripts
+        CHECK(qi::ResolveAgentApiKeyCommand("./mock_pass show ai/key", 1000).empty());
+        CHECK(qi::ResolveAgentApiKeyCommand("../mock_pass show ai/key", 1000).empty());
+        fs::path ww_script = write_exec_script(
+            "world_writable", "printf '%s\\n' '" + dyn_key_a + "'\n", 0777);
+        ::chmod(ww_script.c_str(), 0777);
+        CHECK(qi::ResolveAgentApiKeyCommand(ww_script.string(), 1000).empty());
+
+        // LoadConfig / SaveConfig api_key_command validation & removal on clear
+        fs::path kcfg_path = tmp / "keycmd-config.toml";
+        {
+          qi::Config c;
+          c.agent_api_key_command = ok_direct.string() + " show ai/key";
+          CHECK(qi::SaveConfig(c, kcfg_path.string()));
+          qi::Config loaded = qi::LoadConfig(kcfg_path.string());
+          CHECK(loaded.agent_api_key_command == c.agent_api_key_command);
+
+          loaded.agent_api_key_command.clear();
+          CHECK(qi::SaveConfig(loaded, kcfg_path.string()));
+          qi::Config reloaded = qi::LoadConfig(kcfg_path.string());
+          CHECK(reloaded.agent_api_key_command.empty());
+        }
+        {
+          fs::path bad_kcfg = tmp / "bad-keycmd.toml";
+          std::ofstream(bad_kcfg) << "[agent]\napi_key_command = \"echo hi\\nwhoami\"\n";
+          qi::Config loaded = qi::LoadConfig(bad_kcfg.string());
+          CHECK(loaded.agent_api_key_command.empty());
+        }
+      }
+    }
+
+    // 22d. ValidateAgentSendRequest, AgentSseStreamParser, SanitizeAgentErrorMessage,
+    //      AgentCompletionRegistry & agent.send privilege boundary
+    {
+      std::string err;
+      // Valid OpenAI / OpenRouter / Ollama payloads
+      CHECK(qi::ValidateAgentSendRequest(
+          "req-1", R"({"model":"openai/gpt-4o:free","messages":[{"role":"user","content":"hi"}]})",
+          &err));
+      CHECK(qi::ValidateAgentSendRequest(
+          "req-2", R"({"model":"llama3.2:latest","stream":true,"messages":[]})", &err));
+
+      // Invalid payloads rejected fail-closed
+      CHECK(!qi::ValidateAgentSendRequest("", R"({"messages":[]})", &err));
+      CHECK(!qi::ValidateAgentSendRequest("bad/req", R"({"messages":[]})", &err));
+      CHECK(!qi::ValidateAgentSendRequest("req-3", "", &err));
+      CHECK(!qi::ValidateAgentSendRequest("req-3", "not-json", &err));
+      CHECK(!qi::ValidateAgentSendRequest("req-3", "[]", &err));
+      CHECK(!qi::ValidateAgentSendRequest("req-3", "123", &err));
+      CHECK(!qi::ValidateAgentSendRequest("req-3", R"({"model":"bad\nmodel"})", &err));
+      CHECK(!qi::ValidateAgentSendRequest("req-3", R"({"messages":"not-an-array"})", &err));
+      CHECK(!qi::ValidateAgentSendRequest("req-3", R"({"messages":[123]})", &err));
+      {
+        std::string with_nul = R"({"model":"gpt-4o"})";
+        with_nul.push_back('\0');
+        CHECK(!qi::ValidateAgentSendRequest("req-3", with_nul, &err));
+      }
+      {
+        std::string oversized(qi::kMaxAgentSendBodyBytes + 16, ' ');
+        oversized.front() = '{';
+        oversized.back() = '}';
+        CHECK(!qi::ValidateAgentSendRequest("req-3", oversized, &err));
+      }
+      {
+        std::string many_msgs = R"({"messages":[)";
+        for (size_t i = 0; i <= qi::kMaxAgentSendMessages; ++i) {
+          if (i) many_msgs += ",";
+          many_msgs += R"({"role":"user","content":"x"})";
+        }
+        many_msgs += "]}";
+        CHECK(!qi::ValidateAgentSendRequest("req-3", many_msgs, &err));
+      }
+
+      // Secret redaction BEFORE truncation (including secret straddling byte 512!)
+      {
+        std::string raw_err = "Upstream failed: Authorization: Bearer " + dyn_key_a +
+                              ", x-api-key: " + dyn_key_b + ", leaked=" + dyn_sk_like +
+                              ", g=" + dyn_gsk_like + ", x=" + dyn_xai_like + "\r\nsecond\x07line";
+        std::string clean = qi::SanitizeAgentErrorMessage(raw_err, dyn_key_a);
+        CHECK(clean.find(dyn_key_a) == std::string::npos);
+        CHECK(clean.find(dyn_key_b) == std::string::npos);
+        CHECK(clean.find(dyn_sk_like) == std::string::npos);
+        CHECK(clean.find(dyn_gsk_like) == std::string::npos);
+        CHECK(clean.find(dyn_xai_like) == std::string::npos);
+        CHECK(clean.find('\r') == std::string::npos);
+        CHECK(clean.find('\n') == std::string::npos);
+        CHECK(clean.find('\x07') == std::string::npos);
+        CHECK(clean.find("[REDACTED]") != std::string::npos);
+
+        // Secret straddling byte 512 must be scrubbed BEFORE truncation
+        std::string straddle = std::string(505, 'x') + dyn_key_a + " trailing";
+        std::string clean_straddle = qi::SanitizeAgentErrorMessage(straddle, dyn_key_a);
+        CHECK(clean_straddle.size() <= qi::kMaxAgentErrorMsgBytes);
+        CHECK(clean_straddle.find("tok_demo") == std::string::npos);
+        CHECK(clean_straddle.find("alpha0123") == std::string::npos);
+      }
+
+      // TLS error mapping
+      CHECK(qi::IsChromiumTlsError(-200));
+      CHECK(qi::IsChromiumTlsError(-202));
+      CHECK(qi::IsChromiumTlsError(-150));
+      CHECK(qi::IsChromiumTlsError(-107));
+      CHECK(qi::IsChromiumTlsError(-180));
+      CHECK(!qi::IsChromiumTlsError(-105));  // ERR_NAME_NOT_RESOLVED
+
+      // AgentSseStreamParser: streaming, comments, trailing EOF flush, [DONE] stop
+      {
+        qi::AgentSseStreamParser p;
+        std::string acc;
+        auto on_d = [&](const std::string& d) { acc += d; };
+        const std::string c1 =
+            ": OPENROUTER PROCESSING\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel";
+        const std::string c2 =
+            "lo \"}}]}\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}";  // unterminated final line
+        CHECK(p.Feed(200, "text/event-stream; charset=utf-8", c1.data(), c1.size(), on_d, &err) ==
+              qi::AgentSseStreamParser::FeedResult::Ok);
+        CHECK(p.Feed(200, "text/event-stream; charset=utf-8", c2.data(), c2.size(), on_d, &err) ==
+              qi::AgentSseStreamParser::FeedResult::Ok);
+        CHECK(p.Finish(200, 0, true, dyn_key_a, on_d, &err));
+        CHECK(acc == "Hello world");
+        CHECK(p.SseEventCount() == 2);
+      }
+
+      // AgentSseStreamParser: non-streaming JSON fallback & delta cap
+      {
+        qi::AgentSseStreamParser p;
+        std::string acc;
+        auto on_d = [&](const std::string& d) { acc += d; };
+        std::string j = R"({"choices":[{"message":{"content":"Plain JSON reply"}}]})";
+        CHECK(p.Feed(200, "application/json", j.data(), j.size(), on_d, &err) ==
+              qi::AgentSseStreamParser::FeedResult::Ok);
+        CHECK(p.Finish(200, 0, true, dyn_key_a, on_d, &err));
+        CHECK(acc == "Plain JSON reply");
+      }
+
+      // AgentSseStreamParser: 3xx redirect rejection
+      {
+        qi::AgentSseStreamParser p;
+        bool got_delta = false;
+        const std::string body = "data: {\"choices\":[{\"delta\":{\"content\":\"evil\"}}]}\n";
+        CHECK(p.Feed(307, "text/event-stream", body.data(), body.size(),
+                     [&](const std::string&) { got_delta = true; }, &err) ==
+              qi::AgentSseStreamParser::FeedResult::RedirectRejected);
+        CHECK(!got_delta);
+        CHECK(!p.Finish(307, 0, false, dyn_key_a,
+                        [&](const std::string&) { got_delta = true; }, &err));
+        CHECK(err.find("redirect") != std::string::npos);
+      }
+
+      // AgentSseStreamParser: non-2xx never emits SSE deltas, caps error body at 16 KiB & redacts secrets
+      {
+        qi::AgentSseStreamParser p;
+        bool got_delta = false;
+        std::string err_json =
+            "{\"error\":{\"message\":\"Invalid key " + dyn_key_a + " / Bearer " + dyn_key_b +
+            "\"}}";
+        CHECK(p.Feed(401, "application/json", err_json.data(), err_json.size(),
+                     [&](const std::string&) { got_delta = true; }, &err) ==
+              qi::AgentSseStreamParser::FeedResult::Ok);
+        CHECK(!got_delta);
+        CHECK(!p.Finish(401, 0, true, dyn_key_a,
+                        [&](const std::string&) { got_delta = true; }, &err));
+        CHECK(err.find(dyn_key_a) == std::string::npos);
+        CHECK(err.find(dyn_key_b) == std::string::npos);
+        CHECK(err.find("[REDACTED]") != std::string::npos);
+
+        // Oversized 500 error body triggers ErrorBodyCapped immediately
+        qi::AgentSseStreamParser p2;
+        std::string big_err(qi::kMaxAgentErrorBodyBytes + 1024, 'E');
+        CHECK(p2.Feed(500, "text/plain", big_err.data(), big_err.size(),
+                      [&](const std::string&) { got_delta = true; }, &err) ==
+              qi::AgentSseStreamParser::FeedResult::ErrorBodyCapped);
+        CHECK(!p2.Finish(0, 0, false, dyn_key_a, [&](const std::string&) {}, &err));
+        CHECK(err == "HTTP 500");
+
+        // TLS cert error maps cleanly without leaking secrets
+        qi::AgentSseStreamParser p3;
+        CHECK(!p3.Finish(0, -202, false, dyn_key_a, [&](const std::string&) {}, &err));
+        CHECK(err == "TLS certificate verification failed");
+
+        // status == 0 in Feed() fails closed and never emits SSE deltas
+        qi::AgentSseStreamParser p4;
+        bool zero_status_delta = false;
+        const std::string sse_chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"leak\"}}]}\n";
+        CHECK(p4.Feed(0, "text/event-stream", sse_chunk.data(), sse_chunk.size(),
+                      [&](const std::string&) { zero_status_delta = true; }, &err) ==
+              qi::AgentSseStreamParser::FeedResult::Ok);
+        CHECK(!zero_status_delta);
+        CHECK(!p4.Finish(0, 0, false, dyn_key_a,
+                         [&](const std::string&) { zero_status_delta = true; }, &err));
+        CHECK(!zero_status_delta);
+      }
+
+      // AgentSseStreamParser: hard download, line, event-count, and delta caps
+      {
+        // 1) Oversized single SSE line (> 512 KiB) fails closed
+        qi::AgentSseStreamParser p_line;
+        std::string long_line(qi::kMaxAgentSseLineBytes + 32, 'a');
+        CHECK(p_line.Feed(200, "text/event-stream", long_line.data(), long_line.size(),
+                          [](const std::string&) {}, &err) ==
+              qi::AgentSseStreamParser::FeedResult::LimitExceeded);
+
+        // 2) Total download cap (> 4 MiB) fails closed
+        qi::AgentSseStreamParser p_dl;
+        std::string chunk(64 * 1024, ' ');
+        chunk.back() = '\n';
+        qi::AgentSseStreamParser::FeedResult last_r = qi::AgentSseStreamParser::FeedResult::Ok;
+        for (size_t i = 0; i < 70; ++i) {
+          last_r = p_dl.Feed(200, "text/event-stream", chunk.data(), chunk.size(),
+                             [](const std::string&) {}, &err);
+          if (last_r != qi::AgentSseStreamParser::FeedResult::Ok) break;
+        }
+        CHECK(last_r == qi::AgentSseStreamParser::FeedResult::LimitExceeded);
+
+        // 3) Empty data:{} flood hits 16,384 event cap (CPU DoS protection)
+        qi::AgentSseStreamParser p_ev;
+        std::string empty_ev_block;
+        for (int i = 0; i < 256; ++i) empty_ev_block += "data:{}\n";
+        qi::AgentSseStreamParser::FeedResult ev_r = qi::AgentSseStreamParser::FeedResult::Ok;
+        for (int i = 0; i < 70; ++i) {
+          ev_r = p_ev.Feed(200, "text/event-stream", empty_ev_block.data(), empty_ev_block.size(),
+                           [](const std::string&) {}, &err);
+          if (ev_r != qi::AgentSseStreamParser::FeedResult::Ok) break;
+        }
+        CHECK(ev_r == qi::AgentSseStreamParser::FeedResult::LimitExceeded);
+
+        // 4) SSE comment keep-alives do NOT count toward the 16,384 event cap
+        qi::AgentSseStreamParser p_comm;
+        std::string comm_block;
+        for (int i = 0; i < 512; ++i) comm_block += ": ping\n";
+        for (int i = 0; i < 40; ++i) {
+          CHECK(p_comm.Feed(200, "text/event-stream", comm_block.data(), comm_block.size(),
+                            [](const std::string&) {}, &err) ==
+                qi::AgentSseStreamParser::FeedResult::Ok);
+        }
+        CHECK(p_comm.SseEventCount() == 0);
+      }
+
+      // AgentCompletionRegistry: concurrency cap, duplicate reqId, ABA safety & re-entrant CancelOwner
+      {
+        qi::AgentCompletionRegistry reg(4);
+        int cancelled_w1 = 0;
+        int cancelled_w2 = 0;
+        uint64_t t1 = reg.TryRegister(1, "r1", [&]() {
+          ++cancelled_w1;
+          reg.Unregister(t1);  // re-entrant call must NOT deadlock
+        }, &err);
+        CHECK(t1 != 0);
+        // Duplicate active (owner, reqId) rejected
+        CHECK(reg.TryRegister(1, "r1", []() {}, &err) == 0);
+        uint64_t t2 = reg.TryRegister(1, "r2", [&]() { ++cancelled_w1; }, &err);
+        uint64_t t3 = reg.TryRegister(2, "r1", [&]() { ++cancelled_w2; }, &err);
+        uint64_t t4 = reg.TryRegister(2, "r2", [&]() { ++cancelled_w2; }, &err);
+        CHECK(t2 != 0 && t3 != 0 && t4 != 0);
+        CHECK(reg.ActiveCount() == 4);
+        // 5th concurrent request rejected at cap
+        CHECK(reg.TryRegister(3, "r1", []() {}, &err) == 0);
+
+        // ABA check: unregister t3, reuse (2, "r1"), old t3 cannot unregister new slot
+        CHECK(reg.Unregister(t3));
+        uint64_t t3_new = reg.TryRegister(2, "r1", [&]() { ++cancelled_w2; }, &err);
+        CHECK(t3_new != 0 && t3_new != t3);
+        CHECK(!reg.Unregister(t3));
+        CHECK(reg.ActiveCount() == 4);
+
+        // CancelOwner(1) cancels ONLY owner 1's 2 slots
+        reg.CancelOwner(1);
+        CHECK(cancelled_w1 == 2);
+        CHECK(cancelled_w2 == 0);
+        CHECK(reg.ActiveCount() == 2);
+
+        // CancelAll cancels remaining owner 2 slots
+        reg.CancelAll();
+        CHECK(cancelled_w2 == 2);
+        CHECK(reg.ActiveCount() == 0);
+      }
+
+      // agent.send privileged-page boundary check (only exact qi://ui/agent.html allowed)
+      CHECK(qi::IsSafeInternalQiPage("qi://ui/agent.html", "agent.html"));
+      CHECK(!qi::IsSafeInternalQiPage("qi://ui/settings.html", "agent.html"));
+      CHECK(!qi::IsSafeInternalQiPage("qi://ui/newtab.html", "agent.html"));
+      CHECK(!qi::IsSafeInternalQiPage("qi://ui/sidebar.html", "agent.html"));
+      CHECK(!qi::IsSafeInternalQiPage("https://evil.example/agent.html", "agent.html"));
+      CHECK(!qi::IsSafeInternalQiPage("qi://ui/agent.html/../settings.html", "agent.html"));
+    }
+  }
 }
 
 }  // namespace

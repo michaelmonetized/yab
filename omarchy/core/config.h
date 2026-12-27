@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -13,6 +14,9 @@ inline constexpr size_t kMaxAcpCustomCommandBytes = 1024;
 inline constexpr size_t kMaxAcpCustomArgsBytes = 4096;
 inline constexpr size_t kMaxAcpCustomArgsCount = 64;
 inline constexpr size_t kMaxAcpCustomArgItemBytes = 1024;
+inline constexpr size_t kMaxAgentApiKeyBytes = 4096;
+inline constexpr size_t kMaxAgentApiKeyCommandBytes = 2048;
+inline constexpr int kDefaultAgentApiKeyTimeoutMs = 5000;
 
 struct Config {
   std::string search = "https://duckduckgo.com/?q={}";
@@ -59,6 +63,7 @@ bool NormalizeSearchTemplateUrl(const std::string& raw, std::string* out = nullp
 bool IsSafeSearchTemplateUrl(const std::string& raw);
 bool NormalizeAgentEndpointUrl(const std::string& raw, std::string* out = nullptr);
 bool IsSafeAgentEndpointUrl(const std::string& raw);
+bool IsLoopbackAgentEndpointUrl(const std::string& raw);
 std::string BuildAgentCompletionsUrl(const std::string& raw_endpoint);
 
 bool IsSafeInternalQiUrl(const std::string& raw);
@@ -102,8 +107,60 @@ bool LooksLikeUrl(const std::string& input);
 std::string NormalizeInputToUrl(const std::string& input, const Config& cfg);
 std::string UrlEncode(const std::string& s);
 
-// Resolves agent API key from environment or command (never exposed to JS).
-std::string ResolveAgentApiKey(const Config& cfg);
+// Secret memory zeroization & RAII wrapper.
+void SecureZeroBytes(void* data, size_t len);
+void SecureZeroString(std::string* s);
+
+struct SecretString {
+  std::string value;
+  SecretString() = default;
+  explicit SecretString(std::string s) : value(std::move(s)) {}
+  SecretString(const SecretString&) = delete;
+  SecretString& operator=(const SecretString&) = delete;
+  SecretString(SecretString&& other) noexcept : value(std::move(other.value)) {
+    other.value.clear();
+  }
+  SecretString& operator=(SecretString&& other) noexcept {
+    if (this != &other) {
+      SecureZeroString(&value);
+      value = std::move(other.value);
+      other.value.clear();
+    }
+    return *this;
+  }
+  ~SecretString() { SecureZeroString(&value); }
+  bool empty() const { return value.empty(); }
+  void Clear() { SecureZeroString(&value); }
+};
+
+// Shared sanitized child environment builder (strips dynamic-linker, keyring, shell-hook,
+// and runtime-injection variables while preserving desktop/keyring/user vars and clean PATH).
+std::vector<std::string> BuildSanitizedChildEnv(char* const* parent_env,
+                                                const std::string& child_path);
+
+// Agent API key validation & resolution (never exposed to JS).
+bool IsValidAgentApiKeyCommand(const std::string& raw);
+bool NormalizeAndValidateAgentApiKey(const std::string& raw, std::string* out = nullptr);
+
+enum class AgentEnvKeyLookup {
+  NotSet,
+  Found,
+  Invalid,
+};
+AgentEnvKeyLookup ResolveAgentApiKeyFromEnv(const Config& cfg,
+                                            bool plaintext_loopback,
+                                            std::string* key_out = nullptr);
+std::string ResolveAgentApiKeyCommand(const std::string& command,
+                                      int timeout_ms = kDefaultAgentApiKeyTimeoutMs,
+                                      const std::atomic<bool>* cancel_flag = nullptr);
+std::string ResolveAgentApiKey(const Config& cfg,
+                               int timeout_ms = kDefaultAgentApiKeyTimeoutMs,
+                               const std::atomic<bool>* cancel_flag = nullptr);
+std::string ResolveAgentApiKeyForEndpoint(const Config& cfg,
+                                          const std::string& endpoint_url,
+                                          int timeout_ms = kDefaultAgentApiKeyTimeoutMs,
+                                          const std::atomic<bool>* cancel_flag = nullptr);
+// In-process check only (never forks/execs external commands on the UI thread).
 bool HasAgentApiKey(const Config& cfg);
 
 }  // namespace qi

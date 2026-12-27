@@ -105,6 +105,16 @@ export function mountSettings(): () => void {
   let section: Section = "general";
   let acpReqSeq = 0;
   let permReqSeq = 0;
+  let renderGen = 0;
+
+  function sanitizeInlineError(raw: unknown): string {
+    const s = asText(raw)
+      .replace(/[\x00-\x1f\x7f\uFEFF\u200B-\u200D]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return "Invalid configuration value";
+    return s.length > 200 ? s.slice(0, 200) : s;
+  }
 
   async function savePatch(patch: Record<string, any>) {
     try {
@@ -166,6 +176,7 @@ export function mountSettings(): () => void {
 
   function render() {
     if (!boot || disposed) return;
+    renderGen++;
     const c = boot.config || ({} as BootstrapState["config"]);
     const t = boot.theme || ({ name: "", font: "", source: "", dark: true, colors: {} } as BootstrapState["theme"]);
     clearChildren(contentEl!);
@@ -948,9 +959,37 @@ export function mountSettings(): () => void {
         const r = el("div", "row");
         r.appendChild(el("div", "row-label", label));
         const inp = el("input", "ctrl-input") as HTMLInputElement;
-        inp.value = val;
+        let savedVal = val;
+        let reqSeq = 0;
+        const myRenderGen = renderGen;
+        inp.value = savedVal;
         inp.placeholder = placeholder;
-        inp.onchange = () => savePatch({ [key]: inp.value.trim() });
+        inp.onchange = async () => {
+          const rawVal = asText(inp.value);
+          // Do not let .trim() strip leading/trailing control or invisible chars before backend validation.
+          const hasCtrlOrInvis = /[\x00-\x1f\x7f\uFEFF\u200B-\u200D]/.test(rawVal);
+          const nextVal = hasCtrlOrInvis ? rawVal : rawVal.trim();
+          const mySeq = ++reqSeq;
+          try {
+            const res = await invoke<Record<string, unknown>>("config.update", { [key]: nextVal });
+            if (disposed || myRenderGen !== renderGen || mySeq !== reqSeq) return;
+            const confirmed =
+              res && typeof res === "object" && typeof res[key] === "string"
+                ? (res[key] as string)
+                : nextVal;
+            savedVal = confirmed;
+            if (boot?.config && typeof boot.config === "object") {
+              (boot.config as Record<string, unknown>)[key] = confirmed;
+            }
+            inp.value = confirmed;
+            inp.title = "";
+          } catch (err) {
+            if (disposed || myRenderGen !== renderGen || mySeq !== reqSeq) return;
+            inp.value = savedVal;
+            const msg = err instanceof Error ? err.message : asText(err);
+            inp.title = sanitizeInlineError(msg);
+          }
+        };
         r.appendChild(inp);
         gCust.appendChild(r);
       };

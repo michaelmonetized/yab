@@ -452,6 +452,7 @@ class QiWindow : public CefBaseRefCounted {
   CefRefPtr<CefBrowserView> agent_view;
   CefRefPtr<SizedBrowserViewDelegate> agent_del;
   bool agent_open = false;
+  uint64_t agent_owner_id = 0;
 
   // Sidebar live state
   bool sidebar_pinned = true;
@@ -2660,6 +2661,11 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   auto ok = [&](const std::string& json = "{\"ok\":true}") { SendUiReply(sender, call_id, true, json); };
   auto fail = [&](const std::string& err) { SendUiReply(sender, call_id, false, err); };
 
+  if (!alive || closing) {
+    fail("Window is closing");
+    return;
+  }
+
   // Enforce pre-parse payload bounds before invoking CefParseJSON on the UI thread.
   static constexpr size_t kMaxUiRpcParamsBytes = 2 * 1024 * 1024;
   static constexpr size_t kMaxAcpControlParamsBytes = 64 * 1024;
@@ -2670,6 +2676,10 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   if (method.rfind("agent.acp.", 0) == 0 && method != "agent.acp.prompt" &&
       params_json.size() > kMaxAcpControlParamsBytes) {
     fail("ACP IPC payload exceeds maximum size");
+    return;
+  }
+  if (method == "agent.send" && params_json.size() > kMaxAgentSendParamsBytes) {
+    fail("agent.send payload exceeds maximum size");
     return;
   }
 
@@ -3484,6 +3494,10 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "agent.send") {
+    if (!alive || closing) {
+      fail("Window is closing");
+      return;
+    }
     if (!is_agent_view_sender()) {
       fail("Unauthorized");
       return;
@@ -3495,17 +3509,18 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     }
     std::string req_id = p->GetString("reqId").ToString();
     std::string body = p->GetString("body").ToString();
-    if (!IsValidAcpIdentifier(req_id, kMaxAcpIdBytes) || body.empty() ||
-        body.size() > kMaxAcpPromptTextBytes || body.find('\0') != std::string::npos) {
-      fail("Invalid or oversized agent.send payload");
+    std::string val_err;
+    if (!ValidateAgentSendRequest(req_id, body, &val_err)) {
+      fail(val_err.empty() ? "Invalid or oversized agent.send payload" : val_err);
       return;
     }
     CefRefPtr<QiWindow> self(this);
-    StartAgentCompletion(
-        req_id, body, ActiveContext(),
+    std::string start_err;
+    bool started = StartAgentCompletion(
+        agent_owner_id, req_id, body, ActiveContext(),
         [self, req_id](const std::string& delta) {
-          if (!self->alive || !self->agent_view || !self->agent_view->GetBrowser() ||
-              !self->agent_view->GetBrowser()->GetMainFrame() ||
+          if (!self->alive || self->closing || !self->agent_view ||
+              !self->agent_view->GetBrowser() || !self->agent_view->GetBrowser()->GetMainFrame() ||
               !IsSafeInternalQiPage(self->agent_view->GetBrowser()->GetMainFrame()->GetURL().ToString(),
                                     "agent.html")) {
             return;
@@ -3514,8 +3529,8 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
                       "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"delta\":\"" + JsonEscape(delta) + "\"}");
         },
         [self, req_id](bool success, const std::string& err) {
-          if (!self->alive || !self->agent_view || !self->agent_view->GetBrowser() ||
-              !self->agent_view->GetBrowser()->GetMainFrame() ||
+          if (!self->alive || self->closing || !self->agent_view ||
+              !self->agent_view->GetBrowser() || !self->agent_view->GetBrowser()->GetMainFrame() ||
               !IsSafeInternalQiPage(self->agent_view->GetBrowser()->GetMainFrame()->GetURL().ToString(),
                                     "agent.html")) {
             return;
@@ -3523,7 +3538,12 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
           SendUiEvent(self->agent_view, "agent.done",
                       "{\"reqId\":\"" + JsonEscape(req_id) + "\",\"ok\":" + (success ? "true" : "false") +
                           ",\"error\":\"" + JsonEscape(err) + "\"}");
-        });
+        },
+        &start_err);
+    if (!started) {
+      fail(start_err.empty() ? "Failed to start agent completion" : start_err);
+      return;
+    }
     ok();
     return;
   }
@@ -4259,6 +4279,7 @@ void QiWindow::HideInsteadOfDestroy(CefRefPtr<CefWindow> win) {
   }
   if (!priv && other_normal) ws.DropWindow();
   BeginClose();
+  CancelAgentCompletionsForOwner(agent_owner_id);
   CancelAllPermissions();
   if (peek_open) {
     peek_open = false;
@@ -4300,12 +4321,14 @@ void QiWindow::BeginClose() {
   // caller still reaches this.
   if (closing) return;
   closing = true;
+  CancelAgentCompletionsForOwner(agent_owner_id);
   CancelAllPermissions();
   if (!priv) ws.Save();
 }
 
 void QiWindow::OnDestroyed() {
   alive = false;
+  CancelAgentCompletionsForOwner(agent_owner_id);
   CancelAllPermissions();
   if (chrome_del) {
     static_cast<ChromeHostDelegate*>(chrome_del.get())->ClearOwner();
@@ -4442,6 +4465,7 @@ void InitShellSystem() {
 }
 
 void ShutdownShellSystem() {
+  CancelAllAgentCompletions();
   if (auto& ptr = AcpInstancePtr()) {
     // Clear callbacks before Shutdown so no PostToUi callback can resurrect AcpManager during CefShutdown.
     ptr->SetCallbacks({});
@@ -4457,7 +4481,9 @@ void ShutdownShellSystem() {
 void OpenNewWindow(const std::string& profile_dir, const std::string& url, bool priv,
                    const std::string& window_id, const std::string& preferred_space_id) {
   CEF_REQUIRE_UI_THREAD();
+  static uint64_t next_agent_owner_id = 1;
   auto w = new QiWindow();
+  w->agent_owner_id = next_agent_owner_id++;
   w->initial_profile = (profile_dir.empty() || !ValidateProfileFolderName(profile_dir))
                            ? StartupProfile()
                            : profile_dir;
@@ -5230,6 +5256,10 @@ bool OnUiBridgeMessage(CefRefPtr<CefBrowser> browser,
   }
   auto w = WindowForBrowser(browser);
   if (!w || !args || args->GetSize() < 3) return false;
+  if (args->GetType(0) != VTYPE_INT || args->GetType(1) != VTYPE_STRING ||
+      args->GetType(2) != VTYPE_STRING) {
+    return false;
+  }
   w->HandleUiRpc(browser, args->GetInt(0), args->GetString(1), args->GetString(2));
   return true;
 }

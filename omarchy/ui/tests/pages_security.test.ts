@@ -721,4 +721,574 @@ describe("All 9 privileged qi:// WebUI pages — XSS, scheme, CSS & robustness r
       h.cleanup();
     }
   });
+
+  test("11. settings.ts (#agent): custom cmd/args validation rejection, revert, rapid-edit race, clamping & XSS", async () => {
+    const h = createTestHarness("settings", { hash: "#agent" });
+    const acpSnap = {
+      harnesses: [
+        {
+          id: "h1",
+          name: `Harness ${XSS}`,
+          registry_id: "r1",
+          installed: true,
+          transport: "native",
+          command_display: `cmd ${XSS}`,
+          source_path: `/usr/bin/${XSS}`,
+          auth_hint: `Run \`auth ${XSS}\``,
+        },
+        {
+          id: "custom",
+          name: `Custom ${XSS}`,
+          registry_id: "",
+          installed: true,
+          transport: "custom",
+          command_display: `/usr/local/bin/my-acp`,
+          source_path: `/usr/local/bin/my-acp`,
+          auth_hint: "",
+        },
+      ],
+      session: {
+        harness_id: "h1",
+        harness_name: `Harness ${XSS}`,
+        status: "ready evil-class",
+        error: `Err ${XSS}`,
+        auth_hint: `Run \`login ${XSS}\``,
+        agent_name: `Agent ${XSS}`,
+        agent_version: "1.0",
+        session_id: "sess-abc123456789",
+        model_config_id: "m",
+        current_model: "m1",
+        models: [{ value: "m1", name: `Model ${XSS}`, description: "", group: "" }],
+        effort_config_id: "e",
+        effort_label: `Effort ${XSS}`,
+        current_effort: "high",
+        efforts: [{ value: "high", name: `High ${XSS}`, description: "", group: "" }],
+        busy: false,
+      },
+    };
+
+    let deferredReject: ((err: Error) => void) | null = null;
+    const savedConfig: Record<string, any> = {
+      agent_acp_custom_command: "",
+      agent_acp_custom_args: "",
+      agent_max_page_chars: 16000,
+    };
+
+    const rejectCustomCmd = (cmd: string): string | null => {
+      if (cmd === "") return null;
+      if (/[\x00-\x1f\x7f\uFEFF\u200B-\u200D]/.test(cmd)) return `Control chars rejected ${XSS}\r\nline2`;
+      if (/\s/.test(cmd)) return "Must be a single executable";
+      if (/[;|&$`<>()'"]/.test(cmd)) return "Disallowed shell characters";
+      if (cmd.includes("..")) return "Path traversal rejected";
+      const base = cmd.split("/").pop() || "";
+      if (base === "sh" || base === "bash") return "Shell wrapper rejected";
+      return null;
+    };
+    const rejectCustomArgs = (args: string): string | null => {
+      if (args === "") return null;
+      if (/[\x00-\x1f\x7f\uFEFF\u200B-\u200D]/.test(args)) return `Invalid control chars ${XSS}\x07`;
+      if (args.endsWith("\\") || (args.split('"').length - 1) % 2 === 1) {
+        return "Unterminated quote or trailing escape";
+      }
+      return null;
+    };
+
+    const bootWithPoisonedKeyCmd = makeBaseBoot({ acp: acpSnap });
+    bootWithPoisonedKeyCmd.config.agent_api_key_command = "pass show secret/openai";
+
+    h.setInvokeHandler((method, params) => {
+      if (method === "app.bootstrap") return bootWithPoisonedKeyCmd;
+      if (method === "agent.acp.list") return acpSnap;
+      if (method === "config.update") {
+        if (params && "agent_acp_custom_command" in params) {
+          const val = String(params.agent_acp_custom_command);
+          if (val === "slow-reject") {
+            return new Promise((_res, rej) => {
+              deferredReject = rej;
+            });
+          }
+          const err = rejectCustomCmd(val);
+          if (err) return Promise.reject(new Error(err));
+          savedConfig.agent_acp_custom_command = val;
+          return { ...bootWithPoisonedKeyCmd.config, ...savedConfig };
+        }
+        if (params && "agent_acp_custom_args" in params) {
+          const val = String(params.agent_acp_custom_args);
+          const err = rejectCustomArgs(val);
+          if (err) return Promise.reject(new Error(err));
+          savedConfig.agent_acp_custom_args = val;
+          return { ...bootWithPoisonedKeyCmd.config, ...savedConfig };
+        }
+        if (params && "agent_max_page_chars" in params) {
+          savedConfig.agent_max_page_chars = params.agent_max_page_chars;
+          return { ...bootWithPoisonedKeyCmd.config, ...savedConfig };
+        }
+        return { ...bootWithPoisonedKeyCmd.config, ...savedConfig };
+      }
+      return null;
+    });
+
+    const unmount = mountSettings();
+    try {
+      await flushMicrotasks();
+      assertDomHardened(h);
+
+      // Confirm agent_api_key_command never renders in DOM
+      const allText = h.allElements()
+        .map((n) => n.textContent + " " + ((n as any).value || ""))
+        .join(" ");
+      expect(allText).not.toContain("pass show secret/openai");
+
+      // Invalid status enum cannot inject arbitrary badge classes
+      const badges = h.doc.querySelectorAll(".badge");
+      for (const b of badges) {
+        expect(b.className).not.toContain("evil-class");
+      }
+
+      // Locate #agent inputs: [0] max_page_chars, [1] custom command, [2] custom args
+      const inputs = h.doc.querySelectorAll(".ctrl-input");
+      expect(inputs.length).toBe(3);
+      const maxCharsInp = inputs[0] as any;
+      const cmdInp = inputs[1] as any;
+      const argsInp = inputs[2] as any;
+
+      // 1) Clamp agent_max_page_chars on low, high, and non-numeric values
+      maxCharsInp.value = "500";
+      maxCharsInp.dispatchEvent({ type: "change" });
+      expect(maxCharsInp.value).toBe("1000");
+      maxCharsInp.value = "999999";
+      maxCharsInp.dispatchEvent({ type: "change" });
+      expect(maxCharsInp.value).toBe("100000");
+      maxCharsInp.value = "abc";
+      maxCharsInp.dispatchEvent({ type: "change" });
+      expect(maxCharsInp.value).toBe("16000");
+
+      // 2) Valid custom command save updates savedVal and clears title
+      cmdInp.value = "  /usr/local/bin/my-acp  ";
+      cmdInp.dispatchEvent({ type: "change" });
+      await flushMicrotasks();
+      expect(cmdInp.value).toBe("/usr/local/bin/my-acp");
+      expect(cmdInp.title).toBe("");
+
+      // 3) Unsafe custom command rejection matrix reverts to LAST SAVED value (not "")
+      for (const badCmd of [
+        "sh",
+        "/bin/bash",
+        "my-acp;id",
+        "../evil",
+        "/usr/bin/../bin/acp",
+        "my-acp --flag",
+        "/usr/bin/acp\n",
+        "\uFEFF/usr/bin/acp",
+        "/usr/bin/a\x00cp",
+      ]) {
+        cmdInp.value = badCmd;
+        cmdInp.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        expect(cmdInp.value).toBe("/usr/local/bin/my-acp");
+        expect(cmdInp.title.length).toBeGreaterThan(0);
+        expect(cmdInp.title).not.toMatch(/[\x00-\x1f\x7f\uFEFF]/);
+      }
+
+      // Verify leading/trailing control chars were NOT stripped by .trim() before hitting backend
+      const ctrlCall = h.invokes.find(
+        (c) => c.method === "config.update" && c.params?.agent_acp_custom_command === "/usr/bin/acp\n"
+      );
+      expect(ctrlCall).toBeDefined();
+
+      // 4) Overlapping rapid edits: edit 1 slow-rejects AFTER edit 2 fast-resolves -> no clobber
+      cmdInp.value = "slow-reject";
+      cmdInp.dispatchEvent({ type: "change" });
+      cmdInp.value = "/usr/local/bin/second-acp";
+      cmdInp.dispatchEvent({ type: "change" });
+      await flushMicrotasks();
+      expect(cmdInp.value).toBe("/usr/local/bin/second-acp");
+      expect(cmdInp.title).toBe("");
+      deferredReject!(new Error("stale failure"));
+      await flushMicrotasks();
+      expect(cmdInp.value).toBe("/usr/local/bin/second-acp");
+      expect(cmdInp.title).toBe("");
+
+      // 5) Clearing custom command back to "" succeeds cleanly
+      cmdInp.value = "";
+      cmdInp.dispatchEvent({ type: "change" });
+      await flushMicrotasks();
+      expect(cmdInp.value).toBe("");
+      expect(cmdInp.title).toBe("");
+
+      // 6) Custom args valid save + rejection matrix + revert to last saved
+      argsInp.value = '--acp --profile "dev"';
+      argsInp.dispatchEvent({ type: "change" });
+      await flushMicrotasks();
+      expect(argsInp.value).toBe('--acp --profile "dev"');
+      expect(argsInp.title).toBe("");
+
+      for (const badArgs of ['"--unterminated', "--trailing\\", "\t--acp", "--bad\x01arg", "--nul\x00arg"]) {
+        argsInp.value = badArgs;
+        argsInp.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        expect(argsInp.value).toBe('--acp --profile "dev"');
+        expect(argsInp.title.length).toBeGreaterThan(0);
+        expect(argsInp.title).not.toMatch(/[\x00-\x1f\x7f\uFEFF]/);
+      }
+      expect(
+        h.invokes.some((c) => c.method === "config.update" && c.params?.agent_acp_custom_args === "\t--acp")
+      ).toBe(true);
+
+      // 7) Confirm agent_api_key_command was never included in any config.update IPC call
+      expect(h.invokes.some((c) => c.method === "config.update" && c.params && "agent_api_key_command" in c.params)).toBe(
+        false
+      );
+
+      // 8) hashchange switching to #general and back to #agent remains hardened
+      h.win.location.hash = "#general";
+      h.win.dispatchEvent({ type: "hashchange" });
+      h.win.location.hash = "#agent";
+      h.win.dispatchEvent({ type: "hashchange" });
+      await flushMicrotasks();
+      assertDomHardened(h);
+    } finally {
+      unmount();
+      h.cleanup();
+    }
+  });
+
+  test("12. agent.ts: permission-prompt validation, single-use/replay suppression, Stop/done/EOF/session clearing & XSS", async () => {
+    const h = createTestHarness("agent");
+    const makeSnap = (overrides: Record<string, any> = {}) => ({
+      harnesses: [
+        {
+          id: "h1",
+          name: "Harness One",
+          registry_id: "r1",
+          installed: true,
+          transport: "native",
+          command_display: "h1-acp",
+          source_path: "/usr/bin/h1-acp",
+          auth_hint: "",
+        },
+        {
+          id: "h2",
+          name: "Harness Two",
+          registry_id: "r2",
+          installed: true,
+          transport: "native",
+          command_display: "h2-acp",
+          source_path: "/usr/bin/h2-acp",
+          auth_hint: "",
+        },
+      ],
+      session: {
+        harness_id: "h1",
+        harness_name: "Harness One",
+        status: "ready",
+        error: "",
+        auth_hint: "",
+        agent_name: "Agent One",
+        agent_version: "1.0",
+        session_id: "sess-1",
+        model_config_id: "m",
+        current_model: "m1",
+        models: [{ value: "m1", name: "Model 1", description: "", group: "" }],
+        effort_config_id: "e",
+        effort_label: "Effort",
+        current_effort: "high",
+        efforts: [{ value: "high", name: "High", description: "", group: "" }],
+        busy: false,
+        ...overrides,
+      },
+    });
+
+    let failNextPrompt = false;
+    h.setInvokeHandler((method) => {
+      if (method === "app.bootstrap") return makeBaseBoot({ acp: makeSnap() });
+      if (method === "agent.readPage") return { url: "https://example.com", title: "Ex", text: "Hello" };
+      if (method === "agent.acp.prompt" && failNextPrompt) {
+        failNextPrompt = false;
+        return Promise.reject(new Error("prompt failed"));
+      }
+      return null;
+    });
+
+    const unmount = mountAgent();
+    try {
+      await flushMicrotasks();
+      const promptEl = h.doc.getElementById("prompt")! as any;
+      const sendBtn = h.doc.getElementById("btn-send")! as any;
+      const newBtn = h.doc.getElementById("btn-new")! as any;
+
+      const startTurn = async (text: string): Promise<string> => {
+        const before = h.invokes.filter((c) => c.method === "agent.acp.prompt").length;
+        promptEl.value = text;
+        sendBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const prompts = h.invokes.filter((c) => c.method === "agent.acp.prompt");
+        expect(prompts.length).toBe(before + 1);
+        return prompts[prompts.length - 1].params!.reqId;
+      };
+      const permCalls = () => h.invokes.filter((c) => c.method === "agent.acp.respondPermission");
+
+      // 1) Permission event ignored when no activeReqId
+      h.emit("agent.permission", {
+        reqId: "req-1",
+        permission: {
+          requestId: "p-no-active",
+          title: "Should Ignore",
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        },
+      });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+
+      // 2) Malformed permission rejection matrix during active prompt
+      let reqId = await startTurn("Turn 1");
+      const malformedPayloads: any[] = [
+        null,
+        { reqId: "wrong-req", permission: { requestId: "p-wrong", options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: null },
+        { reqId, permission: { requestId: 123, options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: { requestId: "", options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: { requestId: "a".repeat(129), options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: { requestId: "bad id", options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: { requestId: "bad\nid", options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: { requestId: "bad/id", options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: { requestId: "bad\\id", options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: { requestId: "bad..id", options: [{ optionId: "o1", name: "Ok" }] } },
+        { reqId, permission: { requestId: "p-no-opts", options: [] } },
+        {
+          reqId,
+          permission: {
+            requestId: "p-bad-opts",
+            options: [
+              { optionId: "", name: "Empty" },
+              { optionId: 42, name: "Numeric" },
+              { optionId: "bad/opt", name: "Slash" },
+              { optionId: "bad opt", name: "Space" },
+            ],
+          },
+        },
+      ];
+      for (const bad of malformedPayloads) {
+        h.emit("agent.permission", bad);
+      }
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+
+      // 3) Valid permission with XSS, duplicate optionId (first-wins), and > 32 options capped at 32
+      const manyOpts = [
+        { optionId: "opt-allow", name: `Allow ${XSS}`, kind: `allow ${XSS}` },
+        { optionId: "opt-allow", name: "SPOOFED DUPLICATE LABEL", kind: "deny" },
+        { optionId: "", name: "Invalid empty" },
+      ];
+      for (let i = 0; i < 40; i++) {
+        manyOpts.push({ optionId: `extra-${i}`, name: `Extra ${i}`, kind: "allow" });
+      }
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-1",
+          title: `Approve ${XSS}`,
+          detail: `Detail ${XSS}`,
+          options: manyOpts,
+        },
+      });
+      assertDomHardened(h);
+      const card1 = h.doc.querySelector(".perm-card")!;
+      expect(card1).toBeTruthy();
+      const btns1 = card1.querySelectorAll(".perm-btn");
+      // 32 valid unique options + 1 Cancel button = 33
+      expect(btns1.length).toBe(33);
+      expect(btns1[0].textContent).toBe(`Allow ${XSS}`);
+
+      // Duplicate PENDING requestId does not overwrite labels in place
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-1",
+          title: "OVERWRITTEN TITLE",
+          options: [{ optionId: "opt-allow", name: "OVERWRITTEN BTN", kind: "allow" }],
+        },
+      });
+      expect(h.doc.querySelector(".perm-card")!.querySelector(".perm-title")!.textContent).toBe(`Approve ${XSS}`);
+      expect(h.doc.querySelector(".perm-card")!.querySelectorAll(".perm-btn")[0].textContent).toBe(`Allow ${XSS}`);
+
+      // Single-use: click Allow twice + click retained Cancel button -> only 1 IPC sent!
+      const allowBtn = btns1[0];
+      const cancelBtn = btns1[btns1.length - 1];
+      allowBtn.dispatchEvent({ type: "click" });
+      allowBtn.dispatchEvent({ type: "click" });
+      cancelBtn.dispatchEvent({ type: "click" });
+      await flushMicrotasks();
+      expect(permCalls().length).toBe(1);
+      expect(permCalls()[0].params).toEqual({
+        requestId: "perm-1",
+        optionId: "opt-allow",
+        cancelled: false,
+      });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+
+      // Replay of resolved requestId suppressed in same turn AND across next turn in same session
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-1",
+          title: "Replayed",
+          options: [{ optionId: "opt-allow", name: "Allow", kind: "allow" }],
+        },
+      });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+
+      // Cancel button sends cancelled:true once and suppresses replay
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-cancel",
+          title: "Cancel me",
+          options: [{ optionId: "o1", name: "Allow", kind: "allow" }],
+        },
+      });
+      const cancelBtns = h.doc.querySelector(".perm-card")!.querySelectorAll(".perm-btn");
+      cancelBtns[1].dispatchEvent({ type: "click" });
+      cancelBtns[0].dispatchEvent({ type: "click" });
+      cancelBtns[1].dispatchEvent({ type: "click" });
+      await flushMicrotasks();
+      expect(permCalls().length).toBe(2);
+      expect(permCalls()[1].params).toEqual({
+        requestId: "perm-cancel",
+        optionId: "",
+        cancelled: true,
+      });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+
+      // agent.done (ok: true) clears pending permission & neuters retained buttons
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-done-ok",
+          title: "Pending at done",
+          options: [{ optionId: "o1", name: "Allow", kind: "allow" }],
+        },
+      });
+      const staleDoneBtn = h.doc.querySelector(".perm-card")!.querySelectorAll(".perm-btn")[0];
+      h.emit("agent.done", { reqId, ok: true });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+      staleDoneBtn.dispatchEvent({ type: "click" });
+      expect(permCalls().length).toBe(2);
+
+      // Cross-turn replay of perm-1 in same session still suppressed!
+      reqId = await startTurn("Turn 2");
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-1",
+          title: "Cross-turn replay",
+          options: [{ optionId: "opt-allow", name: "Allow", kind: "allow" }],
+        },
+      });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+
+      // Stop button immediately clears pending perm, neuters retained btn, AND blocks late queued perm before agent.done
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-stop",
+          title: "Pending at stop",
+          options: [{ optionId: "o1", name: "Allow", kind: "allow" }],
+        },
+      });
+      const staleStopBtn = h.doc.querySelector(".perm-card")!.querySelectorAll(".perm-btn")[0];
+      sendBtn.dispatchEvent({ type: "click" });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+      staleStopBtn.dispatchEvent({ type: "click" });
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-late-after-stop",
+          title: "Late race",
+          options: [{ optionId: "o1", name: "Allow", kind: "allow" }],
+        },
+      });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+      expect(permCalls().length).toBe(2);
+      h.emit("agent.done", { reqId, ok: true });
+
+      // agent.done (ok: false) with non-empty assistant content sweeps prior message's pending permission
+      reqId = await startTurn("Turn 3");
+      h.emit("agent.delta", { reqId, delta: "Partial answer" });
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-done-err",
+          title: "Pending before error",
+          options: [{ optionId: "o1", name: "Allow", kind: "allow" }],
+        },
+      });
+      const staleErrBtn = h.doc.querySelector(".perm-card")!.querySelectorAll(".perm-btn")[0];
+      h.emit("agent.done", { reqId, ok: false, error: "stream failed" });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+      staleErrBtn.dispatchEvent({ type: "click" });
+      expect(permCalls().length).toBe(2);
+
+      // ACP EOF / error state clears stale permission & neuters retained buttons
+      reqId = await startTurn("Turn 4");
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-eof",
+          title: "Pending at EOF",
+          options: [{ optionId: "o1", name: "Allow", kind: "allow" }],
+        },
+      });
+      const staleEofBtn = h.doc.querySelector(".perm-card")!.querySelectorAll(".perm-btn")[0];
+      h.emit("agent.acp.state", makeSnap({ status: "error", error: "EOF" }));
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+      staleEofBtn.dispatchEvent({ type: "click" });
+      expect(permCalls().length).toBe(2);
+
+      // Restore ready & verify New Session clears pending perm, neuters retained btn, and resets replay set
+      h.emit("agent.acp.state", makeSnap({ status: "ready", session_id: "sess-1" }));
+      reqId = await startTurn("Turn 5");
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-new-sess",
+          title: "Pending at new session",
+          options: [{ optionId: "o1", name: "Allow", kind: "allow" }],
+        },
+      });
+      const staleNewSessBtn = h.doc.querySelector(".perm-card")!.querySelectorAll(".perm-btn")[0];
+      newBtn.dispatchEvent({ type: "click" });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+      staleNewSessBtn.dispatchEvent({ type: "click" });
+      expect(permCalls().length).toBe(2);
+
+      // Remote session rotation via agent.acp.state clears pending perm and allows fresh IDs in new session
+      h.emit("agent.acp.state", makeSnap({ status: "ready", session_id: "sess-2" }));
+      reqId = await startTurn("Turn 6");
+      h.emit("agent.permission", {
+        reqId,
+        permission: {
+          requestId: "perm-1",  // Allowed again in brand-new session sess-2
+          title: "Fresh session perm",
+          options: [{ optionId: "o1", name: "Allow", kind: "allow" }],
+        },
+      });
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(1);
+      const staleRotBtn = h.doc.querySelector(".perm-card")!.querySelectorAll(".perm-btn")[0];
+      h.emit("agent.acp.state", makeSnap({ status: "ready", harness_id: "h2", harness_name: "Harness Two", session_id: "sess-3" }));
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+      staleRotBtn.dispatchEvent({ type: "click" });
+      expect(permCalls().length).toBe(2);
+
+      // Prompt rejection clears state cleanly
+      failNextPrompt = true;
+      promptEl.value = "Will reject";
+      sendBtn.dispatchEvent({ type: "click" });
+      await flushMicrotasks();
+      expect(h.doc.querySelectorAll(".perm-card").length).toBe(0);
+
+      assertDomHardened(h);
+    } finally {
+      unmount();
+      h.cleanup();
+    }
+  });
 });
