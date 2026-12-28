@@ -17,6 +17,10 @@ inline constexpr size_t kMaxAcpCustomArgItemBytes = 1024;
 inline constexpr size_t kMaxAgentApiKeyBytes = 4096;
 inline constexpr size_t kMaxAgentApiKeyCommandBytes = 2048;
 inline constexpr int kDefaultAgentApiKeyTimeoutMs = 5000;
+inline constexpr size_t kMaxClipboardTextBytes = 1024 * 1024;
+inline constexpr int kDefaultClipboardTimeoutMs = 2000;
+inline constexpr int kDefaultExternalOpenTimeoutMs = 2000;
+inline constexpr size_t kMaxWebUrlBytesLimit = 32768;
 
 struct Config {
   std::string search = "https://duckduckgo.com/?q={}";
@@ -78,6 +82,10 @@ bool NormalizePopupUrl(const std::string& raw, std::string* out = nullptr);
 
 // ACP identifier, custom command/args, and path-component validators (shared across config/acp/shell).
 bool HasControlOrInvisibleUnicode(const std::string& s);
+// Local filesystem path character validator: rejects NUL, ASCII control chars (<0x20, 0x7f),
+// C1 controls (U+0080..U+009F), line/para separators (U+2028..U+2029), and bidi overrides/isolates
+// while preserving legitimate filename spaces/joiners (U+00A0, U+202F, U+3000, U+200C, U+200D).
+bool HasUnsafePathChars(const std::string& s);
 bool HasDotOrDotDotComponent(const std::string& path);
 bool IsValidAcpIdentifier(const std::string& raw, size_t max_len = kMaxAcpIdBytes);
 bool IsValidAcpModelId(const std::string& raw);
@@ -133,10 +141,83 @@ struct SecretString {
   void Clear() { SecureZeroString(&value); }
 };
 
-// Shared sanitized child environment builder (strips dynamic-linker, keyring, shell-hook,
-// and runtime-injection variables while preserving desktop/keyring/user vars and clean PATH).
+// Shared sanitized child environment builder (strips dynamic-linker, keyring, WAYLAND_SOCKET,
+// shell-hook, and runtime-injection variables while preserving desktop/keyring/user vars and clean PATH).
 std::vector<std::string> BuildSanitizedChildEnv(char* const* parent_env,
                                                 const std::string& child_path);
+
+// Strict allowlist environment builder for wl-copy (preserves ONLY Wayland/XDG/locale/home/PATH).
+std::vector<std::string> BuildSanitizedClipboardChildEnv(char* const* parent_env,
+                                                         const std::string& child_path);
+
+// Hardened desktop launcher environment builder for xdg-open: built on BuildSanitizedChildEnv
+// and additionally scrubs ambient API keys, secrets, tokens, passwords, and caller-specified keys.
+std::vector<std::string> BuildSanitizedDesktopChildEnv(
+    char* const* parent_env,
+    const std::string& child_path,
+    const std::vector<std::string>& extra_strip_keys = {});
+
+bool IsExecutablePathSafe(const std::string& path);
+bool IsSafeHomeDir(const std::string& path);
+std::string BuildCleanBinarySearchPath(const std::string& search_path_override = "");
+
+enum class ExternalOpenKind {
+  FileOnly,
+  DirectoryOnly,
+};
+
+bool ValidateExternalOpenPath(const std::string& raw_path,
+                              ExternalOpenKind kind,
+                              std::string* canonical_out = nullptr);
+
+// Double-fork detached process launcher with setsid(), /dev/null stdio, FD-3 O_CLOEXEC exec-error
+// pipe, close_range(4..~0), immediate intermediate-child reaping (zero zombies), and bounded exec check.
+bool SpawnDetachedProcess(const std::string& exec_path,
+                          const std::vector<std::string>& argv,
+                          const std::vector<std::string>& env_storage,
+                          const std::string& work_dir,
+                          int exec_wait_ms = kDefaultExternalOpenTimeoutMs,
+                          int* err_out = nullptr);
+
+bool OpenExternalPathHardened(const std::string& raw_path,
+                              ExternalOpenKind kind,
+                              const std::vector<std::string>& extra_strip_keys = {},
+                              const std::string& search_path_override = "",
+                              int exec_wait_ms = kDefaultExternalOpenTimeoutMs);
+
+// Snapshot wl-copy executable, strict allowlist env, and safe cwd on the calling (UI) thread
+// so background clipboard worker threads never touch environ or mutable global config.
+bool PrepareWaylandClipboardInvocation(const std::string& search_path_override,
+                                       std::string* exec_path_out,
+                                       std::vector<std::string>* env_out,
+                                       std::string* work_dir_out);
+
+bool CopyTextToWaylandClipboardPrepared(const std::string& text,
+                                        const std::string& exec_path,
+                                        const std::vector<std::string>& env_storage,
+                                        const std::string& work_dir,
+                                        int timeout_ms = kDefaultClipboardTimeoutMs,
+                                        const std::atomic<bool>* cancel_flag = nullptr);
+
+bool CopyTextToWaylandClipboard(const std::string& text,
+                                int timeout_ms = kDefaultClipboardTimeoutMs,
+                                const std::string& search_path_override = "",
+                                const std::atomic<bool>* cancel_flag = nullptr);
+
+// CEF-free IPC method-to-sender authorization policy (shared by shell.cc and qi-tests).
+enum class UiSenderKind {
+  Other,
+  Sidebar,
+  PeekBar,
+  Permission,
+  Agent,
+  SettingsTab,
+  ProfilesTab,
+  LibraryTab,
+  NewtabTab,
+};
+
+bool IsUiRpcAuthorized(const std::string& method, UiSenderKind sender_kind);
 
 // Agent API key validation & resolution (never exposed to JS).
 bool IsValidAgentApiKeyCommand(const std::string& raw);

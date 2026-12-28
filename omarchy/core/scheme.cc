@@ -71,42 +71,6 @@ bool IsRasterImageMime(const std::string& mime) {
          mime == "image/gif" || mime == "image/bmp" || mime == "image/x-icon";
 }
 
-// Bounded TOCTOU-safe read for regular files (allows developer-symlinked --load-extension
-// dirs once chrome_data.cc has verified canonical containment inside ext_dir).
-bool ReadRegularFileBounded(const std::string& path, std::string* out, size_t max_bytes) {
-  if (!out || path.empty()) return false;
-  out->clear();
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-  if (fd < 0) return false;
-  struct stat st {};
-  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-      static_cast<uint64_t>(st.st_size) > max_bytes) {
-    ::close(fd);
-    return false;
-  }
-  std::string buf;
-  buf.reserve(static_cast<size_t>(st.st_size));
-  char chunk[16384];
-  while (true) {
-    ssize_t n = ::read(fd, chunk, sizeof(chunk));
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      ::close(fd);
-      return false;
-    }
-    if (n == 0) break;
-    if (buf.size() + static_cast<size_t>(n) > max_bytes) {
-      ::close(fd);
-      return false;
-    }
-    buf.append(chunk, static_cast<size_t>(n));
-  }
-  ::close(fd);
-  if (buf.empty()) return false;
-  *out = std::move(buf);
-  return true;
-}
-
 std::string QueryParam(const std::string& query, const std::string& key) {
   size_t pos = 0;
   while (pos < query.size()) {
@@ -250,8 +214,12 @@ class QiSchemeFactory : public CefSchemeHandlerFactory {
           std::string mime = MimeForPath(icon);
           if (!icon.empty() && IsRasterImageMime(mime)) {
             std::string bytes;
-            if (ReadRegularFileBounded(icon, &bytes, kMaxIconAssetBytes)) {
-              return new MemoryResourceHandler(std::move(bytes), std::move(mime), 200);
+            bool existed = false;
+            if (ReadRegularFileNoFollow(icon, &bytes, &existed, kMaxIconAssetBytes) && existed) {
+              std::string detected = DetectSafeRasterImageMime(bytes);
+              if (!detected.empty()) {
+                return new MemoryResourceHandler(std::move(bytes), std::move(detected), 200);
+              }
             }
           }
         }
@@ -280,7 +248,10 @@ class QiSchemeFactory : public CefSchemeHandlerFactory {
                 bool existed = false;
                 if (ReadRegularFileNoFollow(p.picture, &bytes, &existed, kMaxIconAssetBytes) &&
                     existed && !bytes.empty()) {
-                  return new MemoryResourceHandler(std::move(bytes), "image/png", 200);
+                  std::string detected = DetectSafeRasterImageMime(bytes);
+                  if (!detected.empty()) {
+                    return new MemoryResourceHandler(std::move(bytes), std::move(detected), 200);
+                  }
                 }
               }
             }

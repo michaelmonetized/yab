@@ -152,6 +152,13 @@ class Parser {
   explicit Parser(const std::string& src) : s_(src) {}
 
   bool Parse(JsonValue* out, std::string* err) {
+    // Strip optional UTF-8 BOM (common in Chromium extension manifest.json / messages.json).
+    if (pos_ == 0 && s_.size() >= 3 &&
+        static_cast<unsigned char>(s_[0]) == 0xEF &&
+        static_cast<unsigned char>(s_[1]) == 0xBB &&
+        static_cast<unsigned char>(s_[2]) == 0xBF) {
+      pos_ = 3;
+    }
     SkipWs();
     if (!ParseValue(out, 0)) {
       if (err) *err = err_;

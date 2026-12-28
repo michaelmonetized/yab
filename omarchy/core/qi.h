@@ -32,14 +32,7 @@ void Notify(const std::string& title, const std::string& body);
 void ApplyTheme(CefRefPtr<CefRequestContext> ctx);
 
 // ---- real Chrome profiles (profiles.cc) ------------------------------------
-struct ChromeProfile {
-  std::string dir;        // "Default", "Profile 1"
-  std::string name;       // "Michael"
-  std::string gaia_name;  // "Michael Monetized"
-  std::string avatar;     // chrome://theme/IDR_PROFILE_AVATAR_26
-  std::string picture;    // <dir>/Google Profile Picture.png if present
-  uint32_t color = 0;     // profile_highlight_color (ARGB), 0 for none
-};
+// struct ChromeProfile is declared CEF-free in profile_compat.h.
 
 std::vector<ChromeRoot> KnownRoots();
 ChromeRoot RootById(const std::string& id);

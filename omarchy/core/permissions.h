@@ -72,7 +72,12 @@ class PermissionStore {
   std::map<std::string, PermDecision> screen_share_sites_;
 };
 
-// Sanitizes a profile folder name into a safe single filename component.
+inline constexpr size_t kMaxPermissionOrigins = 2048;
+inline constexpr size_t kMaxPermissionStoreBytes = 2 * 1024 * 1024;
+inline constexpr size_t kMaxChromiumPrefsReadBytes = 16 * 1024 * 1024;
+
+// Sanitizes a profile folder name into a collision-free, NAME_MAX-safe single filename component.
+// Returns "" (fail closed) on invalid state_dir or invalid non-empty profile_dir.
 std::string PermissionStoreFilePath(const std::string& state_dir, const std::string& profile_dir);
 
 }  // namespace qi

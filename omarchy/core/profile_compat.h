@@ -2,10 +2,22 @@
 // per-root workspace state helpers, and subprocess env sanitization.
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
+#include "chrome_data.h"
+
 namespace qi {
+
+struct ChromeProfile {
+  std::string dir;        // "Default", "Profile 1"
+  std::string name;       // "Michael"
+  std::string gaia_name;  // "Michael Monetized"
+  std::string avatar;     // chrome://theme/IDR_PROFILE_AVATAR_26
+  std::string picture;    // <dir>/Google Profile Picture.png if present
+  uint32_t color = 0;     // profile_highlight_color (ARGB), 0 for none
+};
 
 struct KeyringIdentity {
   std::string app_name;        // "chromium", "chrome", "brave"
@@ -121,5 +133,50 @@ bool MigrateLegacyWorkspaceIfNeeded(const std::string& state_dir,
 
 // Build a clean child environ array stripping all QI_KEYRING_* variables.
 std::vector<std::string> BuildSpawnEnv(char* const* envp);
+
+// CEF-free hardened Chrome profile, bookmark, extension, history, and favicon readers
+// (shared by profiles.cc, chrome_data.cc, scheme.cc, main.cc, and qi-tests).
+inline constexpr uint64_t kMaxChromeSqliteCopyBytes = 128ull * 1024ull * 1024ull;
+inline constexpr uint64_t kMaxChromeWalCopyBytes = 64ull * 1024ull * 1024ull;
+inline constexpr size_t kMaxFaviconBlobBytes = 2 * 1024 * 1024;
+inline constexpr size_t kMaxBookmarkNodes = 50000;
+inline constexpr int kMaxBookmarkDepth = 48;
+
+// Detects safe raster image MIME strictly from magic bytes & minimum lengths.
+// Returns "" for SVG, HTML, truncated, or unrecognized payloads.
+std::string DetectSafeRasterImageMime(const std::string& bytes);
+
+bool HasRegularNonSymlinkLocalState(const std::string& root_dir);
+std::vector<ChromeProfile> ListChromeProfilesInDir(const std::string& dir,
+                                                   bool* local_state_absent_out = nullptr);
+std::string LastUsedProfileInDir(const std::string& dir);
+
+std::vector<HistoryEntry> QueryChromeHistoryFromDir(const std::string& data_dir,
+                                                    const std::string& state_dir,
+                                                    const std::string& profile_dir,
+                                                    const std::string& query = "",
+                                                    int limit = 100);
+
+bool ReadChromeFaviconBytesFromDir(const std::string& data_dir,
+                                   const std::string& state_dir,
+                                   const std::string& profile_dir,
+                                   const std::string& page_url,
+                                   std::string* bytes_out,
+                                   std::string* mime_out);
+
+std::vector<BookmarkEntry> ReadChromeBookmarksFromDir(const std::string& data_dir,
+                                                      const std::string& profile_dir);
+
+std::string SanitizeExtensionPopupPath(const std::string& raw);
+std::string ResolveSafeExtensionIcon(const std::string& ext_dir, const std::string& raw_rel);
+
+std::vector<InstalledExtension> ReadChromeExtensionsFromDir(
+    const std::string& data_dir,
+    const std::string& profile_dir,
+    const std::vector<std::string>& unpacked_ext_dirs);
+
+// Removes all generation-stamped SQLite snapshot files & this process's db-cache/p-<pid> dir.
+// Call after CefShutdown() (once IO-thread favicon readers have stopped) and between tests.
+void CleanupSqliteSnapshotCache();
 
 }  // namespace qi

@@ -76,51 +76,94 @@ static bool Dot(const char* name) {
 }
 
 // A directory of nothing but empty directories. A symlink is content, and
-// it is not followed.
-static bool StubDir(const std::string& path) {
-  if (!RealDir(path)) return false;
-  DIR* d = opendir(path.c_str());
-  if (!d) return false;
-  bool stub = true;
-  while (dirent* ent = readdir(d)) {
-    if (Dot(ent->d_name)) continue;
-    if (!StubDir(path + "/" + ent->d_name)) {
-      stub = false;
-      break;
-    }
-  }
-  closedir(d);
-  return stub;
-}
+// it is not followed. Uses openat(O_DIRECTORY|O_NOFOLLOW) + close-before-recurse
+// with bounded depth so symlinks and deep trees cannot cause TOCTOU or EMFILE.
+static constexpr int kMaxLegacyMigrationDepth = 64;
 
-static bool RemoveStub(const std::string& path) {
-  if (!RealDir(path)) return false;
-  DIR* d = opendir(path.c_str());
-  if (!d) return false;
+static bool StubDirAt(int dirfd, int depth) {
+  if (dirfd < 0 || depth > kMaxLegacyMigrationDepth) return false;
+  int dup_fd = ::fcntl(dirfd, F_DUPFD_CLOEXEC, 3);
+  if (dup_fd < 0) return false;
+  DIR* d = ::fdopendir(dup_fd);
+  if (!d) {
+    ::close(dup_fd);
+    return false;
+  }
   std::vector<std::string> kids;
-  while (dirent* ent = readdir(d)) {
+  while (dirent* ent = ::readdir(d)) {
     if (Dot(ent->d_name)) continue;
     kids.emplace_back(ent->d_name);
   }
-  closedir(d);
-  for (auto& name : kids) {
-    if (!RemoveStub(path + "/" + name)) return false;
+  ::closedir(d);
+
+  for (const auto& name : kids) {
+    int child_fd = ::openat(dirfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (child_fd < 0) return false;
+    bool ok = StubDirAt(child_fd, depth + 1);
+    ::close(child_fd);
+    if (!ok) return false;
   }
-  return rmdir(path.c_str()) == 0;
+  return true;
 }
 
-static bool MergeDirs(const std::string& from, const std::string& to);
+static bool StubDir(const std::string& path) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+  bool ok = StubDirAt(fd, 0);
+  ::close(fd);
+  return ok;
+}
 
-static bool Relocate(const std::string& from, const std::string& to) {
+static bool RemoveStubAt(int dirfd, int depth) {
+  if (dirfd < 0 || depth > kMaxLegacyMigrationDepth) return false;
+  int dup_fd = ::fcntl(dirfd, F_DUPFD_CLOEXEC, 3);
+  if (dup_fd < 0) return false;
+  DIR* d = ::fdopendir(dup_fd);
+  if (!d) {
+    ::close(dup_fd);
+    return false;
+  }
+  std::vector<std::string> kids;
+  while (dirent* ent = ::readdir(d)) {
+    if (Dot(ent->d_name)) continue;
+    kids.emplace_back(ent->d_name);
+  }
+  ::closedir(d);
+
+  for (const auto& name : kids) {
+    int child_fd = ::openat(dirfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (child_fd < 0) return false;
+    bool ok = RemoveStubAt(child_fd, depth + 1);
+    ::close(child_fd);
+    if (!ok || ::unlinkat(dirfd, name.c_str(), AT_REMOVEDIR) != 0) return false;
+  }
+  return true;
+}
+
+static bool RemoveStub(const std::string& path) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+  bool ok = RemoveStubAt(fd, 0);
+  ::close(fd);
+  if (!ok) return false;
+  return ::rmdir(path.c_str()) == 0;
+}
+
+static bool MergeDirs(const std::string& from, const std::string& to, int depth = 0);
+
+static bool Relocate(const std::string& from, const std::string& to, int depth = 0) {
   auto slash = to.find_last_of('/');
   if (slash != std::string::npos) {
     std::string parent = to.substr(0, slash);
-    if (!DirCreationBlocked(parent)) MakeDirs(parent);
+    if (DirCreationBlocked(parent) || !MakeDirs(parent)) {
+      if (Exists(from) && !Exists(to)) BlockDirCreation(to);
+      return false;
+    }
   }
   if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) return true;
   if (errno == ENOENT) return true;
   if ((errno == EEXIST || errno == ENOTEMPTY) && RealDir(from) && RealDir(to)) {
-    return MergeDirs(from, to);
+    return MergeDirs(from, to, depth + 1);
   }
   std::cerr << "qi-cef: couldn't move " << from << " to " << to << ": " << strerror(errno)
             << "\n";
@@ -161,7 +204,7 @@ static bool MoveSqliteGroup(const std::string& from, const std::string& to, cons
     if (!Listed(src) || Listed(dst)) continue;
     if (!Relocate(src, dst)) {
       for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
-        renameat2(AT_FDCWD, it->second.c_str(), AT_FDCWD, it->first.c_str(), 0);
+        renameat2(AT_FDCWD, it->second.c_str(), AT_FDCWD, it->first.c_str(), RENAME_NOREPLACE);
       }
       return false;
     }
@@ -170,9 +213,19 @@ static bool MoveSqliteGroup(const std::string& from, const std::string& to, cons
   return true;
 }
 
-static bool MergeDirs(const std::string& from, const std::string& to) {
-  DIR* d = opendir(from.c_str());
-  if (!d) return false;
+static bool MergeDirs(const std::string& from, const std::string& to, int depth) {
+  if (depth > kMaxLegacyMigrationDepth) return false;
+  int to_fd = ::open(to.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (to_fd < 0) return false;
+  ::close(to_fd);
+
+  int from_fd = ::open(from.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (from_fd < 0) return false;
+  DIR* d = ::fdopendir(from_fd);
+  if (!d) {
+    ::close(from_fd);
+    return false;
+  }
   std::vector<std::string> kids;
   while (dirent* ent = readdir(d)) {
     if (Dot(ent->d_name)) continue;
@@ -206,12 +259,12 @@ static bool MergeDirs(const std::string& from, const std::string& to) {
     const std::string dst = to + "/" + base;
     if (!Listed(src)) continue;
     if (!Listed(dst)) {
-      ok = Relocate(src, dst) && ok;
+      ok = Relocate(src, dst, depth + 1) && ok;
     } else if (RealDir(src) && RealDir(dst)) {
       if (StubDir(dst) && RemoveStub(dst))
-        ok = Relocate(src, dst) && ok;
+        ok = Relocate(src, dst, depth + 1) && ok;
       else if (RealDir(dst))
-        ok = MergeDirs(src, dst) && ok;
+        ok = MergeDirs(src, dst, depth + 1) && ok;
     }
   }
   rmdir(from.c_str());
@@ -233,20 +286,27 @@ static void MoveIfAbsent(const std::string& from, const std::string& to) {
 }
 
 void MigrateLegacyDirs() {
-  MakeDirs(StateDir());
-  const std::string lock_path = StateDir() + "/migrate.lock";
-  int lock = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-  if (lock >= 0) {
-    bool got = false;
-    for (int i = 0; i < 600 && !got; ++i) {
-      if (flock(lock, LOCK_EX | LOCK_NB) == 0) got = true;
-      else usleep(50000);
-    }
-    if (!got) {
-      std::cerr << "qi-cef: another launch is still moving the old folders\n";
-      ::close(lock);
-      return;
-    }
+  const std::string st_dir = StateDir();
+  if (!MakeDirs(st_dir)) return;
+  int st_dirfd = ::open(st_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (st_dirfd < 0) return;
+  int lock = ::openat(st_dirfd, "migrate.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+  ::close(st_dirfd);
+  if (lock < 0) return;
+  struct stat lst {};
+  if (::fstat(lock, &lst) != 0 || !S_ISREG(lst.st_mode) || ::fchmod(lock, 0600) != 0) {
+    ::close(lock);
+    return;
+  }
+  bool got = false;
+  for (int i = 0; i < 600 && !got; ++i) {
+    if (flock(lock, LOCK_EX | LOCK_NB) == 0) got = true;
+    else usleep(50000);
+  }
+  if (!got) {
+    std::cerr << "qi-cef: another launch is still moving the old folders\n";
+    ::close(lock);
+    return;
   }
   const std::string cfg = XdgDir("XDG_CONFIG_HOME", ".config");
   const std::string data = XdgDir("XDG_DATA_HOME", ".local/share");
@@ -264,7 +324,7 @@ void MigrateLegacyDirs() {
     for (auto& [from, to] : pairs) {
       if (Exists(from) && !Exists(to)) BlockDirCreation(to);
     }
-    if (lock >= 0) ::close(lock);
+    ::close(lock);
     return;
   }
   MoveIfAbsent(cfg + "/omaweb", cfg + "/qi");
@@ -276,14 +336,14 @@ void MigrateLegacyDirs() {
   MoveIfAbsent(cache + "/qi/omaweb", cache + "/qi/qi");
   MoveIfAbsent(data + "/qi/qi/QtWebEngine/omaweb", data + "/qi/qi/QtWebEngine/qi");
   MoveIfAbsent(cache + "/qi/qi/QtWebEngine/omaweb", cache + "/qi/qi/QtWebEngine/qi");
-  if (lock >= 0) ::close(lock);
+  ::close(lock);
 }
 
-static std::string ReadFile(const std::string& path) {
-  std::ifstream f(path);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
+static std::string ReadFileBoundedNoFollow(const std::string& path) {
+  std::string out;
+  bool existed = false;
+  if (!ReadRegularFileNoFollow(path, &out, &existed, 16 * 1024 * 1024) || !existed) return "";
+  return out;
 }
 
 // ---- roots ------------------------------------------------------------------
@@ -315,7 +375,9 @@ static std::vector<ChromeRoot> AllRoots() {
 std::vector<ChromeRoot> KnownRoots() {
   std::vector<ChromeRoot> out;
   for (auto& r : AllRoots()) {
-    if (r.id != "qi" && Exists(r.dir + "/Local State")) out.push_back(r);
+    if (r.id != "qi" && IsDirectory(r.dir) && HasRegularNonSymlinkLocalState(r.dir)) {
+      out.push_back(r);
+    }
   }
   if (out.empty()) out.push_back(AllRoots().back());
   return out;
@@ -357,7 +419,9 @@ void SetSnapshotMode(bool snap, const std::string& reason) {
   g_snapshot_reason = reason;
 }
 std::string SnapshotReason() { return g_snapshot_reason; }
-void SetStartupProfile(const std::string& dir) { g_startup_profile = dir; }
+void SetStartupProfile(const std::string& dir) {
+  g_startup_profile = ValidateProfileFolderName(dir) ? dir : "Default";
+}
 const std::string& StartupProfile() { return g_startup_profile; }
 static bool g_wayland_session = false;
 const std::vector<std::string>& UnpackedExtensionDirs() { return g_unpacked_ext_dirs; }
@@ -368,51 +432,17 @@ void SetWaylandSession(bool wayland) { g_wayland_session = wayland; }
 // ---- profiles ---------------------------------------------------------------
 
 static std::vector<ChromeProfile> ProfilesInDir(const std::string& dir) {
-  std::vector<ChromeProfile> out;
-  auto v = CefParseJSON(ReadFile(dir + "/Local State"), JSON_PARSER_RFC);
-  CefRefPtr<CefDictionaryValue> cache;
-  CefRefPtr<CefListValue> order;
-  if (v && v->GetType() == VTYPE_DICTIONARY) {
-    auto profile = v->GetDictionary()->GetDictionary("profile");
-    if (profile) {
-      cache = profile->GetDictionary("info_cache");
-      order = profile->GetList("profiles_order");
+  bool local_state_absent = false;
+  auto out = ListChromeProfilesInDir(dir, &local_state_absent);
+  if (out.empty() && local_state_absent) {
+    // Synthesize "Default" ONLY when Local State was legitimately absent (e.g. fresh --browser=qi)
+    // and dir/Default is not a symlink.
+    struct stat dst {};
+    const std::string def_path = dir + "/Default";
+    if (::lstat(def_path.c_str(), &dst) != 0 || !S_ISLNK(dst.st_mode)) {
+      out.push_back({"Default", "Default"});
     }
   }
-  std::vector<std::string> dirs;
-  for (size_t i = 0; order && i < order->GetSize(); ++i)
-    dirs.push_back(order->GetString(i));
-  if (cache) {
-    CefDictionaryValue::KeyList keys;
-    cache->GetKeys(keys);
-    for (auto& k : keys) {
-      bool seen = false;
-      for (auto& d : dirs) seen |= d == k.ToString();
-      if (!seen) dirs.push_back(k);
-    }
-  }
-  if (dirs.empty() && IsDirectory(dir + "/Default")) dirs.push_back("Default");
-  for (auto& d : dirs) {
-    if (d.empty() || d.find('/') != std::string::npos || d == "." || d == "..") continue;
-    if (!IsDirectory(dir + "/" + d)) continue;
-    ChromeProfile p;
-    p.dir = d;
-    p.name = d;
-    if (cache) {
-      if (auto e = cache->GetDictionary(d)) {
-        std::string n = e->GetString("name");
-        if (!n.empty()) p.name = n;
-        p.gaia_name = e->GetString("gaia_name");
-        p.avatar = e->GetString("avatar_icon");
-        if (e->HasKey("profile_highlight_color"))
-          p.color = static_cast<uint32_t>(e->GetInt("profile_highlight_color"));
-      }
-    }
-    std::string pic = dir + "/" + d + "/Google Profile Picture.png";
-    if (Exists(pic)) p.picture = pic;
-    out.push_back(p);
-  }
-  if (out.empty()) out.push_back({"Default", "Default"});
   return out;
 }
 
@@ -451,7 +481,7 @@ std::string ProfileLabel(const std::string& dir) {
 
 std::vector<Space> Spaces() {
   std::vector<Space> out;
-  auto v = CefParseJSON(ReadFile(WorkspaceStateDir() + "/workspace.json"),
+  auto v = CefParseJSON(ReadFileBoundedNoFollow(WorkspaceStateDir() + "/workspace.json"),
                         JSON_PARSER_RFC);
   if (v && v->GetType() == VTYPE_DICTIONARY) {
     auto list = v->GetDictionary()->GetList("spaces");
@@ -460,7 +490,7 @@ std::vector<Space> Spaces() {
       if (!d) continue;
       Space s{d->GetString("id"), d->GetString("name"),
               d->GetString("profile")};
-      if (s.profile.empty()) s.profile = "Default";
+      if (s.profile.empty() || !ValidateProfileFolderName(s.profile)) s.profile = "Default";
       out.push_back(s);
     }
   }
@@ -501,12 +531,17 @@ std::string ResolveSpaceSwitch(const std::string& selector) {
 }
 
 bool KnownProfileFolder(const ChromeRoot& root, const std::string& dir) {
-  if (dir.empty() || dir.find('/') != std::string::npos || dir.find('\\') != std::string::npos ||
-      dir == "." || dir == "..")
-    return false;
+  if (!ValidateProfileFolderName(dir)) return false;
   const std::string base =
       (root.id == g_root.id && !g_data_dir.empty()) ? g_data_dir : root.dir;
-  if (!IsDirectory(base + "/" + dir)) return false;
+  if (base.empty()) return false;
+  int base_fd = ::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (base_fd < 0) return false;
+  struct stat st {};
+  const bool is_real_dir =
+      (::fstatat(base_fd, dir.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode));
+  ::close(base_fd);
+  if (!is_real_dir) return false;
   for (auto& p : ProfilesIn(root)) {
     if (p.dir == dir) return true;
   }
@@ -550,7 +585,7 @@ CefRefPtr<CefRequestContext> ContextFor(const std::string& raw) {
   auto it = m.find(dir);
   if (it != m.end()) return it->second;
   CefRefPtr<CefRequestContext> ctx;
-  if (dir == g_startup_profile) {
+  if (dir == g_startup_profile || g_data_dir.empty()) {
     // CefSettings.cache_path is this profile's folder.
     ctx = CefRequestContext::GetGlobalContext();
     ApplyTheme(ctx);

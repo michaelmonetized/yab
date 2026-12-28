@@ -74,6 +74,30 @@ bool HasControlOrInvisibleUnicode(const std::string& s) {
   return false;
 }
 
+bool HasUnsafePathChars(const std::string& s) {
+  const size_t n = s.size();
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x20 || b0 == 0x7f) return true;
+    if (b0 == 0xC2 && i + 1 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      if (b1 >= 0x80 && b1 <= 0x9F) return true;  // C1 control characters
+    } else if (b0 == 0xE2 && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      // U+200E..U+200F (LRM/RLM), U+2028..U+2029 (line/para sep), U+202A..U+202E (bidi overrides)
+      if (b1 == 0x80 && ((b2 == 0x8E || b2 == 0x8F) || (b2 >= 0xA8 && b2 <= 0xAE))) {
+        return true;
+      }
+      // U+2066..U+2069 (bidi isolates)
+      if (b1 == 0x81 && (b2 >= 0xA6 && b2 <= 0xA9)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool HasDotOrDotDotComponent(const std::string& path) {
   size_t pos = 0;
   while (pos < path.size()) {
@@ -2164,6 +2188,7 @@ std::vector<std::string> BuildSanitizedChildEnv(char* const* parent_env,
     // shell-startup, OpenSSL-module, and runtime injection vars while preserving user API keys,
     // OAuth/keyring/desktop/GPG/1Password/secret-tool vars, proxy vars, and NODE_EXTRA_CA_CERTS.
     static constexpr const char* kExactKeys[] = {
+        "WAYLAND_SOCKET",
         "ELECTRON_RUN_AS_NODE",
         "APPDIR",
         "APPIMAGE",
@@ -2253,6 +2278,749 @@ std::vector<std::string> BuildSanitizedChildEnv(char* const* parent_env,
   if (clean_path.empty()) clean_path = "/usr/local/bin:/usr/bin:/bin";
   out.push_back("PATH=" + clean_path);
   return out;
+}
+
+std::vector<std::string> BuildSanitizedClipboardChildEnv(char* const* parent_env,
+                                                         const std::string& child_path) {
+  std::vector<std::string> out;
+  auto is_allowed_key = [](const std::string& key) -> bool {
+    if (key.empty() || !IsValidEnvVarName(key)) return false;
+    static constexpr const char* kAllowedKeys[] = {
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+        "TMPDIR",
+        "XDG_ACTIVATION_TOKEN",
+        "DESKTOP_STARTUP_ID",
+        "WL_SEAT",
+        "LANG",
+        "TZ",
+    };
+    for (const char* k : kAllowedKeys) {
+      if (key == k) return true;
+    }
+    if (key.rfind("LC_", 0) == 0 && key.size() > 3) return true;
+    return false;
+  };
+
+  if (parent_env) {
+    for (size_t i = 0; parent_env[i] != nullptr; ++i) {
+      std::string entry(parent_env[i]);
+      size_t eq = entry.find('=');
+      if (eq == std::string::npos || eq == 0) continue;
+      std::string key = entry.substr(0, eq);
+      if (is_allowed_key(key)) out.push_back(std::move(entry));
+    }
+  }
+
+  std::string clean_path;
+  for (const auto& d : SplitPathListLocal(child_path)) {
+    if (!IsSafePathDirEntryLocal(d)) continue;
+    if (!clean_path.empty()) clean_path.push_back(':');
+    clean_path += d;
+  }
+  if (clean_path.empty()) clean_path = "/usr/local/bin:/usr/bin:/bin";
+  out.push_back("PATH=" + clean_path);
+  return out;
+}
+
+std::vector<std::string> BuildSanitizedDesktopChildEnv(
+    char* const* parent_env,
+    const std::string& child_path,
+    const std::vector<std::string>& extra_strip_keys) {
+  std::vector<std::string> base = BuildSanitizedChildEnv(parent_env, child_path);
+  std::vector<std::string> out;
+  out.reserve(base.size());
+
+  auto has_suffix = [](const std::string& s, const char* suf) -> bool {
+    size_t slen = std::strlen(suf);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suf) == 0;
+  };
+
+  auto is_secret_key = [&](const std::string& key) -> bool {
+    for (const auto& extra : extra_strip_keys) {
+      if (!extra.empty() && key == extra) return true;
+    }
+    std::string up = key;
+    for (char& c : up) {
+      if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    static constexpr const char* kExactSecretKeys[] = {
+        "QI_AGENT_API_KEY",
+        "OMAWEB_AGENT_API_KEY",
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "NPM_TOKEN",
+        "HF_TOKEN",
+        "HUGGINGFACE_TOKEN",
+        "GITLAB_TOKEN",
+        "VERCEL_TOKEN",
+        "VAULT_TOKEN",
+        "BW_SESSION",
+        "PGPASSWORD",
+        "MYSQL_PWD",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "QI_N_TITLE",
+        "QI_N_BODY",
+        "API_KEY",
+        "SECRET",
+        "SECRET_KEY",
+        "ACCESS_TOKEN",
+        "AUTH_TOKEN",
+        "PRIVATE_KEY",
+        "PASSWORD",
+    };
+    for (const char* k : kExactSecretKeys) {
+      if (up == k) return true;
+    }
+    static constexpr const char* kSecretSuffixes[] = {
+        "_API_KEY",
+        "_SECRET",
+        "_SECRET_KEY",
+        "_ACCESS_TOKEN",
+        "_AUTH_TOKEN",
+        "_PRIVATE_KEY",
+        "_PASSWORD",
+        "_API_TOKEN",
+        "_BOT_TOKEN",
+        "_SESSION_TOKEN",
+        "_REFRESH_TOKEN",
+        "_BEARER_TOKEN",
+        "_PASSWD",
+        "_PASSPHRASE",
+        "_CREDENTIALS",
+        "_CREDENTIAL",
+    };
+    for (const char* suf : kSecretSuffixes) {
+      if (has_suffix(up, suf)) return true;
+    }
+    return false;
+  };
+
+  for (auto& entry : base) {
+    size_t eq = entry.find('=');
+    if (eq == std::string::npos || eq == 0) continue;
+    std::string key = entry.substr(0, eq);
+    if (is_secret_key(key)) continue;
+    out.push_back(std::move(entry));
+  }
+  return out;
+}
+
+bool IsExecutablePathSafe(const std::string& path) { return IsExecutableFileLocal(path); }
+
+bool IsSafeHomeDir(const std::string& path) {
+  return IsUsableHomeDirLocal(path, /*allow_colon=*/true);
+}
+
+std::string BuildCleanBinarySearchPath(const std::string& search_path_override) {
+  if (!search_path_override.empty()) {
+    std::string clean;
+    for (const auto& d : SplitPathListLocal(search_path_override)) {
+      if (!IsSafePathDirEntryLocal(d)) continue;
+      if (!clean.empty()) clean.push_back(':');
+      clean += d;
+    }
+    return clean;  // Strictly NO fallback to /usr/bin when caller supplies override.
+  }
+  return BuildDefaultKeyCmdPath();
+}
+
+bool ValidateExternalOpenPath(const std::string& raw_path,
+                              ExternalOpenKind kind,
+                              std::string* canonical_out) {
+  if (canonical_out) canonical_out->clear();
+  if (raw_path.empty() || raw_path.size() > 4096 || raw_path[0] != '/') return false;
+  // Reject trailing '/' on non-root paths so POSIX lstat("symlink/") can never follow a symlink.
+  if (raw_path.size() > 1 && raw_path.back() == '/') return false;
+  if (HasUnsafePathChars(raw_path) || HasDotOrDotDotComponent(raw_path)) return false;
+
+  struct stat pre_st {};
+  if (::lstat(raw_path.c_str(), &pre_st) != 0 || S_ISLNK(pre_st.st_mode)) return false;
+  const bool pre_type_ok = (kind == ExternalOpenKind::FileOnly) ? S_ISREG(pre_st.st_mode)
+                                                                : S_ISDIR(pre_st.st_mode);
+  if (!pre_type_ok) return false;
+
+  std::error_code ec;
+  fs::path canon = fs::canonical(fs::path(raw_path), ec);
+  if (ec || canon.empty()) return false;
+  std::string canon_str = canon.string();
+  if (canon_str.empty() || canon_str.size() > 4096 || canon_str[0] != '/' ||
+      HasUnsafePathChars(canon_str) || HasDotOrDotDotComponent(canon_str)) {
+    return false;
+  }
+  if (canon_str.size() > 1 && canon_str.back() == '/') return false;
+
+  struct stat canon_st {};
+  if (::lstat(canon_str.c_str(), &canon_st) != 0 || S_ISLNK(canon_st.st_mode)) return false;
+  const bool canon_type_ok = (kind == ExternalOpenKind::FileOnly) ? S_ISREG(canon_st.st_mode)
+                                                                  : S_ISDIR(canon_st.st_mode);
+  if (!canon_type_ok) return false;
+  if (pre_st.st_dev != canon_st.st_dev || pre_st.st_ino != canon_st.st_ino) return false;
+
+  if (canonical_out) *canonical_out = std::move(canon_str);
+  return true;
+}
+
+bool SpawnDetachedProcess(const std::string& exec_path,
+                          const std::vector<std::string>& argv,
+                          const std::vector<std::string>& env_storage,
+                          const std::string& work_dir,
+                          int exec_wait_ms,
+                          int* err_out) {
+  if (err_out) *err_out = 0;
+  if (exec_path.empty() || exec_path[0] != '/' || argv.empty() || !IsExecutableFileLocal(exec_path)) {
+    if (err_out) *err_out = ENOENT;
+    return false;
+  }
+
+  int raw_pipe[2] = {-1, -1};
+  if (::pipe2(raw_pipe, O_CLOEXEC) != 0) {
+    if (err_out) *err_out = errno;
+    return false;
+  }
+  ScopedFdClose err_read{raw_pipe[0]};
+  ScopedFdClose err_write{raw_pipe[1]};
+
+  ScopedFdClose devnull{::open("/dev/null", O_RDWR | O_CLOEXEC)};
+  if (devnull.fd < 0) {
+    if (err_out) *err_out = errno;
+    return false;
+  }
+
+  if (!RelocateFdAboveStdio(&err_read.fd) || !RelocateFdAboveStdio(&err_write.fd) ||
+      !RelocateFdAboveStdio(&devnull.fd)) {
+    if (err_out) *err_out = EMFILE;
+    return false;
+  }
+
+  // Build mutable argv/envp buffers and fallback_max_fd AFTER opening/relocating FDs, BEFORE fork().
+  std::vector<std::string> argv_copy = argv;
+  std::vector<char*> argv_ptrs;
+  argv_ptrs.reserve(argv_copy.size() + 1);
+  for (auto& a : argv_copy) argv_ptrs.push_back(a.data());
+  argv_ptrs.push_back(nullptr);
+
+  std::vector<std::string> env_copy = env_storage;
+  std::vector<char*> envp_ptrs;
+  envp_ptrs.reserve(env_copy.size() + 1);
+  for (auto& e : env_copy) envp_ptrs.push_back(e.data());
+  envp_ptrs.push_back(nullptr);
+
+  std::string safe_cwd = IsUsableHomeDirLocal(work_dir, /*allow_colon=*/true) ? work_dir : "/";
+  const char* exec_cstr = exec_path.c_str();
+  const char* cwd_cstr = safe_cwd.c_str();
+  char* const* argv_cptr = argv_ptrs.data();
+  char* const* envp_cptr = envp_ptrs.data();
+  const int child_err_fd = err_write.fd;
+  const int child_null_fd = devnull.fd;
+  const int fallback_max_fd = ComputeFallbackMaxFdLocal();
+
+  auto encode_err_byte = [](int e) -> uint8_t {
+    return (e > 0 && e <= 255) ? static_cast<uint8_t>(e) : static_cast<uint8_t>(EIO);
+  };
+
+  pid_t mid = ::fork();
+  if (mid < 0) {
+    if (err_out) *err_out = errno;
+    return false;
+  }
+
+  if (mid == 0) {
+    pid_t grand = ::fork();
+    if (grand < 0) {
+      uint8_t code = encode_err_byte(errno);
+      if (::write(child_err_fd, &code, 1) < 0) {}
+      ::_exit(1);
+    }
+    if (grand > 0) {
+      ::_exit(0);
+    }
+
+    // Grandchild (detached from parent process & session; strictly async-signal-safe syscalls).
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    ::sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
+    ::signal(SIGPIPE, SIG_DFL);
+    ::signal(SIGTERM, SIG_DFL);
+    ::signal(SIGINT, SIG_DFL);
+    ::signal(SIGHUP, SIG_DFL);
+    ::signal(SIGQUIT, SIG_DFL);
+    ::signal(SIGCHLD, SIG_DFL);
+
+    auto report_and_exit = [&](int fd, int e, int exit_code) {
+      uint8_t code = encode_err_byte(e);
+      if (::write(fd, &code, 1) < 0) {}
+      ::_exit(exit_code);
+    };
+
+    if (::setsid() < 0) {
+      report_and_exit(child_err_fd, errno, 126);
+    }
+
+    auto safe_dup2 = [](int oldfd, int newfd) -> bool {
+      int rc = -1;
+      do {
+        rc = ::dup2(oldfd, newfd);
+      } while (rc < 0 && errno == EINTR);
+      return rc >= 0;
+    };
+
+    // FIRST bind stdio (0, 1, 2) to /dev/null BEFORE touching FD 3 (in case child_null_fd == 3).
+    if (!safe_dup2(child_null_fd, STDIN_FILENO) || !safe_dup2(child_null_fd, STDOUT_FILENO) ||
+        !safe_dup2(child_null_fd, STDERR_FILENO)) {
+      report_and_exit(child_err_fd, errno, 126);
+    }
+
+    // SECOND relocate exec-error pipe write end to FD 3 with FD_CLOEXEC set.
+    constexpr int kExecErrFd = 3;
+    if (child_err_fd != kExecErrFd) {
+      if (!safe_dup2(child_err_fd, kExecErrFd)) {
+        report_and_exit(child_err_fd, errno, 126);
+      }
+    }
+    if (::fcntl(kExecErrFd, F_SETFD, FD_CLOEXEC) != 0) {
+      report_and_exit(kExecErrFd, errno, 126);
+    }
+
+    // THIRD close all FDs >= 4 so only 0/1/2 (/dev/null) and FD 3 (O_CLOEXEC error pipe) survive.
+    bool closed_all = false;
+#ifdef SYS_close_range
+    if (::syscall(SYS_close_range, 4U, ~0U, 0U) == 0) {
+      closed_all = true;
+    }
+#endif
+    if (!closed_all) {
+      for (int fd = 4; fd < fallback_max_fd; ++fd) {
+        ::close(fd);
+      }
+    }
+
+    if (::chdir(cwd_cstr) != 0 && ::chdir("/") != 0) {
+      report_and_exit(kExecErrFd, errno, 126);
+    }
+    ::execve(exec_cstr, argv_cptr, envp_cptr);
+    report_and_exit(kExecErrFd, errno, 127);
+  }
+
+  // Parent: close child-bound ends immediately and reap intermediate child FIRST (zero zombies).
+  err_write.Close();
+  devnull.Close();
+
+  int mid_status = 0;
+  pid_t wr = -1;
+  do {
+    wr = ::waitpid(mid, &mid_status, 0);
+  } while (wr < 0 && errno == EINTR);
+  const bool mid_ok =
+      (wr == mid && WIFEXITED(mid_status) && WEXITSTATUS(mid_status) == 0);
+
+  const int wait_ms = std::clamp(exec_wait_ms, 50, 10000);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+  while (true) {
+    auto now = std::chrono::steady_clock::now();
+    int rem = 0;
+    if (now < deadline) {
+      auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      rem = static_cast<int>(std::clamp<int64_t>(ms, 1, 10000));
+    }
+    struct pollfd pfd {};
+    pfd.fd = err_read.fd;
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, rem);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      if (err_out) *err_out = errno;
+      return false;
+    }
+    if (pr == 0) {
+      if (err_out) *err_out = ETIMEDOUT;
+      return false;
+    }
+    uint8_t code = 0;
+    ssize_t n = -1;
+    do {
+      n = ::read(err_read.fd, &code, 1);
+    } while (n < 0 && errno == EINTR);
+    if (n == 0) {
+      if (!mid_ok) {
+        if (err_out) *err_out = ECHILD;
+        return false;
+      }
+      return true;  // O_CLOEXEC EOF: execve succeeded cleanly.
+    }
+    if (n > 0) {
+      if (err_out) *err_out = static_cast<int>(code);
+      return false;
+    }
+    if (err_out) *err_out = errno;
+    return false;
+  }
+}
+
+bool OpenExternalPathHardened(const std::string& raw_path,
+                              ExternalOpenKind kind,
+                              const std::vector<std::string>& extra_strip_keys,
+                              const std::string& search_path_override,
+                              int exec_wait_ms) {
+  std::string canon;
+  if (!ValidateExternalOpenPath(raw_path, kind, &canon)) return false;
+
+  const std::string clean_path = BuildCleanBinarySearchPath(search_path_override);
+  if (clean_path.empty()) return false;
+  const std::string exec_path = ResolveExecutableInPathLocal("xdg-open", clean_path);
+  if (exec_path.empty()) return false;
+
+  // Note: standard Portland /usr/bin/xdg-open rejects "--" as "unexpected option '--'".
+  // Because canon is guaranteed to be a canonical absolute path starting with '/', it can
+  // never start with '-' or match a URL scheme.
+  std::vector<std::string> argv = {"xdg-open", canon};
+  std::vector<std::string> env_storage =
+      BuildSanitizedDesktopChildEnv(environ, clean_path, extra_strip_keys);
+  return SpawnDetachedProcess(exec_path, argv, env_storage, HomeDir(), exec_wait_ms, nullptr);
+}
+
+bool PrepareWaylandClipboardInvocation(const std::string& search_path_override,
+                                       std::string* exec_path_out,
+                                       std::vector<std::string>* env_out,
+                                       std::string* work_dir_out) {
+  if (!exec_path_out || !env_out || !work_dir_out) return false;
+  exec_path_out->clear();
+  env_out->clear();
+  work_dir_out->clear();
+
+  const std::string clean_path = BuildCleanBinarySearchPath(search_path_override);
+  if (clean_path.empty()) return false;
+  std::string exec_path = ResolveExecutableInPathLocal("wl-copy", clean_path);
+  if (exec_path.empty()) return false;
+
+  *exec_path_out = std::move(exec_path);
+  *env_out = BuildSanitizedClipboardChildEnv(environ, clean_path);
+  std::string home = HomeDir();
+  *work_dir_out = IsUsableHomeDirLocal(home, /*allow_colon=*/true) ? home : "/";
+  return true;
+}
+
+bool CopyTextToWaylandClipboardPrepared(const std::string& text,
+                                        const std::string& exec_path,
+                                        const std::vector<std::string>& env_storage,
+                                        const std::string& work_dir,
+                                        int timeout_ms,
+                                        const std::atomic<bool>* cancel_flag) {
+  if (text.empty() || text.size() > kMaxClipboardTextBytes ||
+      text.find('\0') != std::string::npos) {
+    return false;
+  }
+  if (exec_path.empty() || exec_path[0] != '/' || !IsExecutableFileLocal(exec_path)) {
+    return false;
+  }
+  if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) return false;
+
+  const int clamped_timeout_ms = std::clamp(timeout_ms, 50, 15000);
+
+  int raw_pipe[2] = {-1, -1};
+  if (::pipe2(raw_pipe, O_CLOEXEC) != 0) return false;
+  ScopedFdClose in_read{raw_pipe[0]};
+  ScopedFdClose in_write{raw_pipe[1]};
+
+  ScopedFdClose devnull{::open("/dev/null", O_RDWR | O_CLOEXEC)};
+  if (devnull.fd < 0) return false;
+
+  if (!RelocateFdAboveStdio(&in_read.fd) || !RelocateFdAboveStdio(&in_write.fd) ||
+      !RelocateFdAboveStdio(&devnull.fd)) {
+    return false;
+  }
+
+  int fl = ::fcntl(in_write.fd, F_GETFL, 0);
+  if (fl < 0 || ::fcntl(in_write.fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+    return false;
+  }
+
+  // Pass --type text/plain;charset=utf-8 so wl-copy skips spawning xdg-mime on untrusted text
+  // while still advertising all standard Wayland/XWayland text MIME types.
+  std::vector<std::string> argv_storage = {"wl-copy", "--type", "text/plain;charset=utf-8"};
+  std::vector<char*> argv_ptrs;
+  argv_ptrs.reserve(argv_storage.size() + 1);
+  for (auto& a : argv_storage) argv_ptrs.push_back(a.data());
+  argv_ptrs.push_back(nullptr);
+
+  std::vector<std::string> env_copy = env_storage;
+  std::vector<char*> envp_ptrs;
+  envp_ptrs.reserve(env_copy.size() + 1);
+  for (auto& e : env_copy) envp_ptrs.push_back(e.data());
+  envp_ptrs.push_back(nullptr);
+
+  std::string safe_cwd = IsUsableHomeDirLocal(work_dir, /*allow_colon=*/true) ? work_dir : "/";
+  const char* exec_cstr = exec_path.c_str();
+  const char* cwd_cstr = safe_cwd.c_str();
+  char* const* argv_cptr = argv_ptrs.data();
+  char* const* envp_cptr = envp_ptrs.data();
+  const int child_in_fd = in_read.fd;
+  const int child_null_fd = devnull.fd;
+  const int fallback_max_fd = ComputeFallbackMaxFdLocal();
+
+  pid_t pid = ::fork();
+  if (pid < 0) return false;
+
+  if (pid == 0) {
+    ::setpgid(0, 0);
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    ::sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
+    ::signal(SIGPIPE, SIG_DFL);
+    ::signal(SIGTERM, SIG_DFL);
+    ::signal(SIGINT, SIG_DFL);
+    ::signal(SIGHUP, SIG_DFL);
+    ::signal(SIGQUIT, SIG_DFL);
+    ::signal(SIGCHLD, SIG_DFL);
+
+    auto safe_dup2 = [](int oldfd, int newfd) -> bool {
+      int rc = -1;
+      do {
+        rc = ::dup2(oldfd, newfd);
+      } while (rc < 0 && errno == EINTR);
+      return rc >= 0;
+    };
+    if (!safe_dup2(child_in_fd, STDIN_FILENO) || !safe_dup2(child_null_fd, STDOUT_FILENO) ||
+        !safe_dup2(child_null_fd, STDERR_FILENO)) {
+      ::_exit(126);
+    }
+
+    bool closed_all = false;
+#ifdef SYS_close_range
+    if (::syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
+      closed_all = true;
+    }
+#endif
+    if (!closed_all) {
+      for (int fd = 3; fd < fallback_max_fd; ++fd) {
+        ::close(fd);
+      }
+    }
+
+    if (::chdir(cwd_cstr) != 0 && ::chdir("/") != 0) {
+      ::_exit(126);
+    }
+    ::execve(exec_cstr, argv_cptr, envp_cptr);
+    ::_exit(127);
+  }
+
+  // Parent: close child ends immediately and close setpgid race.
+  in_read.Close();
+  devnull.Close();
+  (void)::setpgid(pid, pid);
+
+  struct ScopedSuppressSigpipe {
+    sigset_t set{};
+    sigset_t old{};
+    bool masked = false;
+    bool was_blocked = false;
+    bool hit_epipe = false;
+
+    ScopedSuppressSigpipe() {
+      sigemptyset(&set);
+      sigaddset(&set, SIGPIPE);
+      if (::pthread_sigmask(SIG_BLOCK, &set, &old) == 0) {
+        masked = true;
+        was_blocked = (sigismember(&old, SIGPIPE) == 1);
+      }
+    }
+    void MarkEpipe() { hit_epipe = true; }
+    ~ScopedSuppressSigpipe() {
+      if (masked && !was_blocked) {
+        if (hit_epipe) {
+          struct timespec zero_ts {};
+          int rc = 0;
+          do {
+            rc = ::sigtimedwait(&set, nullptr, &zero_ts);
+          } while (rc < 0 && errno == EINTR);
+        }
+        (void)::pthread_sigmask(SIG_SETMASK, &old, nullptr);
+      }
+    }
+  };
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped_timeout_ms);
+  auto remaining_ms = [&]() -> int {
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    return static_cast<int>(std::clamp<int64_t>(ms, 1, 15000));
+  };
+
+  bool write_ok = true;
+  bool cancelled = false;
+  {
+    ScopedSuppressSigpipe sigpipe_guard;
+    size_t off = 0;
+    while (off < text.size()) {
+      if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        cancelled = true;
+        write_ok = false;
+        break;
+      }
+      int rem = remaining_ms();
+      if (rem <= 0) {
+        write_ok = false;
+        break;
+      }
+      int slice = cancel_flag ? std::min(rem, 50) : rem;
+      struct pollfd pfd {};
+      pfd.fd = in_write.fd;
+      pfd.events = POLLOUT;
+      int pr = ::poll(&pfd, 1, slice);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        write_ok = false;
+        break;
+      }
+      if (pr == 0) {
+        if (remaining_ms() <= 0) {
+          write_ok = false;
+          break;
+        }
+        continue;
+      }
+      // On Linux pipes, a closed read end sets POLLERR|POLLOUT; check errors BEFORE write().
+      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        write_ok = false;
+        break;
+      }
+      if (pfd.revents & POLLOUT) {
+        ssize_t n = ::write(in_write.fd, text.data() + off, text.size() - off);
+        if (n > 0) {
+          off += static_cast<size_t>(n);
+          continue;
+        }
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+          if (errno == EPIPE) sigpipe_guard.MarkEpipe();
+          write_ok = false;
+          break;
+        }
+        write_ok = false;
+        break;
+      }
+    }
+  }
+
+  in_write.Close();
+
+  if (!write_ok || cancelled) {
+    KillAndReapProcessGroup(pid);
+    return false;
+  }
+
+  // Wait for immediate wl-copy child to fork its Wayland selection daemon and exit 0.
+  // Check waitpid BEFORE deadline so an already-exited child is never killed needlessly.
+  int status = 0;
+  bool reaped = false;
+  while (true) {
+    pid_t wr = -1;
+    do {
+      wr = ::waitpid(pid, &status, WNOHANG);
+    } while (wr < 0 && errno == EINTR);
+    if (wr == pid) {
+      reaped = true;
+      break;
+    }
+    if (wr < 0) {
+      if (errno == ECHILD) return false;
+      break;
+    }
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      cancelled = true;
+      break;
+    }
+    if (remaining_ms() <= 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  if (!reaped || cancelled) {
+    KillAndReapProcessGroup(pid);
+    return false;
+  }
+  // On clean exit 0, do NOT kill -pid: wl-copy's forked selection daemon stays alive in PGID pid
+  // (reparented to PID 1 / subreaper) to serve Wayland paste requests without leaking zombies.
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool CopyTextToWaylandClipboard(const std::string& text,
+                                int timeout_ms,
+                                const std::string& search_path_override,
+                                const std::atomic<bool>* cancel_flag) {
+  std::string exec_path;
+  std::vector<std::string> env_storage;
+  std::string work_dir;
+  if (!PrepareWaylandClipboardInvocation(search_path_override, &exec_path, &env_storage,
+                                         &work_dir)) {
+    return false;
+  }
+  return CopyTextToWaylandClipboardPrepared(text, exec_path, env_storage, work_dir, timeout_ms,
+                                            cancel_flag);
+}
+
+bool IsUiRpcAuthorized(const std::string& method, UiSenderKind sender_kind) {
+  if (method == "tab.copyUrl") {
+    return sender_kind == UiSenderKind::Sidebar;
+  }
+  if (method == "peek.copyUrl") {
+    return sender_kind == UiSenderKind::PeekBar;
+  }
+  if (method == "space.select" || method == "space.create" || method == "space.delete") {
+    return sender_kind == UiSenderKind::Sidebar;
+  }
+  if (method == "space.update") {
+    return sender_kind == UiSenderKind::Sidebar || sender_kind == UiSenderKind::ProfilesTab;
+  }
+  if (method == "profile.list" || method == "profile.openWindow") {
+    return sender_kind == UiSenderKind::ProfilesTab;
+  }
+  if (method == "download.open" || method == "download.reveal" || method == "library.bookmarks") {
+    return sender_kind == UiSenderKind::LibraryTab;
+  }
+  if (method == "library.downloads") {
+    return sender_kind == UiSenderKind::LibraryTab || sender_kind == UiSenderKind::Sidebar;
+  }
+  if (method == "library.history") {
+    return sender_kind == UiSenderKind::LibraryTab || sender_kind == UiSenderKind::NewtabTab;
+  }
+  if (method == "config.update") {
+    return sender_kind == UiSenderKind::SettingsTab;
+  }
+  if (method == "agent.acp.list" || method == "agent.acp.status" ||
+      method == "agent.acp.selectHarness" || method == "agent.acp.setModel" ||
+      method == "agent.acp.setEffort") {
+    return sender_kind == UiSenderKind::Agent || sender_kind == UiSenderKind::SettingsTab;
+  }
+  if (method == "agent.acp.newSession" || method == "agent.acp.prompt" ||
+      method == "agent.acp.cancel" || method == "agent.acp.respondPermission" ||
+      method == "agent.readPage" || method == "agent.send") {
+    return sender_kind == UiSenderKind::Agent;
+  }
+  if (method == "permission.current" || method == "permission.respond") {
+    return sender_kind == UiSenderKind::Permission;
+  }
+  if (method == "permissions.list" || method == "permissions.setDefault" ||
+      method == "permissions.setSite" || method == "permissions.resetSite" ||
+      method == "permissions.resetAll" || method == "permissions.openChromeSettings") {
+    return sender_kind == UiSenderKind::SettingsTab || sender_kind == UiSenderKind::Sidebar;
+  }
+  return true;
 }
 
 bool IsValidAgentApiKeyCommand(const std::string& raw) {

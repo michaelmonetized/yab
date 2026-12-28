@@ -23,6 +23,7 @@
 #include <utime.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -128,6 +129,7 @@ struct TestSandbox {
   }
 
   ~TestSandbox() {
+    qi::CleanupSqliteSnapshotCache();
     qi::Workspace::ResetStore();
     qi::ResetConfigForTest();
     qi::ResetSafetyStateForTest();
@@ -141,8 +143,23 @@ struct TestSandbox {
         ::waitpid(pid, &st, 0);
       }
     }
+    // Restore u+rwx on any 0500 test directories (without following symlinks) before remove_all.
     std::error_code ec;
-    fs::remove_all(root, ec);
+    if (!root.empty() && fs::exists(root, ec)) {
+      ::chmod(root.c_str(), 0700);
+      for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied,
+                                               ec),
+           end;
+           !ec && it != end; it.increment(ec)) {
+        std::error_code st_ec;
+        auto st = fs::symlink_status(it->path(), st_ec);
+        if (!st_ec && fs::is_directory(st) && !fs::is_symlink(st)) {
+          ::chmod(it->path().c_str(), 0700);
+        }
+      }
+      ec.clear();
+      fs::remove_all(root, ec);
+    }
   }
 };
 
@@ -2100,7 +2117,8 @@ for line in sys.stdin:
 
       fs::path pdir = tmp / "perm-state";
       fs::create_directories(pdir);
-      CHECK(qi::PermissionStoreFilePath(pdir.string(), "../escape").find("permissions-Default.json") !=
+      CHECK(qi::PermissionStoreFilePath(pdir.string(), "../escape").empty());
+      CHECK(qi::PermissionStoreFilePath(pdir.string(), "").find("permissions-Default.json") !=
             std::string::npos);
 
       qi::PermissionStore st;
@@ -4593,12 +4611,1130 @@ while True:
   }
 }
 
+[[gnu::noinline]] void RunSection23HardeningTests(TestSandbox& sb) {
+  const fs::path& tmp = sb.root;
+
+  struct ScopedEnvVarLocal {
+    std::string key;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnvVarLocal(std::string k, const char* v) : key(std::move(k)) {
+      if (const char* prev = std::getenv(key.c_str())) {
+        had_old = true;
+        old_val = prev;
+      }
+      if (v) ::setenv(key.c_str(), v, 1);
+      else ::unsetenv(key.c_str());
+    }
+    ~ScopedEnvVarLocal() {
+      if (had_old) ::setenv(key.c_str(), old_val.c_str(), 1);
+      else ::unsetenv(key.c_str());
+    }
+  };
+
+  struct ScopedDirMode {
+    fs::path dir;
+    ScopedDirMode(fs::path d, mode_t mode) : dir(std::move(d)) { ::chmod(dir.c_str(), mode); }
+    ~ScopedDirMode() { ::chmod(dir.c_str(), 0700); }
+  };
+
+  struct ScopedSigpipeDefault {
+    struct sigaction prev {};
+    bool installed = false;
+    ScopedSigpipeDefault() {
+      struct sigaction dfl {};
+      dfl.sa_handler = SIG_DFL;
+      sigemptyset(&dfl.sa_mask);
+      installed = (::sigaction(SIGPIPE, &dfl, &prev) == 0);
+    }
+    ~ScopedSigpipeDefault() {
+      if (installed) ::sigaction(SIGPIPE, &prev, nullptr);
+    }
+  };
+
+  struct ScopedKillPid {
+    pid_t pid = -1;
+    ~ScopedKillPid() {
+      if (pid > 1) {
+        ::kill(pid, SIGKILL);
+        int st = 0;
+        ::waitpid(pid, &st, WNOHANG);
+      }
+    }
+  };
+
+  auto has_env_key = [](const std::vector<std::string>& env, const std::string& key) -> bool {
+    const std::string pfx = key + "=";
+    for (const auto& e : env) {
+      if (e.rfind(pfx, 0) == 0) return true;
+    }
+    return false;
+  };
+
+  auto write_py_stub = [](const fs::path& path, const std::string& body, mode_t mode = 0700) {
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out << "#!/usr/bin/python3\n" << body;
+    }
+    ::chmod(path.c_str(), mode);
+  };
+
+  // Synthetic low-entropy runtime-concatenated test credentials (zero gitleaks false positives).
+  const std::string fake_tok_a = std::string("demo") + "_tok_" + "alpha01";
+  const std::string fake_tok_b = std::string("demo") + "_tok_" + "beta02";
+  const std::string fake_db_url = std::string("postgres://") + "local:" + "pass@127.0.0.1/db";
+
+  // 23a. Env builders (WAYLAND_SOCKET stripping, wl-copy strict allowlist, desktop denylist)
+  //      & CopyTextToWaylandClipboard (no /bin/sh, FD hygiene, daemon-fork, SIGPIPE, timeout, cancel)
+  {
+    std::string e_wl_disp = "WAYLAND_DISPLAY=wayland-9";
+    std::string e_wl_sock = "WAYLAND_SOCKET=7";
+    std::string e_disp = "DISPLAY=:99";
+    std::string e_xdg_rt = "XDG_RUNTIME_DIR=" + (tmp / "run").string();
+    std::string e_xdg_desk = "XDG_CURRENT_DESKTOP=Hyprland";
+    std::string e_dbus = "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/fake-bus";
+    std::string e_home = "HOME=" + (tmp / "home").string();
+    std::string e_lang = "LANG=en_US.UTF-8";
+    std::string e_lc_all = "LC_ALL=C.UTF-8";
+    std::string e_lc_bad = "LC_=bad";
+    std::string e_tz = "TZ=UTC";
+    std::string e_ld = "LD_PRELOAD=/tmp/evil.so";
+    std::string e_kr = "QI_KEYRING_TARGET=chrome";
+    std::string e_bash = "BASH_ENV=/tmp/hook.sh";
+    std::string e_oai = "OPENAI_API_KEY=" + fake_tok_a;
+    std::string e_qi_k = "QI_AGENT_API_KEY=" + fake_tok_b;
+    std::string e_custom = "CUSTOM_AGENT_KEY=" + fake_tok_a;
+    std::string e_db = "DATABASE_URL=" + fake_db_url;
+    std::string e_hf = "HF_TOKEN=" + fake_tok_b;
+    std::string e_bare = "API_KEY=" + fake_tok_a;
+    std::string e_auth = "MY_AUTH_TOKEN=" + fake_tok_b;
+    std::string e_nt = "QI_N_TITLE=secret-title";
+    std::string e_nb = "QI_N_BODY=secret-body";
+    char* sample_env[] = {
+        e_wl_disp.data(), e_wl_sock.data(), e_disp.data(),   e_xdg_rt.data(), e_xdg_desk.data(),
+        e_dbus.data(),    e_home.data(),    e_lang.data(),   e_lc_all.data(), e_lc_bad.data(),
+        e_tz.data(),      e_ld.data(),      e_kr.data(),     e_bash.data(),   e_oai.data(),
+        e_qi_k.data(),    e_custom.data(),  e_db.data(),     e_hf.data(),     e_bare.data(),
+        e_auth.data(),    e_nt.data(),      e_nb.data(),     nullptr};
+
+    auto base_env = qi::BuildSanitizedChildEnv(sample_env, "/usr/bin:/bin");
+    CHECK(has_env_key(base_env, "WAYLAND_DISPLAY"));
+    CHECK(!has_env_key(base_env, "WAYLAND_SOCKET"));
+    CHECK(!has_env_key(base_env, "LD_PRELOAD"));
+    CHECK(!has_env_key(base_env, "QI_KEYRING_TARGET"));
+    CHECK(!has_env_key(base_env, "BASH_ENV"));
+    CHECK(has_env_key(base_env, "PATH"));
+
+    auto clip_env = qi::BuildSanitizedClipboardChildEnv(sample_env, "/usr/bin:/bin");
+    CHECK(has_env_key(clip_env, "WAYLAND_DISPLAY"));
+    CHECK(has_env_key(clip_env, "XDG_RUNTIME_DIR"));
+    CHECK(has_env_key(clip_env, "HOME"));
+    CHECK(has_env_key(clip_env, "LANG"));
+    CHECK(has_env_key(clip_env, "LC_ALL"));
+    CHECK(has_env_key(clip_env, "TZ"));
+    CHECK(has_env_key(clip_env, "PATH"));
+    CHECK(!has_env_key(clip_env, "WAYLAND_SOCKET"));
+    CHECK(!has_env_key(clip_env, "LC_"));
+    CHECK(!has_env_key(clip_env, "DISPLAY"));
+    CHECK(!has_env_key(clip_env, "DBUS_SESSION_BUS_ADDRESS"));
+    CHECK(!has_env_key(clip_env, "LD_PRELOAD"));
+    CHECK(!has_env_key(clip_env, "QI_KEYRING_TARGET"));
+    CHECK(!has_env_key(clip_env, "BASH_ENV"));
+    CHECK(!has_env_key(clip_env, "OPENAI_API_KEY"));
+    CHECK(!has_env_key(clip_env, "QI_AGENT_API_KEY"));
+    CHECK(!has_env_key(clip_env, "CUSTOM_AGENT_KEY"));
+    CHECK(!has_env_key(clip_env, "DATABASE_URL"));
+    CHECK(!has_env_key(clip_env, "HF_TOKEN"));
+    CHECK(!has_env_key(clip_env, "API_KEY"));
+    CHECK(!has_env_key(clip_env, "MY_AUTH_TOKEN"));
+    CHECK(!has_env_key(clip_env, "QI_N_TITLE"));
+
+    auto desk_env =
+        qi::BuildSanitizedDesktopChildEnv(sample_env, "/usr/bin:/bin", {"CUSTOM_AGENT_KEY", ""});
+    CHECK(has_env_key(desk_env, "WAYLAND_DISPLAY"));
+    CHECK(has_env_key(desk_env, "DISPLAY"));
+    CHECK(has_env_key(desk_env, "XDG_RUNTIME_DIR"));
+    CHECK(has_env_key(desk_env, "XDG_CURRENT_DESKTOP"));
+    CHECK(has_env_key(desk_env, "DBUS_SESSION_BUS_ADDRESS"));
+    CHECK(has_env_key(desk_env, "HOME"));
+    CHECK(has_env_key(desk_env, "PATH"));
+    CHECK(!has_env_key(desk_env, "WAYLAND_SOCKET"));
+    CHECK(!has_env_key(desk_env, "LD_PRELOAD"));
+    CHECK(!has_env_key(desk_env, "QI_KEYRING_TARGET"));
+    CHECK(!has_env_key(desk_env, "BASH_ENV"));
+    CHECK(!has_env_key(desk_env, "OPENAI_API_KEY"));
+    CHECK(!has_env_key(desk_env, "QI_AGENT_API_KEY"));
+    CHECK(!has_env_key(desk_env, "CUSTOM_AGENT_KEY"));
+    CHECK(!has_env_key(desk_env, "DATABASE_URL"));
+    CHECK(!has_env_key(desk_env, "HF_TOKEN"));
+    CHECK(!has_env_key(desk_env, "API_KEY"));
+    CHECK(!has_env_key(desk_env, "MY_AUTH_TOKEN"));
+    CHECK(!has_env_key(desk_env, "QI_N_TITLE"));
+    CHECK(!has_env_key(desk_env, "QI_N_BODY"));
+
+    // Stub wl-copy in 0500 temp PATH dir (strictly no host /usr/bin/wl-copy fallback)
+    fs::path stub_bin = tmp / "s23-wl-bin";
+    fs::create_directories(stub_bin);
+    fs::path audit_out = tmp / "s23-wl-audit.txt";
+    fs::path canary_path = tmp / "s23-canary.txt";
+    { std::ofstream(canary_path) << "canary"; }
+
+    ScopedEnvVarLocal env_wd("WAYLAND_DISPLAY", "wayland-test-7");
+    ScopedEnvVarLocal env_ws("WAYLAND_SOCKET", "9");
+    ScopedEnvVarLocal env_ld("LD_PRELOAD", "/tmp/nonexistent-evil.so");
+    ScopedEnvVarLocal env_kr("QI_KEYRING_TARGET", "brave");
+    ScopedEnvVarLocal env_be("BASH_ENV", "/tmp/evil-bash-env.sh");
+    ScopedEnvVarLocal env_ok("OPENAI_API_KEY", fake_tok_a.c_str());
+    ScopedEnvVarLocal env_db("DATABASE_URL", fake_db_url.c_str());
+
+    // 1) Normal copy: verify argv, stdin with shell metachars, direct parent (no /bin/sh),
+    //    scrubbed env, and closed non-O_CLOEXEC canary FD.
+    {
+      int raw_canary = ::open(canary_path.c_str(), O_RDONLY);
+      CHECK(raw_canary >= 3);
+      constexpr int kCanaryFd = 47;
+      CHECK(::dup2(raw_canary, kCanaryFd) == kCanaryFd);  // intentionally NO O_CLOEXEC
+      ::close(raw_canary);
+      write_py_stub(
+          stub_bin / "wl-copy",
+          "import os, sys, json\n"
+          "data = sys.stdin.buffer.read().decode('utf-8')\n"
+          "fds = sorted(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit())\n"
+          "targets = []\n"
+          "for fd in fds:\n"
+          "  try: targets.append(os.readlink(f'/proc/self/fd/{fd}'))\n"
+          "  except OSError: pass\n"
+          "out = {\n"
+          "  'argv': sys.argv,\n"
+          "  'ppid': os.getppid(),\n"
+          "  'stdin': data,\n"
+          "  'env_keys': sorted(os.environ.keys()),\n"
+          "  'wl_disp': os.environ.get('WAYLAND_DISPLAY', ''),\n"
+          "  'fds': fds,\n"
+          "  'targets': targets,\n"
+          "}\n"
+          "p = " + std::string("'") + audit_out.string() + "'\n"
+          "with open(p + '.tmp', 'w') as f: json.dump(out, f)\n"
+          "os.replace(p + '.tmp', p)\n");
+      {
+        ScopedDirMode ro(stub_bin, 0500);
+        const std::string payload = "https://example.com/?q=$(id);'a'&b=\"c\"\nline2";
+        CHECK(qi::CopyTextToWaylandClipboard(payload, 3000, stub_bin.string()));
+      }
+      ::close(kCanaryFd);
+
+      qi::JsonValue rep;
+      CHECK(qi::ParseJson(ReadAllStr(audit_out), &rep) && rep.IsObject());
+      CHECK(rep.GetInt("ppid") == static_cast<int64_t>(::getpid()));  // direct fork, zero /bin/sh
+      CHECK(rep.GetString("stdin") == "https://example.com/?q=$(id);'a'&b=\"c\"\nline2");
+      CHECK(rep.GetString("wl_disp") == "wayland-test-7");
+      const auto* av = rep.Find("argv");
+      CHECK(av && av->IsArray() && av->arr_val.size() == 3);
+      CHECK(av->arr_val[0].str_val == (stub_bin / "wl-copy").string());
+      CHECK(av->arr_val[1].str_val == "--type");
+      CHECK(av->arr_val[2].str_val == "text/plain;charset=utf-8");
+      const auto* ek = rep.Find("env_keys");
+      CHECK(ek && ek->IsArray());
+      auto has_ek = [&](const std::string& k) {
+        for (const auto& it : ek->arr_val) {
+          if (it.IsString() && it.str_val == k) return true;
+        }
+        return false;
+      };
+      CHECK(has_ek("WAYLAND_DISPLAY"));
+      CHECK(has_ek("XDG_RUNTIME_DIR"));
+      CHECK(has_ek("PATH"));
+      CHECK(!has_ek("WAYLAND_SOCKET"));
+      CHECK(!has_ek("LD_PRELOAD"));
+      CHECK(!has_ek("QI_KEYRING_TARGET"));
+      CHECK(!has_ek("BASH_ENV"));
+      CHECK(!has_ek("OPENAI_API_KEY"));
+      CHECK(!has_ek("DATABASE_URL"));
+      const auto* fds = rep.Find("fds");
+      CHECK(fds && fds->IsArray());
+      for (const auto& fv : fds->arr_val) {
+        CHECK(static_cast<int>(fv.int_val) != kCanaryFd);
+      }
+      const auto* tgts = rep.Find("targets");
+      CHECK(tgts && tgts->IsArray());
+      for (const auto& tv : tgts->arr_val) {
+        CHECK(!tv.IsString() || tv.str_val.find("s23-canary.txt") == std::string::npos);
+      }
+    }
+
+    // 2) Daemon-forking wl-copy: immediate child exits 0 & is reaped (no zombie),
+    //    background selection daemon survives (NOT killed by -pid).
+    {
+      fs::path daemon_info = tmp / "s23-wl-daemon.txt";
+      write_py_stub(
+          stub_bin / "wl-copy",
+          "import os, sys, time\n"
+          "_ = sys.stdin.buffer.read()\n"
+          "child_pid = os.getpid()\n"
+          "dpid = os.fork()\n"
+          "if dpid == 0:\n"
+          "  dn = os.open('/dev/null', os.O_RDWR)\n"
+          "  os.dup2(dn, 0); os.dup2(dn, 1); os.dup2(dn, 2)\n"
+          "  if dn > 2: os.close(dn)\n"
+          "  time.sleep(15)\n"
+          "  os._exit(0)\n"
+          "p = '" + daemon_info.string() + "'\n"
+          "with open(p + '.tmp', 'w') as f: f.write(f'{child_pid} {dpid}\\n')\n"
+          "os.replace(p + '.tmp', p)\n"
+          "os._exit(0)\n");
+      CHECK(qi::CopyTextToWaylandClipboard("https://clipboard-daemon.example/", 3000,
+                                           stub_bin.string()));
+      std::istringstream iss(ReadAllStr(daemon_info));
+      long cpid = 0, dpid = 0;
+      iss >> cpid >> dpid;
+      CHECK(cpid > 1 && dpid > 1);
+      ScopedKillPid kill_daemon{static_cast<pid_t>(dpid)};
+      int st = 0;
+      CHECK(::waitpid(static_cast<pid_t>(cpid), &st, WNOHANG) == -1 && errno == ECHILD);
+      CHECK(::kill(static_cast<pid_t>(dpid), 0) == 0);
+    }
+
+    // 3) Early-EOF SIGPIPE resistance under SIG_DFL with 256 KiB payload (> 64 KiB pipe buffer).
+    {
+      ScopedSigpipeDefault sig_dfl;
+      write_py_stub(
+          stub_bin / "wl-copy",
+          "import os\n"
+          "os.close(0)\n"
+          "os._exit(1)\n");
+      std::string big_payload(256 * 1024, 'x');
+      CHECK(!qi::CopyTextToWaylandClipboard(big_payload, 3000, stub_bin.string()));
+      int st = 0;
+      CHECK(::waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+    }
+
+    // 4) Hanging wl-copy + grandchild: bounded timeout kills & reaps entire process group.
+    {
+      fs::path gp_file = tmp / "s23-wl-hang-gp.txt";
+      write_py_stub(
+          stub_bin / "wl-copy",
+          "import os, sys, time\n"
+          "_ = sys.stdin.buffer.read()\n"
+          "gp = os.fork()\n"
+          "if gp == 0:\n"
+          "  time.sleep(30)\n"
+          "  os._exit(0)\n"
+          "p = '" + gp_file.string() + "'\n"
+          "with open(p + '.tmp', 'w') as f: f.write(str(gp))\n"
+          "os.replace(p + '.tmp', p)\n"
+          "time.sleep(30)\n");
+      auto t0 = std::chrono::steady_clock::now();
+      CHECK(!qi::CopyTextToWaylandClipboard("hang-test", 200, stub_bin.string()));
+      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+      CHECK(elapsed < 3000);
+      if (fs::exists(gp_file)) {
+        long gp = std::strtol(ReadAllStr(gp_file).c_str(), nullptr, 10);
+        if (gp > 1) {
+          bool dead = false;
+          for (int i = 0; i < 50; ++i) {
+            if (::kill(static_cast<pid_t>(gp), 0) != 0 && errno == ESRCH) {
+              dead = true;
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+          CHECK(dead);
+        }
+      }
+
+      // External cancel_flag aborts promptly
+      std::atomic<bool> cancel{false};
+      std::thread thr([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        cancel.store(true, std::memory_order_release);
+      });
+      auto t1 = std::chrono::steady_clock::now();
+      CHECK(!qi::CopyTextToWaylandClipboard("cancel-test", 5000, stub_bin.string(), &cancel));
+      thr.join();
+      auto e1 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t1)
+                    .count();
+      CHECK(e1 < 2500);
+    }
+
+    // 5) Input & permission negative checks (never fall back to host /usr/bin/wl-copy)
+    {
+      CHECK(!qi::CopyTextToWaylandClipboard("", 1000, stub_bin.string()));
+      CHECK(!qi::CopyTextToWaylandClipboard(std::string("a\0b", 3), 1000, stub_bin.string()));
+      CHECK(!qi::CopyTextToWaylandClipboard(std::string(qi::kMaxClipboardTextBytes + 1, 'a'),
+                                            1000, stub_bin.string()));
+
+      fs::path empty_bin = tmp / "s23-empty-bin";
+      fs::create_directories(empty_bin);
+      CHECK(!qi::CopyTextToWaylandClipboard("hello", 1000, empty_bin.string()));
+
+      fs::path ww_bin = tmp / "s23-ww-bin";
+      fs::create_directories(ww_bin);
+      write_py_stub(ww_bin / "wl-copy", "import sys\nsys.exit(0)\n", 0777);
+      ::chmod((ww_bin / "wl-copy").c_str(), 0777);
+      CHECK(!qi::CopyTextToWaylandClipboard("hello", 1000, ww_bin.string()));
+      ::chmod((ww_bin / "wl-copy").c_str(), 0700);
+      ::chmod(ww_bin.c_str(), 0777);
+      CHECK(!qi::CopyTextToWaylandClipboard("hello", 1000, ww_bin.string()));
+      ::chmod(ww_bin.c_str(), 0700);
+    }
+  }
+
+  // 23b. ValidateExternalOpenPath & OpenExternalPathHardened (stub xdg-open in 0500 dir)
+  {
+    fs::path open_dir = tmp / "s23-open";
+    fs::create_directories(open_dir);
+    fs::path reg_file = open_dir / "file$(id);'a'.txt";
+    { std::ofstream(reg_file) << "ok"; }
+    // Legitimate macOS screenshot filename containing U+202F narrow NBSP must be accepted!
+    fs::path mac_file = open_dir / "Screenshot 10.00\xE2\x80\xAF""AM.png";
+    { std::ofstream(mac_file) << "png"; }
+    fs::path sub_dir = open_dir / "real-subdir";
+    fs::create_directories(sub_dir);
+    fs::path sym_file = open_dir / "sym-file.txt";
+    fs::create_symlink(reg_file, sym_file);
+    fs::path sym_dir = open_dir / "sym-dir";
+    fs::create_symlink(sub_dir, sym_dir);
+    fs::path fifo_path = open_dir / "pipe.fifo";
+    CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
+
+    std::string canon;
+    CHECK(qi::ValidateExternalOpenPath(reg_file.string(), qi::ExternalOpenKind::FileOnly, &canon));
+    CHECK(canon == fs::canonical(reg_file).string());
+    CHECK(qi::ValidateExternalOpenPath(mac_file.string(), qi::ExternalOpenKind::FileOnly, &canon));
+    CHECK(qi::ValidateExternalOpenPath(sub_dir.string(), qi::ExternalOpenKind::DirectoryOnly,
+                                       &canon));
+    CHECK(canon == fs::canonical(sub_dir).string());
+
+    // Strict FileOnly vs DirectoryOnly enforcement
+    CHECK(!qi::ValidateExternalOpenPath(sub_dir.string(), qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath(reg_file.string(), qi::ExternalOpenKind::DirectoryOnly));
+
+    // Symlink, trailing-slash symlink bypass, FIFO, traversal, control/bidi, schemes, flags
+    CHECK(!qi::ValidateExternalOpenPath(sym_file.string(), qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath(sym_dir.string(), qi::ExternalOpenKind::DirectoryOnly));
+    CHECK(!qi::ValidateExternalOpenPath(sym_dir.string() + "/",
+                                        qi::ExternalOpenKind::DirectoryOnly));
+    CHECK(!qi::ValidateExternalOpenPath(sub_dir.string() + "/",
+                                        qi::ExternalOpenKind::DirectoryOnly));
+    CHECK(!qi::ValidateExternalOpenPath(fifo_path.string(), qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath("", qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath("relative.txt", qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath("-h", qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath("--help", qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath("file:///etc/passwd", qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath("https://example.com/", qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath("javascript:alert(1)", qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath((open_dir / ".." / "s23-open" / "file$(id);'a'.txt").string(),
+                                        qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath(reg_file.string() + "\n", qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath(reg_file.string() + std::string("\0x", 2),
+                                        qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath(open_dir.string() + "/bad\xE2\x80\xAEtxt",
+                                        qi::ExternalOpenKind::FileOnly));
+    CHECK(!qi::ValidateExternalOpenPath(open_dir.string() + "/nonexistent.pdf",
+                                        qi::ExternalOpenKind::FileOnly));
+
+    // Stub xdg-open in 0500 temp PATH dir: verify detached launch, env scrubbing, FD hygiene, 0 zombies
+    fs::path xdg_bin = tmp / "s23-xdg-bin";
+    fs::create_directories(xdg_bin);
+    fs::path xdg_audit = tmp / "s23-xdg-audit.json";
+    write_py_stub(
+        xdg_bin / "xdg-open",
+        "import os, sys, json\n"
+        "fds = sorted(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit())\n"
+        "targets = []\n"
+        "for fd in fds:\n"
+        "  try: targets.append(os.readlink(f'/proc/self/fd/{fd}'))\n"
+        "  except OSError: pass\n"
+        "out = {\n"
+        "  'argv': sys.argv,\n"
+        "  'env_keys': sorted(os.environ.keys()),\n"
+        "  'disp': os.environ.get('DISPLAY', ''),\n"
+        "  'wld': os.environ.get('WAYLAND_DISPLAY', ''),\n"
+        "  'dbus': os.environ.get('DBUS_SESSION_BUS_ADDRESS', ''),\n"
+        "  'fds': fds,\n"
+        "  'targets': targets,\n"
+        "}\n"
+        "p = '" + xdg_audit.string() + "'\n"
+        "with open(p + '.tmp', 'w') as f: json.dump(out, f)\n"
+        "os.replace(p + '.tmp', p)\n");
+
+    ScopedEnvVarLocal env_d("DISPLAY", ":42");
+    ScopedEnvVarLocal env_w("WAYLAND_DISPLAY", "wayland-42");
+    ScopedEnvVarLocal env_ws("WAYLAND_SOCKET", "11");
+    ScopedEnvVarLocal env_db("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/test-dbus");
+    ScopedEnvVarLocal env_ld("LD_PRELOAD", "/tmp/evil.so");
+    ScopedEnvVarLocal env_kr("QI_KEYRING_TARGET", "chrome");
+    ScopedEnvVarLocal env_be("BASH_ENV", "/tmp/hook.sh");
+    ScopedEnvVarLocal env_ok("OPENAI_API_KEY", fake_tok_a.c_str());
+    ScopedEnvVarLocal env_ck("CUSTOM_AGENT_KEY", fake_tok_b.c_str());
+    ScopedEnvVarLocal env_nt("QI_N_TITLE", "notif");
+
+    int raw_xdg_canary = ::open(reg_file.c_str(), O_RDONLY);
+    CHECK(raw_xdg_canary >= 3);
+    constexpr int kXdgCanaryFd = 48;
+    CHECK(::dup2(raw_xdg_canary, kXdgCanaryFd) == kXdgCanaryFd);  // intentionally NO O_CLOEXEC
+    ::close(raw_xdg_canary);
+    {
+      ScopedDirMode ro(xdg_bin, 0500);
+      CHECK(qi::OpenExternalPathHardened(reg_file.string(), qi::ExternalOpenKind::FileOnly,
+                                         {"CUSTOM_AGENT_KEY"}, xdg_bin.string(), 3000));
+    }
+    ::close(kXdgCanaryFd);
+
+    // Confirm ZERO zombie direct children immediately after OpenExternalPathHardened returns!
+    int st = 0;
+    CHECK(::waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+
+    // Poll for atomic sentinel written by detached grandchild xdg-open stub (up to 3s).
+    bool got_sentinel = false;
+    for (int i = 0; i < 150; ++i) {
+      if (fs::exists(xdg_audit)) {
+        got_sentinel = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(got_sentinel);
+    qi::JsonValue xrep;
+    CHECK(qi::ParseJson(ReadAllStr(xdg_audit), &xrep) && xrep.IsObject());
+    const auto* xav = xrep.Find("argv");
+    CHECK(xav && xav->IsArray() && xav->arr_val.size() == 2);
+    CHECK(xav->arr_val[0].str_val == (xdg_bin / "xdg-open").string());
+    CHECK(xav->arr_val[1].str_val == fs::canonical(reg_file).string());
+    CHECK(xrep.GetString("disp") == ":42");
+    CHECK(xrep.GetString("wld") == "wayland-42");
+    CHECK(xrep.GetString("dbus") == "unix:path=/tmp/test-dbus");
+    const auto* xek = xrep.Find("env_keys");
+    CHECK(xek && xek->IsArray());
+    auto has_xek = [&](const std::string& k) {
+      for (const auto& it : xek->arr_val) {
+        if (it.IsString() && it.str_val == k) return true;
+      }
+      return false;
+    };
+    CHECK(!has_xek("WAYLAND_SOCKET"));
+    CHECK(!has_xek("LD_PRELOAD"));
+    CHECK(!has_xek("QI_KEYRING_TARGET"));
+    CHECK(!has_xek("BASH_ENV"));
+    CHECK(!has_xek("OPENAI_API_KEY"));
+    CHECK(!has_xek("CUSTOM_AGENT_KEY"));
+    CHECK(!has_xek("QI_N_TITLE"));
+    const auto* xfds = xrep.Find("fds");
+    CHECK(xfds && xfds->IsArray());
+    for (const auto& fv : xfds->arr_val) {
+      CHECK(static_cast<int>(fv.int_val) != kXdgCanaryFd);
+    }
+    const auto* xtgts = xrep.Find("targets");
+    CHECK(xtgts && xtgts->IsArray());
+    for (const auto& tv : xtgts->arr_val) {
+      CHECK(!tv.IsString() || tv.str_val.find("file$(id)") == std::string::npos);
+    }
+
+    // Missing / world-writable xdg-open in search_path_override fails closed (no /usr/bin fallback)
+    fs::path empty_xdg = tmp / "s23-xdg-empty";
+    fs::create_directories(empty_xdg);
+    CHECK(!qi::OpenExternalPathHardened(reg_file.string(), qi::ExternalOpenKind::FileOnly, {},
+                                        empty_xdg.string(), 2000));
+    ::chmod((xdg_bin / "xdg-open").c_str(), 0777);
+    CHECK(!qi::OpenExternalPathHardened(reg_file.string(), qi::ExternalOpenKind::FileOnly, {},
+                                        xdg_bin.string(), 2000));
+    ::chmod((xdg_bin / "xdg-open").c_str(), 0700);
+  }
+
+  // 23c. MakeDirs & permissions.cc hardening (O_NOFOLLOW, 0600/0700, FIFO, oversize, Block DoS, IPv6)
+  {
+    // MakeDirs rejects traversal without creating partial prefixes, and rejects leaf symlinks (even with /)
+    fs::path md_base = tmp / "s23-mkdir";
+    fs::create_directories(md_base);
+    CHECK(!qi::MakeDirs((md_base / "partial-should-not-exist" / ".." / "escape").string()));
+    CHECK(!fs::exists(md_base / "partial-should-not-exist"));
+    fs::path real_t = md_base / "real-t";
+    fs::create_directories(real_t);
+    fs::path sym_t = md_base / "sym-t";
+    fs::create_symlink(real_t, sym_t);
+    CHECK(!qi::MakeDirs(sym_t.string()));
+    CHECK(!qi::MakeDirs(sym_t.string() + "/"));
+    qi::BlockDirCreation((md_base / "blocked").string());
+    CHECK(!qi::MakeDirs((md_base / "blocked").string() + "/"));
+    qi::ResetBlockedDirsForTest();
+
+    // PermissionStoreFilePath: fail-closed, collision-free, NAME_MAX-safe
+    fs::path ps_dir = tmp / "s23-perm-paths";
+    CHECK(qi::PermissionStoreFilePath(ps_dir.string(), "../escape").empty());
+    CHECK(qi::PermissionStoreFilePath(ps_dir.string(), "a/b").empty());
+    CHECK(qi::PermissionStoreFilePath(ps_dir.string(), ".ssh").empty());
+    CHECK(qi::PermissionStoreFilePath(ps_dir.string(), "-flag").empty());
+    CHECK(qi::PermissionStoreFilePath((ps_dir / ".." / "escape").string(), "Default").empty());
+    std::string p_sp = qi::PermissionStoreFilePath(ps_dir.string(), "Profile 1");
+    std::string p_us = qi::PermissionStoreFilePath(ps_dir.string(), "Profile_1");
+    std::string p_dt = qi::PermissionStoreFilePath(ps_dir.string(), "Profile.1");
+    CHECK(!p_sp.empty() && !p_us.empty() && !p_dt.empty());
+    CHECK(p_sp != p_us && p_sp != p_dt && p_us != p_dt);
+    std::string long_prof(250, 'A');
+    std::string p_long = qi::PermissionStoreFilePath(ps_dir.string(), long_prof);
+    CHECK(!p_long.empty() && fs::path(p_long).filename().string().size() <= 255);
+
+    // Brand-new parent dir -> mode 0700; store file -> mode 0600
+    fs::path fresh_pdir = tmp / "s23-perm-fresh";
+    {
+      qi::PermissionStore st;
+      st.Load(fresh_pdir.string(), "Default");
+      st.SetScreenShareDefault(qi::PermDecision::Block);
+      struct stat dst {}, fst {};
+      CHECK(::lstat(fresh_pdir.c_str(), &dst) == 0 && (dst.st_mode & 0777) == 0700);
+      CHECK(::lstat(st.Path().c_str(), &fst) == 0 && (fst.st_mode & 0777) == 0600);
+    }
+
+    // Symlinked store file with VALID JSON: Load refuses to read it, Save refuses to clobber it
+    {
+      fs::path sym_pdir = tmp / "s23-perm-sym";
+      fs::create_directories(sym_pdir);
+      fs::path victim = tmp / "s23-perm-victim.json";
+      const std::string victim_body =
+          R"({"version":1,"screen_share_default":"block","origins":["https://victim.example"],"screen_share":{"https://victim.example":"block"}})";
+      { std::ofstream(victim) << victim_body; }
+      std::string store_path = qi::PermissionStoreFilePath(sym_pdir.string(), "Default");
+      fs::create_symlink(victim, store_path);
+
+      qi::PermissionStore st;
+      st.Load(sym_pdir.string(), "Default");
+      CHECK(st.Path().empty());  // failed closed
+      CHECK(st.ScreenShareDefault() == qi::PermDecision::Ask);
+      CHECK(st.KnownOrigins().empty());
+      st.SetScreenShareDefault(qi::PermDecision::Allow);
+      CHECK(!st.Save());
+      CHECK(ReadAllStr(victim) == victim_body);
+
+      // Symlinked parent dir refused
+      fs::path sym_parent = tmp / "s23-perm-sym-parent";
+      fs::create_symlink(fresh_pdir, sym_parent);
+      qi::PermissionStore st2;
+      st2.Load(sym_parent.string(), "Default");
+      CHECK(st2.Path().empty());
+      CHECK(!st2.Save());
+    }
+
+    // FIFO at store file & Chromium Preferences refused without hanging; oversize (>2MiB) fail-closed
+    {
+      fs::path fifo_dir = tmp / "s23-perm-fifo";
+      fs::create_directories(fifo_dir);
+      std::string fp = qi::PermissionStoreFilePath(fifo_dir.string(), "Default");
+      CHECK(::mkfifo(fp.c_str(), 0600) == 0);
+      qi::PermissionStore st;
+      st.Load(fifo_dir.string(), "Default");
+      CHECK(st.Path().empty());
+      CHECK(!st.Save());
+
+      fs::path pref_fifo = fifo_dir / "Preferences";
+      CHECK(::mkfifo(pref_fifo.c_str(), 0600) == 0);
+      st.SeedOriginsFromPreferencesFile(pref_fifo.string());  // must return immediately
+
+      fs::path big_dir = tmp / "s23-perm-big";
+      fs::create_directories(big_dir);
+      std::string bp = qi::PermissionStoreFilePath(big_dir.string(), "Default");
+      int bfd = ::open(bp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+      CHECK(bfd >= 0);
+      CHECK(::ftruncate(bfd, static_cast<off_t>(qi::kMaxPermissionStoreBytes + 1)) == 0);
+      ::close(bfd);
+      qi::PermissionStore st_big;
+      st_big.Load(big_dir.string(), "Default");
+      CHECK(st_big.Path().empty());  // must fail closed & NOT overwrite oversize store on mutation
+      st_big.SetScreenShareDefault(qi::PermDecision::Allow);
+      struct stat bst {};
+      CHECK(::lstat(bp.c_str(), &bst) == 0 &&
+            static_cast<size_t>(bst.st_size) == qi::kMaxPermissionStoreBytes + 1);
+    }
+
+    // Block-rule DoS resistance under kMaxPermissionOrigins cap
+    {
+      fs::path cap_dir = tmp / "s23-perm-cap";
+      fs::create_directories(cap_dir);
+      // Pre-populate store JSON with kMaxPermissionOrigins passive origins + 1 screen_share Block
+      std::ostringstream js;
+      js << "{\"version\":1,\"screen_share_default\":\"ask\",\"origins\":[";
+      for (size_t i = 0; i < qi::kMaxPermissionOrigins; ++i) {
+        if (i) js << ",";
+        js << "\"https://p" << i << ".flood.example\"";
+      }
+      js << "],\"screen_share\":{\"https://saved-block.example\":\"block\"}}";
+      std::string cap_path = qi::PermissionStoreFilePath(cap_dir.string(), "Default");
+      CHECK(qi::WriteFileAtomicPrivate(cap_path, js.str()));
+
+      qi::PermissionStore st;
+      st.Load(cap_dir.string(), "Default");
+      // Explicit screen_share Block rule MUST be preserved even when passive origins hit cap!
+      CHECK(st.EffectiveScreenShare("https://saved-block.example", true) ==
+            qi::PermDecision::Block);
+      CHECK(st.KnownOrigins().size() == qi::kMaxPermissionOrigins);
+
+      // Adding a new explicit Block rule MUST evict a passive origin and persist!
+      st.SetSiteScreenShare("https://new-block.example", qi::PermDecision::Block);
+      CHECK(st.EffectiveScreenShare("https://new-block.example", true) == qi::PermDecision::Block);
+      qi::PermissionStore st_reload;
+      st_reload.Load(cap_dir.string(), "Default");
+      CHECK(st_reload.EffectiveScreenShare("https://saved-block.example", true) ==
+            qi::PermDecision::Block);
+      CHECK(st_reload.EffectiveScreenShare("https://new-block.example", true) ==
+            qi::PermDecision::Block);
+    }
+
+    // NormalizePermissionOrigin edge cases (long OAuth URL, IPv6 canonicalization, empty port, IPv4)
+    {
+      std::string long_oauth = "https://accounts.example.com/oauth?" + std::string(4096, 'a');
+      CHECK(qi::NormalizePermissionOrigin(long_oauth) == "https://accounts.example.com");
+      CHECK(qi::NormalizePermissionOrigin("https://[0:0:0:0:0:0:0:1]:8443/x") ==
+            "https://[::1]:8443");
+      CHECK(qi::NormalizePermissionOrigin("https://[::1]:443/x") == "https://[::1]");
+      CHECK(qi::NormalizePermissionOrigin("https://example.com:").empty());
+      CHECK(qi::NormalizePermissionOrigin("https://[::1]:").empty());
+      CHECK(qi::NormalizePermissionOrigin("https://[:::]").empty());
+      CHECK(qi::NormalizePermissionOrigin("https://[fe80::1%eth0]").empty());
+      CHECK(qi::NormalizePermissionOrigin("http://0x7f000001").empty());
+      CHECK(qi::NormalizePermissionOrigin("http://127.1").empty());
+      CHECK(qi::NormalizePermissionOrigin("https://-bad.example.com").empty());
+      CHECK(qi::NormalizePermissionOrigin("https://bad-.example.com").empty());
+      CHECK(qi::NormalizePermissionOrigin("https://example.com\xE2\x80\xAE").empty());
+    }
+  }
+
+  // 23d. chrome_data / profile_compat SQLite snapshot, WAL, PERSIST journal, Favicons, Bookmarks,
+  //      Extensions, InspectProfileCrypto & symlinked browser root compatibility
+  {
+    fs::path real_root = tmp / "s23-chrome-root";
+    fs::path prof1 = real_root / "Profile 1";
+    fs::create_directories(prof1 / "Network");
+    fs::path sym_root = tmp / "s23-chrome-sym-root";
+    fs::create_symlink(real_root, sym_root);
+    fs::path cd_state = tmp / "s23-cd-state";
+
+    // Create WAL-mode History SQLite DB
+    fs::path hist_path = prof1 / "History";
+    {
+      sqlite3* db = nullptr;
+      CHECK(sqlite3_open(hist_path.c_str(), &db) == SQLITE_OK);
+      ExecSql(db, "PRAGMA journal_mode=WAL;");
+      ExecSql(db,
+              "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, "
+              "visit_count INTEGER, hidden INTEGER, last_visit_time INTEGER);");
+      ExecSql(db,
+              "INSERT INTO urls(url,title,visit_count,hidden,last_visit_time) VALUES "
+              "('https://safe.example/doc','100%_test literal',5,0,13380000000000000),"
+              "('https://other.example/x','100X_test wildcard',9,0,13380000001000000),"
+              "('javascript:alert(1)','XSS',99,0,13380000002000000),"
+              "('file:///etc/passwd','Local',99,0,13380000003000000);");
+      sqlite3_close(db);
+    }
+
+    // Query through symlinked browser root: must work, escape LIKE wildcards, filter bad schemes
+    auto h_all = qi::QueryChromeHistoryFromDir(sym_root.string(), cd_state.string(), "Profile 1",
+                                               "", 100);
+    CHECK(h_all.size() == 2);
+    auto h_lit = qi::QueryChromeHistoryFromDir(sym_root.string(), cd_state.string(), "Profile 1",
+                                               "100%_test", 100);
+    CHECK(h_lit.size() == 1 && h_lit[0].url == "https://safe.example/doc");
+    CHECK(qi::QueryChromeHistoryFromDir(sym_root.string(), cd_state.string(), "Profile 1",
+                                        "bad\nquery", 100)
+              .empty());
+
+    // Verify 0700 db-cache/p-<pid> and 0600 snapshot file
+    fs::path pid_dir =
+        cd_state / "db-cache" / ("p-" + std::to_string(static_cast<long long>(::getpid())));
+    struct stat pds {};
+    CHECK(::lstat(pid_dir.c_str(), &pds) == 0 && (pds.st_mode & 0777) == 0700);
+    int snap_count = 0;
+    for (const auto& ent : fs::directory_iterator(pid_dir)) {
+      if (ent.path().extension() == ".db") {
+        struct stat sfs {};
+        CHECK(::lstat(ent.path().c_str(), &sfs) == 0 && (sfs.st_mode & 0777) == 0600);
+        ++snap_count;
+      }
+    }
+    CHECK(snap_count == 1);
+
+    // Keep WAL open without checkpointing and append a new row -> cache MUST invalidate immediately!
+    {
+      sqlite3* writer = nullptr;
+      CHECK(sqlite3_open(hist_path.c_str(), &writer) == SQLITE_OK);
+      ExecSql(writer, "PRAGMA wal_autocheckpoint=0;");
+      ExecSql(writer,
+              "INSERT INTO urls(url,title,visit_count,hidden,last_visit_time) VALUES "
+              "('https://wal-fresh.example/new','Fresh WAL Row',3,0,13380000009000000);");
+      auto h_wal = qi::QueryChromeHistoryFromDir(sym_root.string(), cd_state.string(), "Profile 1",
+                                                 "Fresh WAL", 10);
+      CHECK(h_wal.size() == 1 && h_wal[0].url == "https://wal-fresh.example/new");
+      sqlite3_close(writer);
+    }
+
+    // Cold PERSIST-mode zeroed rollback journal succeeds; hot non-zero journal fails closed
+    {
+      fs::path prof_j = real_root / "Profile Journal";
+      fs::create_directories(prof_j);
+      fs::path jdb = prof_j / "History";
+      sqlite3* db = nullptr;
+      CHECK(sqlite3_open(jdb.c_str(), &db) == SQLITE_OK);
+      ExecSql(db, "PRAGMA journal_mode=DELETE;");
+      ExecSql(db,
+              "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, "
+              "visit_count INTEGER, hidden INTEGER, last_visit_time INTEGER);");
+      ExecSql(db,
+              "INSERT INTO urls(url,title,visit_count,hidden,last_visit_time) VALUES "
+              "('https://persist.example/','Persist OK',1,0,13380000000000000);");
+      sqlite3_close(db);
+
+      // Zeroed 512-byte PERSIST journal -> allowed!
+      fs::path jfile = prof_j / "History-journal";
+      {
+        std::ofstream jf(jfile, std::ios::binary | std::ios::trunc);
+        std::string zeros(512, '\0');
+        jf.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+      }
+      auto h_ok = qi::QueryChromeHistoryFromDir(real_root.string(), cd_state.string(),
+                                                "Profile Journal", "", 10);
+      CHECK(h_ok.size() == 1 && h_ok[0].url == "https://persist.example/");
+
+      // Non-zero hot journal (no prior cache for new profile) -> fails closed!
+      qi::CleanupSqliteSnapshotCache();
+      {
+        std::ofstream jf(jfile, std::ios::binary | std::ios::trunc);
+        jf << "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7HOTJOURNAL";
+      }
+      CHECK(qi::QueryChromeHistoryFromDir(real_root.string(), cd_state.string(),
+                                          "Profile Journal", "", 10)
+                .empty());
+    }
+
+    // Symlinked DB, symlinked -wal, FIFO DB, symlinked profile dir, sparse oversize DB -> fail closed
+    {
+      fs::path prof_bad = real_root / "Profile Bad";
+      fs::create_directories(prof_bad);
+      fs::create_symlink(hist_path, prof_bad / "History");
+      CHECK(qi::QueryChromeHistoryFromDir(real_root.string(), cd_state.string(), "Profile Bad",
+                                          "", 10)
+                .empty());
+      fs::remove(prof_bad / "History");
+
+      CHECK(::mkfifo((prof_bad / "History").c_str(), 0600) == 0);
+      CHECK(qi::QueryChromeHistoryFromDir(real_root.string(), cd_state.string(), "Profile Bad",
+                                          "", 10)
+                .empty());
+      fs::remove(prof_bad / "History");
+
+      int big_fd = ::open((prof_bad / "History").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                          0600);
+      CHECK(big_fd >= 0);
+      CHECK(::ftruncate(big_fd, static_cast<off_t>(qi::kMaxChromeSqliteCopyBytes + 1)) == 0);
+      ::close(big_fd);
+      CHECK(qi::QueryChromeHistoryFromDir(real_root.string(), cd_state.string(), "Profile Bad",
+                                          "", 10)
+                .empty());
+
+      fs::create_symlink(prof1, real_root / "Profile Sym");
+      CHECK(qi::QueryChromeHistoryFromDir(real_root.string(), cd_state.string(), "Profile Sym",
+                                          "", 10)
+                .empty());
+    }
+
+    // Favicons SQLite: NULL/SVG/oversize top-width rows skipped -> valid PNG row returned!
+    {
+      fs::path fav_path = prof1 / "Favicons";
+      sqlite3* db = nullptr;
+      CHECK(sqlite3_open(fav_path.c_str(), &db) == SQLITE_OK);
+      ExecSql(db,
+              "CREATE TABLE icon_mapping(id INTEGER PRIMARY KEY, page_url TEXT, icon_id INTEGER);"
+              "CREATE TABLE favicon_bitmaps(id INTEGER PRIMARY KEY, icon_id INTEGER, "
+              "image_data BLOB, width INTEGER);");
+      ExecSql(db, "INSERT INTO icon_mapping(page_url, icon_id) VALUES ('https://fav.example/', 1);");
+      ExecSql(db, "INSERT INTO favicon_bitmaps(icon_id, image_data, width) VALUES (1, NULL, 256);");
+      sqlite3_stmt* ins = nullptr;
+      CHECK(sqlite3_prepare_v2(
+                db, "INSERT INTO favicon_bitmaps(icon_id, image_data, width) VALUES (1, ?1, ?2)",
+                -1, &ins, nullptr) == SQLITE_OK);
+      const std::string svg_blob = "<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>";
+      sqlite3_bind_blob(ins, 1, svg_blob.data(), static_cast<int>(svg_blob.size()), SQLITE_STATIC);
+      sqlite3_bind_int(ins, 2, 128);
+      CHECK(sqlite3_step(ins) == SQLITE_DONE);
+      sqlite3_reset(ins);
+
+      const unsigned char png_bytes[] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0};
+      sqlite3_bind_blob(ins, 1, png_bytes, sizeof(png_bytes), SQLITE_STATIC);
+      sqlite3_bind_int(ins, 2, 32);
+      CHECK(sqlite3_step(ins) == SQLITE_DONE);
+      sqlite3_finalize(ins);
+      sqlite3_close(db);
+
+      std::string out_bytes, out_mime;
+      CHECK(qi::ReadChromeFaviconBytesFromDir(sym_root.string(), cd_state.string(), "Profile 1",
+                                              "https://fav.example/", &out_bytes, &out_mime));
+      CHECK(out_mime == "image/png" && out_bytes.size() == sizeof(png_bytes));
+
+      // Magic-byte validator tests
+      CHECK(qi::DetectSafeRasterImageMime(svg_blob).empty());
+      CHECK(qi::DetectSafeRasterImageMime("<html>hi</html>").empty());
+      CHECK(qi::DetectSafeRasterImageMime("RIFF1234").empty());  // truncated WebP
+      CHECK(qi::DetectSafeRasterImageMime(std::string("RIFF1234WEBP", 12)) == "image/webp");
+      CHECK(qi::DetectSafeRasterImageMime(std::string("\xFF\xD8\xFF\xE0", 4)) == "image/jpeg");
+      CHECK(qi::DetectSafeRasterImageMime(std::string("GIF89a", 6)) == "image/gif");
+      CHECK(qi::DetectSafeRasterImageMime(std::string("\x00\x00\x01\x00\x01\x00", 6)) ==
+            "image/x-icon");
+      CHECK(qi::DetectSafeRasterImageMime(std::string("BM0123456789ab", 14)) == "image/bmp");
+    }
+
+    // Bookmarks: BOM stripped, bad schemes stripped, symlink/FIFO refused
+    {
+      std::ofstream bm(prof1 / "Bookmarks", std::ios::binary | std::ios::trunc);
+      bm << "\xEF\xBB\xBF"
+         << R"JSON({"roots":{"bookmark_bar":{"children":[)JSON"
+         << R"JSON({"id":"1","name":"Good","type":"url","url":"https://good.example/"},)JSON"
+         << R"JSON({"id":"2","name":"Bad","type":"url","url":"javascript:alert(1)"}]}}})JSON";
+      bm.close();
+      auto bms = qi::ReadChromeBookmarksFromDir(sym_root.string(), "Profile 1");
+      CHECK(bms.size() == 1 && bms[0].children.size() == 1 &&
+            bms[0].children[0].url == "https://good.example/");
+
+      fs::path prof_bm_sym = real_root / "Profile BmSym";
+      fs::create_directories(prof_bm_sym);
+      fs::create_symlink(prof1 / "Bookmarks", prof_bm_sym / "Bookmarks");
+      CHECK(qi::ReadChromeBookmarksFromDir(real_root.string(), "Profile BmSym").empty());
+    }
+
+    // Extensions: BOM + _locales O_NOFOLLOW + popup normalization + icon escape refusal
+    {
+      CHECK(qi::SanitizeExtensionPopupPath("/popup.html") == "popup.html");
+      CHECK(qi::SanitizeExtensionPopupPath("ui/popup.html?v=1") == "ui/popup.html?v=1");
+      CHECK(qi::SanitizeExtensionPopupPath("//evil.example/p.html").empty());
+      CHECK(qi::SanitizeExtensionPopupPath("javascript:alert(1)").empty());
+      CHECK(qi::SanitizeExtensionPopupPath("../escape.html").empty());
+      CHECK(qi::SanitizeExtensionPopupPath("%2e%2e/escape.html").empty());
+
+      fs::path ext_dir = prof1 / "Extensions" / "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" / "1.0";
+      fs::create_directories(ext_dir / "_locales" / "en");
+      fs::path outside_png = tmp / "s23-outside.png";
+      { std::ofstream(outside_png) << "\x89PNG\r\n\x1a\nDATA"; }
+      fs::path inside_png = ext_dir / "icon48.png";
+      { std::ofstream(inside_png) << "\x89PNG\r\n\x1a\nDATA"; }
+      fs::create_symlink(outside_png, ext_dir / "escape.png");
+      { std::ofstream(ext_dir / "bad.svg") << "<svg/>"; }
+
+      CHECK(qi::ResolveSafeExtensionIcon(ext_dir.string(), "/icon48.png") ==
+            fs::canonical(inside_png).string());
+      CHECK(qi::ResolveSafeExtensionIcon(ext_dir.string(), "//icon48.png").empty());
+      CHECK(qi::ResolveSafeExtensionIcon(ext_dir.string(), "escape.png").empty());
+      CHECK(qi::ResolveSafeExtensionIcon(ext_dir.string(), "bad.svg").empty());
+      CHECK(qi::ResolveSafeExtensionIcon(ext_dir.string(), "../escape.png").empty());
+
+      {
+        std::ofstream mf(ext_dir / "_locales" / "en" / "messages.json", std::ios::binary);
+        mf << "\xEF\xBB\xBF" << R"({"ext_name":{"message":"BOM Extension"}})";
+      }
+      {
+        std::ofstream mf(ext_dir / "manifest.json", std::ios::binary);
+        mf << "\xEF\xBB\xBF"
+           << R"({"name":"__MSG_ext_name__","version":"1.0","icons":{"48":"/icon48.png"},)"
+           << R"("action":{"default_popup":"/popup.html"}})";
+      }
+      {
+        std::ofstream pf(prof1 / "Preferences", std::ios::binary);
+        pf << R"({"extensions":{"settings":{)"
+           << R"("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":{"location":1,"state":1,"path":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1.0"},)"
+           << R"("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":{"location":1,"state":1,"path":"../../escape"})"
+           << R"(}}})";
+      }
+      auto exts = qi::ReadChromeExtensionsFromDir(sym_root.string(), "Profile 1", {});
+      CHECK(exts.size() == 1);
+      CHECK(exts[0].name == "BOM Extension");
+      CHECK(exts[0].popup_path == "popup.html");
+      CHECK(exts[0].icon_path == fs::canonical(inside_png).string());
+
+      // Symlinked _locales inside extension dir must NOT be followed
+      fs::path ext_sym_loc = tmp / "s23-ext-symloc";
+      fs::create_directories(ext_sym_loc);
+      fs::path outside_loc = tmp / "s23-outside-loc";
+      fs::create_directories(outside_loc / "en");
+      {
+        std::ofstream(outside_loc / "en" / "messages.json")
+            << R"({"secret":{"message":"LEAKED_LOCALE"}})";
+      }
+      fs::create_symlink(outside_loc, ext_sym_loc / "_locales");
+      {
+        std::ofstream(ext_sym_loc / "manifest.json")
+            << R"({"name":"__MSG_secret__","version":"1.0"})";
+      }
+      // Trailing slash on unpacked dir must still produce valid fake_id
+      auto exts2 = qi::ReadChromeExtensionsFromDir(sym_root.string(), "Profile 1",
+                                                   {ext_sym_loc.string() + "/"});
+      bool found_unpacked = false;
+      for (const auto& e : exts2) {
+        if (e.unpacked) {
+          found_unpacked = true;
+          CHECK(e.name == "__MSG_secret__");  // symlinked _locales NOT read!
+          CHECK(qi::ValidateProfileFolderName(e.id));
+        }
+      }
+      CHECK(found_unpacked);
+    }
+
+    // InspectProfileCrypto: missing Network -> unknown=false; symlinked Network/profile/Local State -> unknown=true
+    {
+      fs::path cr_root = tmp / "s23-crypto";
+      fs::create_directories(cr_root / "Default");
+      auto c_clean = qi::InspectProfileCrypto(cr_root.string(), "Default", 158,
+                                              (tmp / "s23-pbase").string());
+      CHECK(!c_clean.unknown);
+
+      // Symlinked Network dir -> unknown=true
+      fs::create_symlink(tmp, cr_root / "Default" / "Network");
+      auto c_sym_net = qi::InspectProfileCrypto(cr_root.string(), "Default", 158,
+                                                (tmp / "s23-pbase").string());
+      CHECK(c_sym_net.unknown);
+      fs::remove(cr_root / "Default" / "Network");
+
+      // Symlinked profile dir -> unknown=true
+      fs::create_symlink(cr_root / "Default", cr_root / "Profile Sym");
+      auto c_sym_prof = qi::InspectProfileCrypto(cr_root.string(), "Profile Sym", 158,
+                                                 (tmp / "s23-pbase").string());
+      CHECK(c_sym_prof.unknown);
+
+      // Symlinked Local State -> unknown=true
+      fs::path ls_target = tmp / "s23-ls-target.json";
+      { std::ofstream(ls_target) << "{}"; }
+      fs::create_symlink(ls_target, cr_root / "Local State");
+      auto c_sym_ls = qi::InspectProfileCrypto(cr_root.string(), "Default", 158,
+                                               (tmp / "s23-pbase").string());
+      CHECK(c_sym_ls.unknown);
+    }
+
+    // CleanupSqliteSnapshotCache removes db-cache/p-<pid> cleanly
+    qi::CleanupSqliteSnapshotCache();
+    CHECK(!fs::exists(pid_dir));
+  }
+
+  // 23e. profiles.cc CEF-free validation (ValidateProfileFolderName, ListChromeProfilesInDir,
+  //      LastUsedProfileInDir) & IsUiRpcAuthorized IPC matrix
+  {
+    CHECK(!qi::ValidateProfileFolderName(".ssh"));
+    CHECK(!qi::ValidateProfileFolderName(".hidden"));
+    CHECK(!qi::ValidateProfileFolderName("-flag"));
+    CHECK(!qi::ValidateProfileFolderName("--profile"));
+    CHECK(!qi::ValidateProfileFolderName("bad\xE2\x80\xAEname"));
+
+    fs::path pr_root = tmp / "s23-profiles";
+    fs::create_directories(pr_root / "Default");
+    fs::create_directories(pr_root / "Profile 1");
+    fs::create_symlink(tmp, pr_root / "Profile Sym");
+    fs::path pic_real = pr_root / "Default" / "Google Profile Picture.png";
+    { std::ofstream(pic_real) << "\x89PNG\r\n\x1a\nPIC"; }
+    fs::create_symlink(pic_real, pr_root / "Profile 1" / "Google Profile Picture.png");
+    {
+      std::ofstream ls(pr_root / "Local State");
+      ls << R"({"profile":{"last_used":"Profile 1","profiles_order":["Default","Profile 1","Profile Sym",".ssh","-bad","../etc"],)"
+         << R"("info_cache":{"Default":{"name":"Main"},"Profile 1":{"name":"Work"},"Profile Sym":{"name":"Evil"}}}})";
+    }
+    fs::path pr_sym_root = tmp / "s23-profiles-symroot";
+    fs::create_symlink(pr_root, pr_sym_root);
+
+    bool absent = true;
+    auto list = qi::ListChromeProfilesInDir(pr_sym_root.string(), &absent);
+    CHECK(!absent);
+    CHECK(list.size() == 2);
+    CHECK(list[0].dir == "Default" && !list[0].picture.empty());
+    CHECK(list[1].dir == "Profile 1" && list[1].picture.empty());  // symlinked picture ignored!
+    CHECK(qi::LastUsedProfileInDir(pr_sym_root.string()) == "Profile 1");
+
+    // Symlinked last_used falls back to Default
+    {
+      std::ofstream ls(pr_root / "Local State", std::ios::trunc);
+      ls << R"({"profile":{"last_used":"Profile Sym"}})";
+    }
+    CHECK(qi::LastUsedProfileInDir(pr_root.string()) == "Default");
+
+    // Symlinked / FIFO Local State fails closed (empty list, absent == false)
+    fs::path ls_sym_root = tmp / "s23-profiles-symls";
+    fs::create_directories(ls_sym_root / "Default");
+    fs::create_symlink(pr_root / "Local State", ls_sym_root / "Local State");
+    absent = true;
+    CHECK(qi::ListChromeProfilesInDir(ls_sym_root.string(), &absent).empty());
+    CHECK(!absent);
+
+    fs::path ls_fifo_root = tmp / "s23-profiles-fifols";
+    fs::create_directories(ls_fifo_root / "Default");
+    CHECK(::mkfifo((ls_fifo_root / "Local State").c_str(), 0600) == 0);
+    absent = true;
+    CHECK(qi::ListChromeProfilesInDir(ls_fifo_root.string(), &absent).empty());
+    CHECK(!absent);
+
+    // IPC authorization matrix (IsUiRpcAuthorized)
+    using K = qi::UiSenderKind;
+    CHECK(qi::IsUiRpcAuthorized("tab.copyUrl", K::Sidebar));
+    CHECK(!qi::IsUiRpcAuthorized("tab.copyUrl", K::LibraryTab));
+    CHECK(!qi::IsUiRpcAuthorized("tab.copyUrl", K::Other));
+
+    CHECK(qi::IsUiRpcAuthorized("peek.copyUrl", K::PeekBar));
+    CHECK(!qi::IsUiRpcAuthorized("peek.copyUrl", K::Sidebar));
+
+    CHECK(qi::IsUiRpcAuthorized("download.open", K::LibraryTab));
+    CHECK(qi::IsUiRpcAuthorized("download.reveal", K::LibraryTab));
+    CHECK(!qi::IsUiRpcAuthorized("download.open", K::Sidebar));
+    CHECK(!qi::IsUiRpcAuthorized("download.open", K::NewtabTab));
+    CHECK(!qi::IsUiRpcAuthorized("download.reveal", K::Agent));
+    CHECK(!qi::IsUiRpcAuthorized("download.open", K::Other));
+
+    CHECK(qi::IsUiRpcAuthorized("library.bookmarks", K::LibraryTab));
+    CHECK(!qi::IsUiRpcAuthorized("library.bookmarks", K::NewtabTab));
+    CHECK(qi::IsUiRpcAuthorized("library.downloads", K::LibraryTab));
+    CHECK(qi::IsUiRpcAuthorized("library.downloads", K::Sidebar));
+    CHECK(!qi::IsUiRpcAuthorized("library.downloads", K::NewtabTab));
+    CHECK(qi::IsUiRpcAuthorized("library.history", K::LibraryTab));
+    CHECK(qi::IsUiRpcAuthorized("library.history", K::NewtabTab));
+    CHECK(!qi::IsUiRpcAuthorized("library.history", K::Agent));
+
+    CHECK(qi::IsUiRpcAuthorized("profile.list", K::ProfilesTab));
+    CHECK(qi::IsUiRpcAuthorized("profile.openWindow", K::ProfilesTab));
+    CHECK(!qi::IsUiRpcAuthorized("profile.list", K::Sidebar));
+    CHECK(!qi::IsUiRpcAuthorized("profile.openWindow", K::LibraryTab));
+    CHECK(!qi::IsUiRpcAuthorized("profile.openWindow", K::Other));
+
+    CHECK(qi::IsUiRpcAuthorized("space.create", K::Sidebar));
+    CHECK(!qi::IsUiRpcAuthorized("space.create", K::ProfilesTab));
+    CHECK(qi::IsUiRpcAuthorized("space.delete", K::Sidebar));
+    CHECK(!qi::IsUiRpcAuthorized("space.delete", K::ProfilesTab));
+    CHECK(qi::IsUiRpcAuthorized("space.select", K::Sidebar));
+    CHECK(!qi::IsUiRpcAuthorized("space.select", K::NewtabTab));
+    CHECK(qi::IsUiRpcAuthorized("space.update", K::Sidebar));
+    CHECK(qi::IsUiRpcAuthorized("space.update", K::ProfilesTab));
+    CHECK(!qi::IsUiRpcAuthorized("space.update", K::LibraryTab));
+
+    CHECK(qi::IsUiRpcAuthorized("permission.current", K::Permission));
+    CHECK(qi::IsUiRpcAuthorized("permission.respond", K::Permission));
+    CHECK(!qi::IsUiRpcAuthorized("permission.respond", K::SettingsTab));
+    CHECK(!qi::IsUiRpcAuthorized("permission.respond", K::Other));
+
+    for (const char* m : {"permissions.list", "permissions.setDefault", "permissions.setSite",
+                          "permissions.resetSite", "permissions.resetAll",
+                          "permissions.openChromeSettings"}) {
+      CHECK(qi::IsUiRpcAuthorized(m, K::SettingsTab));
+      CHECK(qi::IsUiRpcAuthorized(m, K::Sidebar));
+      CHECK(!qi::IsUiRpcAuthorized(m, K::NewtabTab));
+      CHECK(!qi::IsUiRpcAuthorized(m, K::LibraryTab));
+      CHECK(!qi::IsUiRpcAuthorized(m, K::Other));
+    }
+    CHECK(qi::IsUiRpcAuthorized("config.update", K::SettingsTab));
+    CHECK(!qi::IsUiRpcAuthorized("config.update", K::Sidebar));
+    CHECK(qi::IsUiRpcAuthorized("agent.send", K::Agent));
+    CHECK(!qi::IsUiRpcAuthorized("agent.send", K::SettingsTab));
+  }
+}
+
 }  // namespace
 
 int main() {
   try {
     TestSandbox sb;
     RunAllTests(sb);
+    RunSection23HardeningTests(sb);
     std::cout << "qi-tests: " << g_passed << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

@@ -16,13 +16,14 @@
 #include "workspace.h"
 
 #include <fcntl.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -33,9 +34,11 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "include/cef_app.h"
@@ -66,42 +69,106 @@ namespace {
 
 // ---- Helpers ----------------------------------------------------------------
 
-void CopyToClipboard(const std::string& text) {
-  FILE* p = popen("wl-copy", "w");
-  if (!p) return;
-  fwrite(text.data(), 1, text.size(), p);
-  pclose(p);
-}
-
-bool OpenExternalPath(const std::string& path) {
-  if (path.empty() || path[0] != '/') return false;
-  for (unsigned char c : path) {
-    if (c < 0x20 || c == 0x7f) return false;
+// Serialized non-blocking clipboard worker (namespace-scope; safe under -fno-threadsafe-statics).
+// Snapshots wl-copy binary, strict allowlist env, and cwd on the UI thread before enqueueing so
+// the worker never touches environ or mutable global config off-thread.
+class ClipboardWorker {
+ public:
+  void ResetForInit() {
+    std::lock_guard<std::mutex> lock(mu_);
+    cancel_flag_.store(false, std::memory_order_release);
+    stopped_ = false;
+    has_pending_ = false;
+    pending_text_.clear();
+    pending_exec_.clear();
+    pending_env_.clear();
+    pending_cwd_.clear();
   }
-  std::string cmd = "xdg-open";
-  std::string arg = path;
-  char* argv[] = {cmd.data(), arg.data(), nullptr};
 
-  std::vector<std::string> clean_env = BuildSpawnEnv(environ);
-  std::vector<char*> envp;
-  envp.reserve(clean_env.size() + 1);
-  for (auto& s : clean_env) envp.push_back(s.data());
-  envp.push_back(nullptr);
+  void Enqueue(const std::string& text) {
+    if (text.empty() || text.size() > kMaxClipboardTextBytes ||
+        text.find('\0') != std::string::npos) {
+      return;
+    }
+    std::string exec_path;
+    std::vector<std::string> env_storage;
+    std::string work_dir;
+    if (!PrepareWaylandClipboardInvocation("", &exec_path, &env_storage, &work_dir)) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (stopped_) return;
+    pending_text_ = text;
+    pending_exec_ = std::move(exec_path);
+    pending_env_ = std::move(env_storage);
+    pending_cwd_ = std::move(work_dir);
+    has_pending_ = true;
+    if (!worker_.joinable()) {
+      worker_ = std::thread([this]() { RunLoop(); });
+    }
+    cv_.notify_one();
+  }
 
-  posix_spawn_file_actions_t actions;
-  if (posix_spawn_file_actions_init(&actions) != 0) return false;
-  bool ok = true;
-  if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0 ||
-      posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
-      posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0) {
-    ok = false;
+  void Stop() {
+    cancel_flag_.store(true, std::memory_order_release);
+    std::thread to_join;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stopped_ = true;
+      has_pending_ = false;
+      pending_text_.clear();
+      pending_exec_.clear();
+      pending_env_.clear();
+      pending_cwd_.clear();
+      if (worker_.joinable()) to_join = std::move(worker_);
+    }
+    cv_.notify_all();
+    if (to_join.joinable()) to_join.join();
   }
-  pid_t pid = 0;
-  if (ok) {
-    ok = (posix_spawnp(&pid, "xdg-open", &actions, nullptr, argv, envp.data()) == 0);
+
+ private:
+  void RunLoop() {
+    while (true) {
+      std::string text;
+      std::string exec_path;
+      std::vector<std::string> env_storage;
+      std::string work_dir;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&]() { return stopped_ || has_pending_; });
+        if (stopped_) return;
+        text = std::move(pending_text_);
+        exec_path = std::move(pending_exec_);
+        env_storage = std::move(pending_env_);
+        work_dir = std::move(pending_cwd_);
+        has_pending_ = false;
+      }
+      CopyTextToWaylandClipboardPrepared(text, exec_path, env_storage, work_dir,
+                                         kDefaultClipboardTimeoutMs, &cancel_flag_);
+    }
   }
-  posix_spawn_file_actions_destroy(&actions);
-  return ok;
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::atomic<bool> cancel_flag_{false};
+  bool stopped_ = false;
+  bool has_pending_ = false;
+  std::string pending_text_;
+  std::string pending_exec_;
+  std::vector<std::string> pending_env_;
+  std::string pending_cwd_;
+  std::thread worker_;
+};
+
+ClipboardWorker g_clipboard_worker;
+
+void CopyToClipboard(const std::string& text) { g_clipboard_worker.Enqueue(text); }
+
+bool OpenExternalPath(const std::string& path, ExternalOpenKind kind) {
+  std::vector<std::string> extra_strip;
+  const std::string& key_env = CurrentConfig().agent_api_key_env;
+  if (!key_env.empty()) extra_strip.push_back(key_env);
+  return OpenExternalPathHardened(path, kind, extra_strip);
 }
 
 std::string Lower(std::string s) {
@@ -443,11 +510,36 @@ class QiWindow : public CefBaseRefCounted {
   };
   std::vector<OneShotMediaGrant> one_shot_grants;
 
-  // Private-window in-memory screen-share overrides (never written to disk)
+  // Private-window in-memory screen-share overrides (never written to disk; bounded to kMaxPermissionOrigins)
   PermDecision priv_screen_share_default = PermDecision::Ask;
   std::map<std::string, PermDecision> priv_screen_share_sites;
   std::set<std::string> priv_known_origins;
   CefRefPtr<CefRegistration> priv_setting_observer_reg;
+
+  void AddPrivateKnownOrigin(const std::string& orig) {
+    if (orig.empty() || priv_known_origins.count(orig) > 0) return;
+    if (priv_known_origins.size() >= kMaxPermissionOrigins) return;
+    priv_known_origins.insert(orig);
+  }
+
+  void SetPrivateScreenShareSite(const std::string& orig, PermDecision pd) {
+    if (orig.empty()) return;
+    const bool existing = (priv_screen_share_sites.count(orig) > 0);
+    if (!existing && priv_known_origins.count(orig) == 0 &&
+        priv_known_origins.size() >= kMaxPermissionOrigins) {
+      bool evicted = false;
+      for (auto it = priv_known_origins.begin(); it != priv_known_origins.end(); ++it) {
+        if (priv_screen_share_sites.count(*it) == 0) {
+          priv_known_origins.erase(it);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) return;
+    }
+    priv_known_origins.insert(orig);
+    priv_screen_share_sites[orig] = pd;
+  }
 
   CefRefPtr<CefBrowserView> agent_view;
   CefRefPtr<SizedBrowserViewDelegate> agent_del;
@@ -783,8 +875,16 @@ std::map<std::string, PermissionStore>& ProfilePermissionStores() {
   return stores;
 }
 
+// Non-persistent fallback returned when PermissionsForProfile receives an invalid profile name
+// (namespace-scope; safe under -fno-threadsafe-statics; never aliases onto StartupProfile()).
+PermissionStore g_invalid_permission_store;
+
 PermissionStore& PermissionsForProfile(const std::string& raw_profile) {
   std::string prof = raw_profile.empty() ? StartupProfile() : raw_profile;
+  if (!ValidateProfileFolderName(prof)) {
+    g_invalid_permission_store.ResetAll();
+    return g_invalid_permission_store;
+  }
   auto& stores = ProfilePermissionStores();
   auto it = stores.find(prof);
   if (it != stores.end()) return it->second;
@@ -2695,6 +2795,48 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     p = parsed->GetDictionary();
   }
 
+  // Classify the verified WebUI sender once and enforce centralized method->page authorization.
+  const std::string sender_url =
+      (sender && sender->GetMainFrame()) ? sender->GetMainFrame()->GetURL().ToString() : "";
+  UiSenderKind sender_kind = UiSenderKind::Other;
+  if (sender && sidebar_view && sidebar_view->GetBrowser() &&
+      sidebar_view->GetBrowser()->IsSame(sender) &&
+      IsSafeInternalQiPage(sender_url, "sidebar.html")) {
+    sender_kind = UiSenderKind::Sidebar;
+  } else if (sender && peek_bar_view && peek_bar_view->GetBrowser() &&
+             peek_bar_view->GetBrowser()->IsSame(sender) &&
+             IsSafeInternalQiPage(sender_url, "peek.html")) {
+    sender_kind = UiSenderKind::PeekBar;
+  } else if (sender && permission_view && permission_view->GetBrowser() &&
+             permission_view->GetBrowser()->IsSame(sender) &&
+             IsSafeInternalQiPage(sender_url, "permission.html")) {
+    sender_kind = UiSenderKind::Permission;
+  } else if (sender && agent_view && agent_view->GetBrowser() &&
+             agent_view->GetBrowser()->IsSame(sender) &&
+             IsSafeInternalQiPage(sender_url, "agent.html")) {
+    sender_kind = UiSenderKind::Agent;
+  } else if (IsUiAlloyPageBrowser(sender, "settings.html")) {
+    sender_kind = UiSenderKind::SettingsTab;
+  } else if (IsUiAlloyPageBrowser(sender, "profiles.html")) {
+    sender_kind = UiSenderKind::ProfilesTab;
+  } else if (IsUiAlloyPageBrowser(sender, "library.html")) {
+    sender_kind = UiSenderKind::LibraryTab;
+  } else if (IsUiAlloyPageBrowser(sender, "newtab.html")) {
+    sender_kind = UiSenderKind::NewtabTab;
+  }
+
+  if (!IsUiRpcAuthorized(method, sender_kind)) {
+    fail("Unauthorized");
+    return;
+  }
+
+  auto opt_string_valid = [&](const char* key) -> bool {
+    return !p->HasKey(key) || p->GetType(key) == VTYPE_STRING;
+  };
+  auto req_string_valid = [&](const char* key) -> bool {
+    return p->HasKey(key) && p->GetType(key) == VTYPE_STRING;
+  };
+
   if (method == "app.bootstrap") { ok(BuildBootstrapJson()); return; }
   if (method == "theme.get") { ok(CurrentTheme().ToJson()); return; }
 
@@ -2826,9 +2968,17 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   }
   if (method == "tab.reopenClosed") { ReopenLastClosed(); ok(); return; }
   if (method == "tab.copyUrl") {
-    std::string u = p->GetString("url");
+    if (!opt_string_valid("url")) {
+      fail("Invalid URL");
+      return;
+    }
+    std::string u = p->GetString("url").ToString();
     if (u.empty()) {
       if (auto* t = FocusedTab()) u = t->url;
+    }
+    if (u.size() > kMaxWebUrlBytesLimit || HasControlOrInvisibleUnicode(u)) {
+      fail("Invalid URL");
+      return;
     }
     if (!u.empty()) CopyToClipboard(u);
     ok();
@@ -2938,22 +3088,52 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   }
 
   // ---- Spaces ----
-  if (method == "space.select") { SelectSpace(p->GetString("id")); ok(); return; }
+  if (method == "space.select") {
+    if (!req_string_valid("id")) { fail("Invalid space id"); return; }
+    SelectSpace(p->GetString("id"));
+    ok();
+    return;
+  }
   if (method == "space.create") {
+    if (!opt_string_valid("name") || !opt_string_valid("icon") ||
+        !opt_string_valid("color_key") || !opt_string_valid("profile")) {
+      fail("Invalid space parameters");
+      return;
+    }
+    std::string prof = p->GetString("profile").ToString();
+    if (!prof.empty() &&
+        (!ValidateProfileFolderName(prof) ||
+         (!KnownProfileFolder(ActiveRoot(), prof) && !(priv && prof == initial_profile)))) {
+      fail("Invalid profile directory");
+      return;
+    }
     auto& sp = ws.CreateSpace(p->GetString("name"), p->GetString("icon"),
-                              p->GetString("color_key"), p->GetString("profile"));
+                              p->GetString("color_key"), prof);
     SelectSpace(sp.id);
     ok("{\"id\":\"" + JsonEscape(sp.id) + "\"}");
     return;
   }
   if (method == "space.update") {
+    if (!req_string_valid("id") || !opt_string_valid("name") || !opt_string_valid("icon") ||
+        !opt_string_valid("color_key") || !opt_string_valid("profile")) {
+      fail("Invalid space parameters");
+      return;
+    }
+    std::string prof = p->GetString("profile").ToString();
+    if (!prof.empty() &&
+        (!ValidateProfileFolderName(prof) ||
+         (!KnownProfileFolder(ActiveRoot(), prof) && !(priv && prof == initial_profile)))) {
+      fail("Invalid profile directory");
+      return;
+    }
     ws.UpdateSpace(p->GetString("id"), p->GetString("name"), p->GetString("icon"),
-                   p->GetString("color_key"), p->GetString("profile"));
+                   p->GetString("color_key"), prof);
     BroadcastState();
     ok();
     return;
   }
   if (method == "space.delete") {
+    if (!req_string_valid("id")) { fail("Invalid space id"); return; }
     ws.DeleteSpace(p->GetString("id"));
     SelectSpace(ws.ActiveSpaceId());
     ok();
@@ -3169,9 +3349,13 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   if (method == "ext.openWebStore") { OpenTab("https://chromewebstore.google.com/"); ok(); return; }
   if (method == "profile.list") { ok(BuildProfilesJson(true)); return; }
   if (method == "profile.openWindow") {
-    std::string root_id = p->GetString("root");
-    std::string dir = p->GetString("dir");
-    std::string root_dir = p->GetString("root_dir");
+    if (!opt_string_valid("root") || !opt_string_valid("dir") || !opt_string_valid("root_dir")) {
+      fail("Invalid profile parameters");
+      return;
+    }
+    std::string root_id = p->GetString("root").ToString();
+    std::string dir = p->GetString("dir").ToString();
+    std::string root_dir = p->GetString("root_dir").ToString();
     if (!dir.empty() && !ValidateProfileFolderName(dir)) {
       fail("Invalid profile directory");
       return;
@@ -3180,6 +3364,14 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
         root_id.empty() ||
         (root_id == ActiveRoot().id && (root_dir.empty() || root_dir == ActiveRoot().dir));
     if (same_root) {
+      if (!root_dir.empty() && root_dir != ActiveRoot().dir) {
+        fail("Invalid browser root directory");
+        return;
+      }
+      if (!dir.empty() && !KnownProfileFolder(ActiveRoot(), dir)) {
+        fail("Unknown profile directory");
+        return;
+      }
       OpenNewWindow(dir, "qi://ui/newtab.html", false);
     } else {
       if (root_id == "custom" || dir.empty()) {
@@ -3191,14 +3383,11 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
         fail("Unknown browser root");
         return;
       }
-      bool known_prof = false;
-      for (const auto& cp : ProfilesIn(target)) {
-        if (cp.dir == dir) {
-          known_prof = true;
-          break;
-        }
+      if (!root_dir.empty() && root_dir != target.dir) {
+        fail("Invalid browser root directory");
+        return;
       }
-      if (!known_prof) {
+      if (!KnownProfileFolder(target, dir)) {
         fail("Unknown profile directory");
         return;
       }
@@ -3210,7 +3399,15 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
 
   // ---- Library (History, Bookmarks, Downloads) ----
   if (method == "library.history") {
-    auto hist = QueryChromeHistory(ws.ActiveProfileDir(), p->GetString("query"), 150);
+    if (!opt_string_valid("query")) {
+      fail("Invalid query");
+      return;
+    }
+    if (priv) {
+      ok("[]");
+      return;
+    }
+    auto hist = QueryChromeHistory(ws.ActiveProfileDir(), p->GetString("query").ToString(), 150);
     std::ostringstream o;
     o << "[";
     for (size_t i = 0; i < hist.size(); ++i) {
@@ -3227,6 +3424,10 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   if (method == "library.bookmarks") { ok(ChromeBookmarksJson(ws.ActiveProfileDir())); return; }
   if (method == "library.downloads") { ok(DownloadsJson()); return; }
   if (method == "download.open" || method == "download.reveal") {
+    if (!req_string_valid("path")) {
+      fail("Invalid download path");
+      return;
+    }
     std::vector<std::string> completed_paths;
     for (const auto& d : Downloads()) {
       if (d.state == 1 && !d.full_path.empty()) completed_paths.push_back(d.full_path);
@@ -3237,15 +3438,14 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
       return;
     }
     if (method == "download.open") {
-      if (!OpenExternalPath(matched)) {
+      if (!OpenExternalPath(matched, ExternalOpenKind::FileOnly)) {
         fail("Failed to open download");
         return;
       }
     } else {
       std::string parent = fs::path(matched).parent_path().string();
-      struct stat pst {};
-      if (parent.empty() || ::lstat(parent.c_str(), &pst) != 0 || S_ISLNK(pst.st_mode) ||
-          !S_ISDIR(pst.st_mode) || !OpenExternalPath(parent)) {
+      if (parent.empty() || parent == "/" ||
+          !OpenExternalPath(parent, ExternalOpenKind::DirectoryOnly)) {
         fail("Failed to reveal download");
         return;
       }
@@ -3549,37 +3749,37 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
   }
 
   // ---- Permissions & Privacy ----
-  auto is_permission_view_sender = [&]() -> bool {
-    return sender && permission_view && permission_view->GetBrowser() &&
-           permission_view->GetBrowser()->IsSame(sender);
-  };
-  auto is_settings_or_sidebar_sender = [&]() -> bool {
-    if (!sender || !sender->GetMainFrame()) return false;
-    if (sidebar_view && sidebar_view->GetBrowser() && sidebar_view->GetBrowser()->IsSame(sender)) {
-      return true;
-    }
-    return is_settings_ui_sender();
-  };
   if (method == "permission.current") {
-    if (!is_permission_view_sender()) { fail("Unauthorized"); return; }
     ok(BuildActivePromptJson());
     return;
   }
   if (method == "permission.respond") {
-    if (!is_permission_view_sender()) { fail("Unauthorized"); return; }
-    uint64_t req_id = static_cast<uint64_t>(std::max(0, p->GetInt("reqId")));
+    if (!p->HasKey("reqId") || p->GetType("reqId") != VTYPE_INT || p->GetInt("reqId") <= 0 ||
+        !req_string_valid("decision")) {
+      fail("Invalid permission response parameters");
+      return;
+    }
+    uint64_t req_id = static_cast<uint64_t>(p->GetInt("reqId"));
+    std::string decision = p->GetString("decision").ToString();
+    if (decision != "allow" && decision != "allow_once" && decision != "block" &&
+        decision != "dismiss") {
+      fail("Invalid permission decision");
+      return;
+    }
     if (req_id == 0 || req_id != active_perm_req_id) { fail("Stale permission request"); return; }
-    AnswerPermission(req_id, p->GetString("decision").ToString());
+    AnswerPermission(req_id, decision);
     ok();
     return;
   }
   if (method == "permissions.list") {
-    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
     ok(BuildPermissionsJson());
     return;
   }
   if (method == "permissions.setDefault") {
-    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    if (!req_string_valid("type") || !req_string_valid("value")) {
+      fail("Invalid permission type or value");
+      return;
+    }
     PermType pt;
     PermDecision pd;
     if (!ParsePermType(p->GetString("type").ToString(), &pt) ||
@@ -3601,7 +3801,10 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "permissions.setSite") {
-    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    if (!req_string_valid("origin") || !req_string_valid("type") || !req_string_valid("value")) {
+      fail("Invalid origin, type, or value");
+      return;
+    }
     std::string orig = NormalizePermissionOrigin(p->GetString("origin").ToString());
     PermType pt;
     PermDecision pd;
@@ -3613,8 +3816,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     if (pt == PermType::ScreenShare) {
       if (!IsWaylandSession() && pd == PermDecision::Allow) pd = PermDecision::Ask;
       if (priv) {
-        priv_known_origins.insert(orig);
-        priv_screen_share_sites[orig] = pd;
+        SetPrivateScreenShareSite(orig, pd);
       } else {
         PermissionsForProfile(EffectiveProfileDir()).SetSiteScreenShare(orig, pd);
       }
@@ -3623,7 +3825,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
         ctx->SetContentSetting(orig, orig, PermTypeToCefContentType(pt),
                                PermDecisionToCef(pd, false));
       }
-      if (priv) priv_known_origins.insert(orig);
+      if (priv) AddPrivateKnownOrigin(orig);
       else PermissionsForProfile(EffectiveProfileDir()).AddKnownOrigin(orig);
     }
     BroadcastPermissions();
@@ -3631,7 +3833,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "permissions.resetSite") {
-    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    if (!req_string_valid("origin")) { fail("Invalid origin"); return; }
     std::string orig = NormalizePermissionOrigin(p->GetString("origin").ToString());
     if (orig.empty()) { fail("Invalid origin"); return; }
     {
@@ -3656,7 +3858,6 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "permissions.resetAll") {
-    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
     auto ctx = ActiveContext();
     std::vector<std::string> origins;
     if (priv) {
@@ -3693,7 +3894,7 @@ void QiWindow::HandleUiRpc(CefRefPtr<CefBrowser> sender,
     return;
   }
   if (method == "permissions.openChromeSettings") {
-    if (!is_settings_or_sidebar_sender()) { fail("Unauthorized"); return; }
+    if (!req_string_valid("page")) { fail("Unknown Chrome settings page"); return; }
     std::string page = p->GetString("page").ToString();
     if (page == "privacy") OpenTab("chrome://settings/privacy", false);
     else if (page == "content") OpenTab("chrome://settings/content", false);
@@ -4013,7 +4214,12 @@ void QiWindow::SyncPermissionOverlay() {
     permission_overlay->SetVisible(active_perm_req_id != 0);
   }
   if (changed || active_perm_req_id != 0) {
-    SendUiEvent(permission_view, "prompt", BuildActivePromptJson());
+    if (permission_view && permission_view->GetBrowser() &&
+        permission_view->GetBrowser()->GetMainFrame() &&
+        IsSafeInternalQiPage(permission_view->GetBrowser()->GetMainFrame()->GetURL().ToString(),
+                             "permission.html")) {
+      SendUiEvent(permission_view, "prompt", BuildActivePromptJson());
+    }
   }
   if (changed) SyncLayout();
 }
@@ -4044,8 +4250,7 @@ void QiWindow::AnswerPermission(uint64_t req_id, const std::string& decision) {
           // On X11 never persist Allow (only Block or Ask).
           if (allow_persist && !IsWaylandSession()) continue;
           if (priv) {
-            priv_known_origins.insert(item.origin);
-            priv_screen_share_sites[item.origin] = pd;
+            SetPrivateScreenShareSite(item.origin, pd);
           } else {
             PermissionsForProfile(prof).SetSiteScreenShare(item.origin, pd);
           }
@@ -4054,7 +4259,7 @@ void QiWindow::AnswerPermission(uint64_t req_id, const std::string& decision) {
             ctx->SetContentSetting(item.origin, item.origin, PermTypeToCefContentType(pt),
                                    PermDecisionToCef(pd, false));
           }
-          if (priv) priv_known_origins.insert(item.origin);
+          if (priv) AddPrivateKnownOrigin(item.origin);
           else PermissionsForProfile(prof).AddKnownOrigin(item.origin);
         }
       }
@@ -4079,7 +4284,7 @@ void QiWindow::AnswerPermission(uint64_t req_id, const std::string& decision) {
           ctx->SetContentSetting(item.origin, item.origin, PermTypeToCefContentType(pt),
                                  PermDecisionToCef(pd, false));
         }
-        if (priv) priv_known_origins.insert(item.origin);
+        if (priv) AddPrivateKnownOrigin(item.origin);
         else PermissionsForProfile(prof).AddKnownOrigin(item.origin);
       }
       if (!item.managed_types.empty()) BroadcastPermissions();
@@ -4430,6 +4635,7 @@ void BroadcastAcpStateAndSyncConfig(const std::string& snapshot_json) {
 // ---- Global Shell API -------------------------------------------------------
 
 void InitShellSystem() {
+  g_clipboard_worker.ResetForInit();
   AcpCallbacks cbs;
   cbs.on_state = [](const std::string& snap) {
     PostToUi([snap]() { BroadcastAcpStateAndSyncConfig(snap); });
@@ -4465,6 +4671,7 @@ void InitShellSystem() {
 }
 
 void ShutdownShellSystem() {
+  g_clipboard_worker.Stop();
   CancelAllAgentCompletions();
   if (auto& ptr = AcpInstancePtr()) {
     // Clear callbacks before Shutdown so no PostToUi callback can resurrect AcpManager during CefShutdown.
@@ -4512,6 +4719,31 @@ void SpawnForRoot(const std::string& root_id,
     Tell("invalid profile directory");
     return;
   }
+
+  std::string target_arg;
+  if (root_id == "custom") {
+    if (custom_dir.empty() || custom_dir.size() > 4096 || custom_dir[0] != '/' ||
+        (custom_dir.size() > 1 && custom_dir.back() == '/') || HasUnsafePathChars(custom_dir) ||
+        HasDotOrDotDotComponent(custom_dir) || custom_dir == "/" || custom_dir == "/tmp" ||
+        custom_dir == "/var/tmp") {
+      Tell("invalid custom user data directory");
+      return;
+    }
+    struct stat cst {};
+    if (::lstat(custom_dir.c_str(), &cst) == 0 && (S_ISLNK(cst.st_mode) || !S_ISDIR(cst.st_mode))) {
+      Tell("invalid custom user data directory");
+      return;
+    }
+    target_arg = "--user-data-dir=" + custom_dir;
+  } else {
+    ChromeRoot target = RootById(root_id);
+    if (target.id.empty() || target.dir.empty()) {
+      Tell("unknown browser root");
+      return;
+    }
+    target_arg = "--browser=" + target.id;
+  }
+
   // When running from an installed prefix (<prefix>/lib/qi/qi), prefer its
   // matching <prefix>/bin/qi wrapper so qi.sh crash recovery stays active;
   // for source-tree builds (build/Release/qi), spawn /proc/self/exe directly.
@@ -4521,37 +4753,46 @@ void SpawnForRoot(const std::string& root_id,
   if (ed.size() > lib_suffix.size() &&
       ed.compare(ed.size() - lib_suffix.size(), lib_suffix.size(), lib_suffix) == 0) {
     std::string wrapper = ed.substr(0, ed.size() - lib_suffix.size()) + "/bin/qi";
-    if (access(wrapper.c_str(), X_OK) == 0) exe = wrapper;
+    if (IsExecutablePathSafe(wrapper)) exe = std::move(wrapper);
   }
   if (exe.empty()) {
     char self_buf[4096];
     ssize_t n = ::readlink("/proc/self/exe", self_buf, sizeof(self_buf) - 1);
     if (n > 0) {
       self_buf[n] = '\0';
-      if (access(self_buf, X_OK) == 0) exe = self_buf;
+      std::string self_path(self_buf);
+      if (IsExecutablePathSafe(self_path)) exe = std::move(self_path);
     }
   }
   if (exe.empty()) {
     std::string local = ed + "/qi";
-    if (access(local.c_str(), X_OK) == 0) exe = local;
+    if (IsExecutablePathSafe(local)) exe = std::move(local);
   }
-  if (exe.empty()) exe = HomeDir() + "/.local/bin/qi";
+  if (exe.empty()) {
+    const std::string home = HomeDir();
+    if (IsSafeHomeDir(home)) {
+      std::string home_bin = home + "/.local/bin/qi";
+      if (IsExecutablePathSafe(home_bin)) exe = std::move(home_bin);
+    }
+  }
+  if (exe.empty()) {
+    Tell("couldn't locate Qi executable");
+    return;
+  }
 
-  std::string a1 = (root_id == "custom" && !custom_dir.empty())
-                       ? ("--user-data-dir=" + custom_dir)
-                       : ("--browser=" + root_id);
-  std::string a2 = "--profile-directory=" + profile_dir;
-  char* argv[] = {exe.data(), a1.data(), a2.data(), nullptr};
+  std::vector<std::string> argv = {exe, target_arg};
+  if (!profile_dir.empty()) {
+    argv.push_back("--profile-directory=" + profile_dir);
+  }
 
-  std::vector<std::string> clean_env = BuildSpawnEnv(environ);
-  std::vector<char*> envp;
-  envp.reserve(clean_env.size() + 1);
-  for (auto& s : clean_env) envp.push_back(s.data());
-  envp.push_back(nullptr);
-
-  pid_t pid = 0;
-  int rc = posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, envp.data());
-  if (rc != 0) Tell("couldn't start " + root_id + ": " + strerror(rc));
+  const std::string clean_path = BuildCleanBinarySearchPath();
+  std::vector<std::string> clean_env = BuildSanitizedChildEnv(environ, clean_path);
+  int spawn_err = 0;
+  if (!SpawnDetachedProcess(exe, argv, clean_env, HomeDir(), kDefaultExternalOpenTimeoutMs,
+                            &spawn_err)) {
+    Tell("couldn't start " + root_id + ": " +
+         (spawn_err > 0 ? std::string(::strerror(spawn_err)) : std::string("spawn failed")));
+  }
 }
 
 void BroadcastThemeChange() {
@@ -4900,7 +5141,7 @@ bool OnPageRequestMediaAccess(CefRefPtr<CefBrowser> browser,
   std::string prof;
   w->ResolvePermissionScope(browser, &ctx, &prof);
   if (!w->priv) PermissionsForProfile(prof).AddKnownOrigin(orig);
-  else w->priv_known_origins.insert(orig);
+  else w->AddPrivateKnownOrigin(orig);
 
   std::vector<PermType> types;
   std::vector<std::string> labels;
@@ -5011,7 +5252,7 @@ bool OnPageShowPermissionPrompt(CefRefPtr<CefBrowser> browser,
     managed.push_back(pt);
     labels.push_back(label);
     if (!w->priv) PermissionsForProfile(prof).AddKnownOrigin(orig);
-    else w->priv_known_origins.insert(orig);
+    else w->AddPrivateKnownOrigin(orig);
     PermDecision d = ctx ? PermDecisionFromCef(ctx->GetContentSetting(
                                orig, orig, PermTypeToCefContentType(pt)))
                          : PermDecision::Ask;

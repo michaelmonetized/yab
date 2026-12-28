@@ -4,6 +4,7 @@
 
 #include "profile_compat.h"
 
+#include "config.h"
 #include "keyring_dbus.h"
 #include "mini_json.h"
 #include "paths.h"
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -26,8 +28,11 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -50,11 +55,12 @@ std::string Trim(std::string s) {
 std::string ReadSmallFile(const std::string& path,
                           size_t max_bytes = 2 * 1024 * 1024,
                           bool follow_symlinks = false) {
-  int flags = O_RDONLY | O_CLOEXEC | (follow_symlinks ? 0 : O_NOFOLLOW);
+  int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (follow_symlinks ? 0 : O_NOFOLLOW);
   int fd = ::open(path.c_str(), flags);
   if (fd < 0) return "";
   struct stat st {};
-  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || static_cast<size_t>(st.st_size) > max_bytes) {
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      static_cast<uint64_t>(st.st_size) > max_bytes) {
     ::close(fd);
     return "";
   }
@@ -76,16 +82,164 @@ std::string ReadSmallFile(const std::string& path,
   return out;
 }
 
+bool ReadFileAtNoFollow(int dirfd,
+                        const char* name,
+                        std::string* out,
+                        bool* existed = nullptr,
+                        size_t max_bytes = 16 * 1024 * 1024) {
+  if (!out || dirfd < 0 || !name || !*name) return false;
+  out->clear();
+  if (existed) *existed = false;
+
+  int fd = ::openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    if (errno == ENOENT) return true;
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      static_cast<uint64_t>(st.st_size) > max_bytes) {
+    ::close(fd);
+    return false;
+  }
+  std::string buf;
+  if (st.st_size > 0) buf.reserve(static_cast<size_t>(st.st_size));
+  char chunk[16384];
+  while (true) {
+    ssize_t n = ::read(fd, chunk, sizeof(chunk));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) break;
+    size_t un = static_cast<size_t>(n);
+    if (un > max_bytes - buf.size()) {
+      ::close(fd);
+      return false;
+    }
+    buf.append(chunk, un);
+  }
+  ::close(fd);
+  if (existed) *existed = true;
+  *out = std::move(buf);
+  return true;
+}
+
+bool IsRealDirAt(int dirfd, const char* name, bool* existed = nullptr) {
+  if (existed) *existed = false;
+  if (dirfd < 0 || !name || !*name) return false;
+  struct stat st {};
+  if (::fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (errno != ENOENT && existed) *existed = true;
+    return false;
+  }
+  if (existed) *existed = true;
+  return S_ISDIR(st.st_mode);
+}
+
+bool IsRegularNonSymlinkAt(int dirfd,
+                           const char* name,
+                           uint64_t* size_out = nullptr,
+                           bool* existed = nullptr) {
+  if (existed) *existed = false;
+  if (size_out) *size_out = 0;
+  if (dirfd < 0 || !name || !*name) return false;
+  struct stat st {};
+  if (::fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (errno != ENOENT && existed) *existed = true;
+    return false;
+  }
+  if (existed) *existed = true;
+  if (!S_ISREG(st.st_mode) || st.st_size < 0) return false;
+  if (size_out) *size_out = static_cast<uint64_t>(st.st_size);
+  return true;
+}
+
+// Checks a SQLite rollback journal safely with O_NOFOLLOW|O_NONBLOCK.
+// Returns false on symlink/non-regular/read-error (fail closed).
+// Sets *hot_out=true ONLY when the journal is non-empty AND at least one of its first 28 bytes
+// is non-zero (allowing Chromium's cold PERSIST-mode zeroed-header journals while rejecting hot ones).
+bool CheckRollbackJournalAtNoFollow(int dirfd, const char* journal_name, bool* hot_out) {
+  if (!hot_out) return false;
+  *hot_out = false;
+  int fd = ::openat(dirfd, journal_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    return errno == ENOENT;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    ::close(fd);
+    return false;
+  }
+  if (st.st_size == 0) {
+    ::close(fd);
+    return true;
+  }
+  unsigned char hdr[28] = {};
+  size_t got = 0;
+  const size_t want = std::min<size_t>(sizeof(hdr), static_cast<size_t>(st.st_size));
+  while (got < want) {
+    ssize_t n = ::read(fd, hdr + got, want - got);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) break;
+    got += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  for (size_t i = 0; i < got; ++i) {
+    if (hdr[i] != 0) {
+      *hot_out = true;
+      break;
+    }
+  }
+  return true;
+}
+
+// Ensures path exists as a real non-symlink directory owned by geteuid() with mode 0700.
+// Tightens looser user-owned directories (e.g. 0755) via fchmod(0700); fails closed on symlinks
+// or directories owned by another user.
+bool EnsureOwnedPrivateDir(const std::string& path, int* dirfd_out = nullptr) {
+  if (dirfd_out) *dirfd_out = -1;
+  if (path.empty() || HasControlOrInvisibleUnicode(path) || HasDotOrDotDotComponent(path)) {
+    return false;
+  }
+  std::string clean = path;
+  while (clean.size() > 1 && clean.back() == '/') clean.pop_back();
+  if (clean.empty()) return false;
+
+  struct stat lst {};
+  if (::lstat(clean.c_str(), &lst) != 0) {
+    if (errno != ENOENT) return false;
+    if (!MakeDirs(clean)) return false;
+  } else if (S_ISLNK(lst.st_mode) || !S_ISDIR(lst.st_mode)) {
+    return false;
+  }
+
+  int fd = ::open(clean.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
+    ::close(fd);
+    return false;
+  }
+  if ((st.st_mode & 0077) != 0) {
+    if (::fchmod(fd, 0700) != 0) {
+      ::close(fd);
+      return false;
+    }
+  }
+  if (dirfd_out) *dirfd_out = fd;
+  else ::close(fd);
+  return true;
+}
+
 bool FileExists(const std::string& path) {
   struct stat st {};
   return ::stat(path.c_str(), &st) == 0;
-}
-
-bool RegularFileSize(const std::string& path, uint64_t* size_out) {
-  struct stat st {};
-  if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
-  if (size_out) *size_out = static_cast<uint64_t>(st.st_size);
-  return true;
 }
 
 struct TempDirGuard {
@@ -106,44 +260,60 @@ std::string DefaultProbeBaseDir() {
   } else if (const char* home = std::getenv("HOME"); home && home[0]) {
     base = std::string(home) + "/.cache/qi-cef";
   }
-  if (!base.empty()) {
-    std::error_code ec;
-    fs::create_directories(base, ec);
-    if (!ec && ::access(base.c_str(), W_OK | X_OK) == 0) return base;
+  if (!base.empty() && EnsureOwnedPrivateDir(base)) {
+    return base;
   }
   if (const char* rt = std::getenv("XDG_RUNTIME_DIR"); rt && rt[0]) {
-    if (::access(rt, W_OK | X_OK) == 0) return std::string(rt);
+    std::string rt_sub = std::string(rt) + "/qi-cef";
+    if (EnsureOwnedPrivateDir(rt_sub)) return rt_sub;
   }
-  return "/tmp";
+  std::string per_user_tmp = "/tmp/qi-cef-" + std::to_string(static_cast<unsigned long>(::geteuid()));
+  if (EnsureOwnedPrivateDir(per_user_tmp)) return per_user_tmp;
+  return "";
 }
 
-// Copies a single sensitive DB file into a 0700 temp directory using O_NOFOLLOW|O_EXCL,
-// trying zero-copy FICLONE reflink first and falling back to bounded read/write.
-bool CopySensitiveFileBounded(const std::string& src,
-                              const std::string& dst,
-                              uint64_t max_bytes,
-                              bool* too_large_out = nullptr) {
+// Copies an already-opened regular non-symlink FD into dst_dirfd/dst_name with O_CREAT|O_EXCL|O_NOFOLLOW
+// mode 0600, trying FICLONE (with post-clone fstat size check) and falling back to bounded read/write.
+bool CopyOpenFdBoundedToDir(int src_fd,
+                            int dst_dirfd,
+                            const std::string& dst_name,
+                            uint64_t max_bytes,
+                            bool* too_large_out = nullptr) {
   if (too_large_out) *too_large_out = false;
-  int src_fd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (src_fd < 0) return false;
+  if (src_fd < 0 || dst_dirfd < 0 || dst_name.empty()) return false;
+
   struct stat st {};
-  if (::fstat(src_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-    ::close(src_fd);
+  if (::fstat(src_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
     return false;
   }
   if (static_cast<uint64_t>(st.st_size) > max_bytes) {
-    ::close(src_fd);
     if (too_large_out) *too_large_out = true;
     return false;
   }
-  int dst_fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (dst_fd < 0) {
-    ::close(src_fd);
-    return false;
-  }
 
-  bool copied = (::ioctl(dst_fd, FICLONE, src_fd) == 0);
+  int dst_fd = ::openat(dst_dirfd, dst_name.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (dst_fd < 0) return false;
+
+  bool copied = false;
+  if (::ioctl(dst_fd, FICLONE, src_fd) == 0) {
+    struct stat dst_st {};
+    if (::fstat(dst_fd, &dst_st) == 0 && dst_st.st_size >= 0 &&
+        static_cast<uint64_t>(dst_st.st_size) <= max_bytes) {
+      copied = true;
+    } else {
+      if (too_large_out) *too_large_out = true;
+      ::close(dst_fd);
+      ::unlinkat(dst_dirfd, dst_name.c_str(), 0);
+      return false;
+    }
+  }
   if (!copied) {
+    if (::lseek(src_fd, 0, SEEK_SET) != 0) {
+      ::close(dst_fd);
+      ::unlinkat(dst_dirfd, dst_name.c_str(), 0);
+      return false;
+    }
     char buf[65536];
     uint64_t total = 0;
     bool ok = true;
@@ -177,15 +347,29 @@ bool CopySensitiveFileBounded(const std::string& src,
     copied = ok;
   }
 
-  ::close(src_fd);
   if (::close(dst_fd) != 0) copied = false;
-  if (!copied) ::unlink(dst.c_str());
+  if (!copied) ::unlinkat(dst_dirfd, dst_name.c_str(), 0);
   return copied;
+}
+
+// Copies a single sensitive DB file from an already-opened directory FD into a 0700 temp directory.
+bool CopySensitiveFileAtBounded(int src_dirfd,
+                                const char* src_name,
+                                int dst_dirfd,
+                                const std::string& dst_name,
+                                uint64_t max_bytes,
+                                bool* too_large_out = nullptr) {
+  if (too_large_out) *too_large_out = false;
+  int src_fd = ::openat(src_dirfd, src_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (src_fd < 0) return false;
+  bool ok = CopyOpenFdBoundedToDir(src_fd, dst_dirfd, dst_name, max_bytes, too_large_out);
+  ::close(src_fd);
+  return ok;
 }
 
 std::string EncodeSqliteFileUri(const std::string& path, bool immutable) {
   std::string out = "file:";
-  static const char kHex[] = "0123456789ABCDEF";
+  static constexpr char kHex[] = "0123456789ABCDEF";
   for (unsigned char c : path) {
     if (c == '?' || c == '#' || c == '%') {
       out.push_back('%');
@@ -199,53 +383,83 @@ std::string EncodeSqliteFileUri(const std::string& path, bool immutable) {
   return out;
 }
 
-void InspectCopiedSqliteDb(const std::string& src_path,
-                           const std::string& temp_dir,
-                           const std::string& copy_name,
-                           bool is_cookies,
-                           int cef_chromium_major,
-                           ProfileCryptoInfo* info) {
+bool OpenHardenedReadOnlySqlite(const std::string& copy_path, bool has_wal, sqlite3** db_out) {
+  if (!db_out) return false;
+  *db_out = nullptr;
+  const std::string uri = EncodeSqliteFileUri(copy_path, !has_wal);
+  sqlite3* db = nullptr;
+  int rc = sqlite3_open_v2(uri.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
+  if (rc != SQLITE_OK || !db) {
+    if (db) sqlite3_close(db);
+    return false;
+  }
+  sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+  sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
+  sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024);
+  sqlite3_busy_timeout(db, 50);
+  sqlite3_exec(db, "PRAGMA query_only = ON;", nullptr, nullptr, nullptr);
+  *db_out = db;
+  return true;
+}
+
+void InspectCopiedSqliteDbAt(int src_dirfd,
+                             const char* src_name,
+                             int temp_dirfd,
+                             const std::string& temp_dir,
+                             const std::string& copy_name,
+                             bool is_cookies,
+                             int cef_chromium_major,
+                             ProfileCryptoInfo* info) {
+  bool existed = false;
   uint64_t sz = 0;
-  if (!RegularFileSize(src_path, &sz)) return;
+  if (!IsRegularNonSymlinkAt(src_dirfd, src_name, &sz, &existed)) {
+    if (existed) info->unknown = true;  // Symlink, FIFO, socket, dir, or unreadable -> fail closed
+    return;
+  }
   if (is_cookies) info->has_cookies_db = true;
   else info->has_login_db = true;
   if (sz == 0) return;
 
-  // A non-empty hot rollback journal means an active writer or crash recovery state;
-  // fail closed as unknown rather than guessing from partial data.
-  uint64_t jsz = 0;
-  if (RegularFileSize(src_path + "-journal", &jsz) && jsz > 0) {
+  // Fail closed on symlink/non-regular or hot (non-zero header) rollback journal while allowing
+  // cold Chromium PERSIST-mode zeroed-header rollback journals.
+  const std::string jname = std::string(src_name) + "-journal";
+  bool hot_journal = false;
+  if (!CheckRollbackJournalAtNoFollow(src_dirfd, jname.c_str(), &hot_journal) || hot_journal) {
     info->unknown = true;
     return;
   }
 
-  const std::string dst = temp_dir + "/" + copy_name;
   bool too_large = false;
-  if (!CopySensitiveFileBounded(src_path, dst, kMaxProbeCopyBytes, &too_large)) {
+  if (!CopySensitiveFileAtBounded(src_dirfd, src_name, temp_dirfd, copy_name, kMaxProbeCopyBytes,
+                                  &too_large)) {
     info->unknown = true;
     return;
   }
 
   bool has_wal = false;
+  bool wal_existed = false;
   uint64_t wal_sz = 0;
-  if (RegularFileSize(src_path + "-wal", &wal_sz) && wal_sz > 0) {
-    if (!CopySensitiveFileBounded(src_path + "-wal", dst + "-wal", kMaxProbeCopyBytes, &too_large)) {
-      info->unknown = true;
-      return;
+  const std::string wal_name = std::string(src_name) + "-wal";
+  if (IsRegularNonSymlinkAt(src_dirfd, wal_name.c_str(), &wal_sz, &wal_existed)) {
+    if (wal_sz > 0) {
+      if (!CopySensitiveFileAtBounded(src_dirfd, wal_name.c_str(), temp_dirfd,
+                                      copy_name + "-wal", kMaxProbeCopyBytes, &too_large)) {
+        info->unknown = true;
+        return;
+      }
+      has_wal = true;
     }
-    has_wal = true;
-  }
-
-  const std::string uri = EncodeSqliteFileUri(dst, !has_wal);
-  sqlite3* db = nullptr;
-  int rc = sqlite3_open_v2(uri.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
-  if (rc != SQLITE_OK || !db) {
-    if (db) sqlite3_close(db);
+  } else if (wal_existed) {
     info->unknown = true;
     return;
   }
-  sqlite3_busy_timeout(db, 50);
-  sqlite3_exec(db, "PRAGMA query_only = ON;", nullptr, nullptr, nullptr);
+
+  const std::string dst = temp_dir + "/" + copy_name;
+  sqlite3* db = nullptr;
+  if (!OpenHardenedReadOnlySqlite(dst, has_wal, &db)) {
+    info->unknown = true;
+    return;
+  }
 
   if (is_cookies) {
     sqlite3_stmt* mstmt = nullptr;
@@ -499,6 +713,8 @@ bool ValidateProfileFolderName(const std::string& name) {
   if (name.empty() || name.size() > 255) return false;
   if (name == "." || name == ".." || name.find("..") != std::string::npos) return false;
   if (name.front() == ' ' || name.back() == ' ') return false;
+  if (name.front() == '.' || name.front() == '-') return false;
+  if (HasControlOrInvisibleUnicode(name)) return false;
   bool has_non_space = false;
   for (unsigned char c : name) {
     if (c < 0x20 || c == 0x7f) return false;
@@ -791,37 +1007,94 @@ ProfileCryptoInfo InspectProfileCrypto(const std::string& user_data_dir,
   info.is_sandboxed_path = IsFlatpakOrSnapPath(user_data_dir);
   if (user_data_dir.empty()) return info;
 
-  // Check Local State for SecretPortalKeyProvider token (presence only, never log value).
-  std::string ls_text = ReadSmallFile(user_data_dir + "/Local State", 4 * 1024 * 1024);
-  if (!ls_text.empty()) {
-    JsonValue root;
-    if (ParseJson(ls_text, &root) && root.IsObject()) {
-      if (const JsonValue* oc = root.Find("os_crypt"); oc && oc->IsObject()) {
-        if (const JsonValue* portal = oc->Find("portal"); portal && portal->IsObject()) {
-          if (!portal->GetString("token").empty()) {
-            info.has_portal_token = true;
+  // Open third-party browser root allowing symlinked root dir (e.g. dotfiles/stow),
+  // then enforce O_NOFOLLOW on Local State, profile_dir, Network, Cookies, Login Data & sidecars.
+  int root_fd = ::open(user_data_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (root_fd < 0) return info;
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  };
+  FdGuard root_guard{root_fd};
+
+  // Check Local State for SecretPortalKeyProvider token (presence only, zeroize after parse).
+  {
+    std::string ls_text;
+    bool ls_existed = false;
+    if (!ReadFileAtNoFollow(root_fd, "Local State", &ls_text, &ls_existed, 4 * 1024 * 1024)) {
+      info.unknown = true;
+    } else if (ls_existed && !ls_text.empty()) {
+      JsonValue root;
+      if (ParseJson(ls_text, &root) && root.IsObject()) {
+        if (const JsonValue* oc = root.Find("os_crypt"); oc && oc->IsObject()) {
+          if (const JsonValue* portal = oc->Find("portal"); portal && portal->IsObject()) {
+            const JsonValue* tok = portal->Find("token");
+            if (tok && tok->IsString() && !tok->str_val.empty()) {
+              info.has_portal_token = true;
+            }
           }
         }
       }
     }
+    SecureZeroString(&ls_text);
   }
 
-  if (!ValidateProfileFolderName(profile_dir)) return info;
-  const std::string pdir = user_data_dir + "/" + profile_dir;
-
-  std::string cookies_path = pdir + "/Network/Cookies";
-  if (!RegularFileSize(cookies_path, nullptr)) {
-    cookies_path = pdir + "/Cookies";
-    if (!RegularFileSize(cookies_path, nullptr)) cookies_path.clear();
+  if (!ValidateProfileFolderName(profile_dir)) {
+    info.unknown = true;
+    return info;
   }
-  std::string login_path = pdir + "/Login Data";
-  if (!RegularFileSize(login_path, nullptr)) login_path.clear();
 
-  if (cookies_path.empty() && login_path.empty()) return info;
+  int prof_fd =
+      ::openat(root_fd, profile_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (prof_fd < 0) {
+    if (errno != ENOENT) info.unknown = true;  // Symlinked or non-directory profile -> fail closed
+    return info;
+  }
+  FdGuard prof_guard{prof_fd};
+
+  // Check Network/Cookies first, then legacy Cookies, then Login Data.
+  // ENOENT on Network/ is normal (e.g. fresh/synthetic profile); symlink/non-dir fails closed!
+  int net_fd = ::openat(prof_fd, "Network", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  FdGuard net_guard{net_fd};
+  if (net_fd < 0 && errno != ENOENT) {
+    info.unknown = true;
+  }
+
+  int cookies_dirfd = -1;
+  bool cookies_existed = false;
+  if (net_fd >= 0) {
+    if (IsRegularNonSymlinkAt(net_fd, "Cookies", nullptr, &cookies_existed)) {
+      cookies_dirfd = net_fd;
+    } else if (cookies_existed) {
+      info.unknown = true;
+    }
+  }
+  if (cookies_dirfd < 0) {
+    bool legacy_existed = false;
+    if (IsRegularNonSymlinkAt(prof_fd, "Cookies", nullptr, &legacy_existed)) {
+      cookies_dirfd = prof_fd;
+    } else if (legacy_existed) {
+      info.unknown = true;
+    }
+  }
+
+  bool has_login_candidate = false;
+  bool login_existed = false;
+  if (IsRegularNonSymlinkAt(prof_fd, "Login Data", nullptr, &login_existed)) {
+    has_login_candidate = true;
+  } else if (login_existed) {
+    info.unknown = true;
+  }
+
+  if (cookies_dirfd < 0 && !has_login_candidate) return info;
 
   const std::string base = probe_base_dir.empty() ? DefaultProbeBaseDir() : probe_base_dir;
-  std::error_code ec;
-  fs::create_directories(base, ec);
+  if (base.empty() || !EnsureOwnedPrivateDir(base)) {
+    info.unknown = true;
+    return info;
+  }
   SweepStaleProbeDirs(base);
 
   std::string tmpl = base + "/.qi-probe-" + std::to_string(static_cast<long long>(getpid())) + "-XXXXXX";
@@ -832,14 +1105,21 @@ ProfileCryptoInfo InspectProfileCrypto(const std::string& user_data_dir,
     info.unknown = true;
     return info;
   }
-  ::chmod(made, 0700);
   TempDirGuard guard{made};
-
-  if (!cookies_path.empty()) {
-    InspectCopiedSqliteDb(cookies_path, guard.path, "cookies.db", true, cef_chromium_major, &info);
+  int temp_fd = -1;
+  if (!EnsureOwnedPrivateDir(guard.path, &temp_fd)) {
+    info.unknown = true;
+    return info;
   }
-  if (!login_path.empty()) {
-    InspectCopiedSqliteDb(login_path, guard.path, "logins.db", false, cef_chromium_major, &info);
+  FdGuard temp_guard{temp_fd};
+
+  if (cookies_dirfd >= 0) {
+    InspectCopiedSqliteDbAt(cookies_dirfd, "Cookies", temp_fd, guard.path, "cookies.db", true,
+                            cef_chromium_major, &info);
+  }
+  if (has_login_candidate) {
+    InspectCopiedSqliteDbAt(prof_fd, "Login Data", temp_fd, guard.path, "logins.db", false,
+                            cef_chromium_major, &info);
   }
   return info;
 }
@@ -1170,26 +1450,29 @@ bool MigrateLegacyWorkspaceIfNeeded(const std::string& state_dir,
   const bool strong_match = had_non_default && all_spaces_match;
   if (!strong_match && !is_fallback_root) return false;
 
-  std::error_code ec;
-  fs::create_directories(target_ws_dir, ec);
-  if (ec) return false;
+  if (!MakeDirs(target_ws_dir)) return false;
 
-  fs::copy_file(legacy_ws, target_ws, fs::copy_options::overwrite_existing, ec);
-  if (ec) return false;
+  std::string ws_bytes;
+  bool ws_existed = false;
+  if (!ReadRegularFileNoFollow(legacy_ws, &ws_bytes, &ws_existed, 16 * 1024 * 1024) || !ws_existed) {
+    return false;
+  }
+  if (!WriteFileAtomicPrivate(target_ws, ws_bytes)) return false;
 
   const std::string legacy_clean = state_dir + "/clean-exit";
   const std::string target_clean = target_ws_dir + "/clean-exit";
-  if (FileExists(legacy_clean)) {
-    fs::copy_file(legacy_clean, target_clean, fs::copy_options::overwrite_existing, ec);
+  std::string clean_bytes;
+  bool clean_existed = false;
+  if (ReadRegularFileNoFollow(legacy_clean, &clean_bytes, &clean_existed, 4096) && clean_existed) {
+    WriteFileAtomicPrivate(target_clean, clean_bytes);
   } else if (legacy_clean_exit) {
-    std::ofstream out(target_clean, std::ios::trunc);
-    out << "1\n";
+    WriteFileAtomicPrivate(target_clean, "1\n");
   }
 
   // Retire legacy workspace.json to .bak when the fallback root or a strong
   // non-Default match claims it, so migration runs once.
   const std::string backup_ws = state_dir + "/workspace.json.bak";
-  ec.clear();
+  std::error_code ec;
   if (!FileExists(backup_ws)) {
     fs::rename(legacy_ws, backup_ws, ec);
   } else {
@@ -1209,6 +1492,1057 @@ std::vector<std::string> BuildSpawnEnv(char* const* envp) {
     out.emplace_back(entry);
   }
   return out;
+}
+
+// ---- CEF-free Chrome profile, SQLite snapshot, bookmark & extension readers ----
+
+namespace {
+
+struct FileStamp {
+  bool present = false;
+  dev_t dev = 0;
+  ino_t ino = 0;
+  int64_t size = 0;
+  int64_t mtim_sec = 0;
+  long mtim_nsec = 0;
+
+  bool operator==(const FileStamp& o) const {
+    return present == o.present && dev == o.dev && ino == o.ino && size == o.size &&
+           mtim_sec == o.mtim_sec && mtim_nsec == o.mtim_nsec;
+  }
+};
+
+FileStamp StampFromStat(const struct stat& st) {
+  FileStamp f;
+  f.present = true;
+  f.dev = st.st_dev;
+  f.ino = st.st_ino;
+  f.size = static_cast<int64_t>(st.st_size);
+  f.mtim_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+  f.mtim_nsec = st.st_mtim.tv_nsec;
+  return f;
+}
+
+struct SqliteCacheEntry {
+  std::string state_dir;
+  std::string canon_data_dir;
+  std::string profile_dir;
+  std::string db_name;
+  FileStamp db_stamp;
+  FileStamp wal_stamp;
+  std::string pid_dir;
+  std::string copy_path;
+  bool has_wal = false;
+  uint64_t last_used = 0;
+};
+
+// Namespace-scope cache state (safe under -fno-threadsafe-statics).
+std::mutex g_sqlite_cache_mu;
+std::vector<SqliteCacheEntry> g_sqlite_cache_entries;
+std::set<std::string> g_swept_db_cache_dirs;
+std::atomic<uint64_t> g_sqlite_gen_seq{1};
+uint64_t g_sqlite_lru_tick = 1;
+constexpr size_t kMaxSqliteCacheEntries = 8;
+
+void UnlinkSnapshotGeneration(const std::string& copy_path) {
+  if (copy_path.empty()) return;
+  ::unlink(copy_path.c_str());
+  ::unlink((copy_path + "-wal").c_str());
+  ::unlink((copy_path + "-shm").c_str());
+}
+
+void SweepDeadPidDbCacheDirsLocked(const std::string& db_cache_dir) {
+  if (!g_swept_db_cache_dirs.insert(db_cache_dir).second) return;
+  std::error_code ec;
+  if (!fs::exists(db_cache_dir, ec) || ec) return;
+  const pid_t me = ::getpid();
+  const uid_t my_uid = ::geteuid();
+  for (fs::directory_iterator it(db_cache_dir, ec), end; !ec && it != end; it.increment(ec)) {
+    std::string fname = it->path().filename().string();
+    if (fname.rfind("p-", 0) != 0 || fname.size() <= 2) continue;
+    std::string pid_str = fname.substr(2);
+    bool all_digits = true;
+    for (unsigned char c : pid_str) {
+      if (c < '0' || c > '9') {
+        all_digits = false;
+        break;
+      }
+    }
+    if (!all_digits) continue;
+    long p = std::strtol(pid_str.c_str(), nullptr, 10);
+    if (p <= 0 || static_cast<pid_t>(p) == me) continue;
+    // Never expire live sessions by age — ONLY remove when process is confirmed dead (ESRCH).
+    if (::kill(static_cast<pid_t>(p), 0) == 0 || errno != ESRCH) continue;
+    struct stat st {};
+    if (::lstat(it->path().c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) ||
+        st.st_uid != my_uid) {
+      continue;
+    }
+    std::error_code rem_ec;
+    fs::remove_all(it->path(), rem_ec);
+  }
+}
+
+bool AcquireSqliteSnapshotLocked(const std::string& data_dir,
+                                 const std::string& state_dir,
+                                 const std::string& profile_dir,
+                                 const std::string& db_name,
+                                 const std::string& kind_tag,
+                                 std::string* copy_path_out,
+                                 bool* has_wal_out) {
+  if (!copy_path_out || !has_wal_out) return false;
+  copy_path_out->clear();
+  *has_wal_out = false;
+  if (data_dir.empty() || state_dir.empty() || !ValidateProfileFolderName(profile_dir) ||
+      db_name.empty()) {
+    return false;
+  }
+
+  // Open browser root dir (allowing symlinked root), then require non-symlink profile_dir.
+  int root_fd = ::open(data_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (root_fd < 0) return false;
+  struct FdClose {
+    int fd = -1;
+    ~FdClose() {
+      if (fd >= 0) ::close(fd);
+    }
+    void Reset(int nfd = -1) {
+      if (fd >= 0) ::close(fd);
+      fd = nfd;
+    }
+  };
+  FdClose root_guard{root_fd};
+
+  int prof_fd =
+      ::openat(root_fd, profile_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (prof_fd < 0) return false;
+  FdClose prof_guard{prof_fd};
+
+  const std::string canon_data_dir = CanonicalPathStr(data_dir);
+  auto find_existing = [&]() -> SqliteCacheEntry* {
+    for (auto& e : g_sqlite_cache_entries) {
+      if (e.state_dir == state_dir && e.canon_data_dir == canon_data_dir &&
+          e.profile_dir == profile_dir && e.db_name == db_name) {
+        return &e;
+      }
+    }
+    return nullptr;
+  };
+
+  // Validate rollback journal (allow cold PERSIST-mode zeroed journals; briefly retry on hot).
+  const std::string jname = db_name + "-journal";
+  bool hot_journal = false;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (!CheckRollbackJournalAtNoFollow(prof_fd, jname.c_str(), &hot_journal)) {
+      return false;  // Symlink / FIFO / unreadable journal -> fail closed
+    }
+    if (!hot_journal) break;
+    if (attempt < 2) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (hot_journal) {
+    // Active CEF writer holds a hot journal: fall back to valid cached snapshot if present.
+    if (auto* ex = find_existing()) {
+      struct stat cst {};
+      if (::lstat(ex->copy_path.c_str(), &cst) == 0 && !S_ISLNK(cst.st_mode) &&
+          S_ISREG(cst.st_mode)) {
+        ex->last_used = ++g_sqlite_lru_tick;
+        *copy_path_out = ex->copy_path;
+        *has_wal_out = ex->has_wal;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Stat live DB and optional -wal using O_NOFOLLOW|O_NONBLOCK before checking cache hit.
+  FdClose src_fd{::openat(prof_fd, db_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)};
+  if (src_fd.fd < 0) return false;
+  struct stat db_st {};
+  if (::fstat(src_fd.fd, &db_st) != 0 || !S_ISREG(db_st.st_mode) || db_st.st_size <= 0 ||
+      static_cast<uint64_t>(db_st.st_size) > kMaxChromeSqliteCopyBytes) {
+    return false;
+  }
+  FileStamp cur_db_stamp = StampFromStat(db_st);
+
+  const std::string wal_name = db_name + "-wal";
+  FdClose wal_fd;
+  FileStamp cur_wal_stamp;
+  {
+    int wfd = ::openat(prof_fd, wal_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (wfd >= 0) {
+      wal_fd.Reset(wfd);
+      struct stat wst {};
+      if (::fstat(wfd, &wst) != 0 || !S_ISREG(wst.st_mode) || wst.st_size < 0 ||
+          static_cast<uint64_t>(wst.st_size) > kMaxChromeWalCopyBytes) {
+        return false;
+      }
+      cur_wal_stamp = StampFromStat(wst);
+    } else if (errno != ENOENT) {
+      return false;  // Symlink / unreadable -wal -> fail closed
+    }
+  }
+
+  if (auto* ex = find_existing()) {
+    struct stat cst {};
+    if (ex->db_stamp == cur_db_stamp && ex->wal_stamp == cur_wal_stamp &&
+        ::lstat(ex->copy_path.c_str(), &cst) == 0 && !S_ISLNK(cst.st_mode) &&
+        S_ISREG(cst.st_mode)) {
+      ex->last_used = ++g_sqlite_lru_tick;
+      *copy_path_out = ex->copy_path;
+      *has_wal_out = ex->has_wal;
+      return true;
+    }
+  }
+
+  // Ensure verified 0700 per-PID cache directory: <state_dir>/db-cache/p-<pid>
+  if (!EnsureOwnedPrivateDir(state_dir)) return false;
+  const std::string db_cache_dir = state_dir + "/db-cache";
+  if (!EnsureOwnedPrivateDir(db_cache_dir)) return false;
+  SweepDeadPidDbCacheDirsLocked(db_cache_dir);
+
+  const std::string pid_dir =
+      db_cache_dir + "/p-" + std::to_string(static_cast<long long>(::getpid()));
+  int pid_dirfd = -1;
+  if (!EnsureOwnedPrivateDir(pid_dir, &pid_dirfd)) return false;
+  FdClose pid_dir_guard{pid_dirfd};
+
+  // Copy into a fresh immutable generation-stamped pair with torn-copy retry (up to 3 attempts).
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (attempt > 0) {
+      src_fd.Reset(::openat(prof_fd, db_name.c_str(),
+                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+      if (src_fd.fd < 0) return false;
+      if (::fstat(src_fd.fd, &db_st) != 0 || !S_ISREG(db_st.st_mode) || db_st.st_size <= 0 ||
+          static_cast<uint64_t>(db_st.st_size) > kMaxChromeSqliteCopyBytes) {
+        return false;
+      }
+      cur_db_stamp = StampFromStat(db_st);
+
+      wal_fd.Reset();
+      cur_wal_stamp = FileStamp{};
+      int wfd = ::openat(prof_fd, wal_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+      if (wfd >= 0) {
+        wal_fd.Reset(wfd);
+        struct stat wst {};
+        if (::fstat(wfd, &wst) != 0 || !S_ISREG(wst.st_mode) || wst.st_size < 0 ||
+            static_cast<uint64_t>(wst.st_size) > kMaxChromeWalCopyBytes) {
+          return false;
+        }
+        cur_wal_stamp = StampFromStat(wst);
+      } else if (errno != ENOENT) {
+        return false;
+      }
+    }
+
+    const uint64_t gen = g_sqlite_gen_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string gen_name = "g-" + std::to_string(gen) + "-" + kind_tag + ".db";
+    const std::string gen_path = pid_dir + "/" + gen_name;
+
+    if (!CopyOpenFdBoundedToDir(src_fd.fd, pid_dirfd, gen_name, kMaxChromeSqliteCopyBytes)) {
+      return false;
+    }
+
+    // Treat 0-byte -wal (after Chromium wal_checkpoint(TRUNCATE)) as has_wal=false (immutable=1)
+    // while keeping its stamp in cur_wal_stamp for cache invalidation.
+    const bool copy_wal = (wal_fd.fd >= 0 && cur_wal_stamp.size > 0);
+    if (copy_wal) {
+      if (!CopyOpenFdBoundedToDir(wal_fd.fd, pid_dirfd, gen_name + "-wal",
+                                  kMaxChromeWalCopyBytes)) {
+        UnlinkSnapshotGeneration(gen_path);
+        return false;
+      }
+    }
+
+    // Re-check source DB (both open FD and dir entry), -wal, and -journal after copy
+    // to catch live-writer mutation, checkpoint, or in-place atomic rename replacement.
+    bool consistent = true;
+    struct stat db_st2 {};
+    struct stat db_st_at {};
+    if (::fstat(src_fd.fd, &db_st2) != 0 || !(StampFromStat(db_st2) == cur_db_stamp) ||
+        ::fstatat(prof_fd, db_name.c_str(), &db_st_at, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(db_st_at.st_mode) || !(StampFromStat(db_st_at) == cur_db_stamp)) {
+      consistent = false;
+    }
+    if (consistent) {
+      struct stat wal_st2 {};
+      int wrc = ::fstatat(prof_fd, wal_name.c_str(), &wal_st2, AT_SYMLINK_NOFOLLOW);
+      if (wrc == 0) {
+        if (!S_ISREG(wal_st2.st_mode) || !(StampFromStat(wal_st2) == cur_wal_stamp)) {
+          consistent = false;
+        }
+      } else if (errno == ENOENT) {
+        if (cur_wal_stamp.present) consistent = false;
+      } else {
+        consistent = false;
+      }
+    }
+    if (consistent) {
+      bool hot_after = false;
+      if (!CheckRollbackJournalAtNoFollow(prof_fd, jname.c_str(), &hot_after) || hot_after) {
+        consistent = false;
+      }
+    }
+
+    if (!consistent) {
+      UnlinkSnapshotGeneration(gen_path);
+      continue;
+    }
+
+    // Commit new generation atomically in-memory and unlink any superseded generation.
+    if (auto* ex = find_existing()) {
+      UnlinkSnapshotGeneration(ex->copy_path);
+      ex->db_stamp = cur_db_stamp;
+      ex->wal_stamp = cur_wal_stamp;
+      ex->pid_dir = pid_dir;
+      ex->copy_path = gen_path;
+      ex->has_wal = copy_wal;
+      ex->last_used = ++g_sqlite_lru_tick;
+    } else {
+      if (g_sqlite_cache_entries.size() >= kMaxSqliteCacheEntries) {
+        auto oldest = std::min_element(
+            g_sqlite_cache_entries.begin(), g_sqlite_cache_entries.end(),
+            [](const SqliteCacheEntry& a, const SqliteCacheEntry& b) {
+              return a.last_used < b.last_used;
+            });
+        if (oldest != g_sqlite_cache_entries.end()) {
+          UnlinkSnapshotGeneration(oldest->copy_path);
+          g_sqlite_cache_entries.erase(oldest);
+        }
+      }
+      g_sqlite_cache_entries.push_back(SqliteCacheEntry{
+          state_dir, canon_data_dir, profile_dir, db_name, cur_db_stamp, cur_wal_stamp, pid_dir,
+          gen_path, copy_wal, ++g_sqlite_lru_tick});
+    }
+
+    *copy_path_out = gen_path;
+    *has_wal_out = copy_wal;
+    return true;
+  }
+  return false;
+}
+
+int64_t ChromeTimeToUnixLocal(int64_t us) {
+  constexpr int64_t kEpochDiffSec = 11644473600LL;
+  if (us <= 0) return 0;
+  return (us / 1000000LL) - kEpochDiffSec;
+}
+
+std::string TruncateUtf8Safe(const std::string& s, size_t max_bytes) {
+  if (s.size() <= max_bytes) return s;
+  size_t cut = max_bytes;
+  // Back up over any UTF-8 continuation bytes (10xxxxxx) so we never split a multibyte codepoint.
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) {
+    --cut;
+  }
+  return s.substr(0, cut);
+}
+
+std::string EscapeSqliteLike(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (char c : s) {
+    if (c == '\\' || c == '%' || c == '_') out.push_back('\\');
+    out.push_back(c);
+  }
+  return out;
+}
+
+bool HasAsciiControlOrNul(const std::string& s) {
+  for (unsigned char c : s) {
+    if (c < 0x20 || c == 0x7f) return true;
+  }
+  return false;
+}
+
+bool IsSafeRasterIconExtensionLocal(const std::string& path) {
+  auto dot = path.find_last_of('.');
+  if (dot == std::string::npos) return false;
+  std::string ext = Lower(path.substr(dot));
+  return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" ||
+         ext == ".ico" || ext == ".bmp";
+}
+
+bool IsPathInsideDirLocal(const std::string& base_dir,
+                          const std::string& candidate,
+                          std::string* canon_out) {
+  std::error_code ec1, ec2;
+  fs::path base_c = fs::canonical(fs::path(base_dir), ec1);
+  fs::path cand_c = fs::canonical(fs::path(candidate), ec2);
+  if (ec1 || ec2 || base_c.empty() || cand_c.empty()) return false;
+  std::string bs = base_c.string();
+  std::string cs = cand_c.string();
+  if (!bs.empty() && bs.back() != '/') bs.push_back('/');
+  if (cs.rfind(bs, 0) != 0) return false;
+  if (canon_out) *canon_out = std::move(cs);
+  return true;
+}
+
+void ReadBookmarkNodesJson(const JsonValue* list,
+                           const std::string& folder_name,
+                           std::vector<BookmarkEntry>* out,
+                           size_t* node_count,
+                           int depth) {
+  if (!list || !list->IsArray() || !out || !node_count || depth > kMaxBookmarkDepth) return;
+  for (const auto& item : list->arr_val) {
+    if (*node_count >= kMaxBookmarkNodes) break;
+    if (!item.IsObject()) continue;
+    std::string type = item.GetString("type");
+    BookmarkEntry e;
+    e.id = TruncateUtf8Safe(item.GetString("id"), 128);
+    e.title = TruncateUtf8Safe(item.GetString("name"), 512);
+    e.folder = folder_name;
+    if (type == "folder") {
+      if (depth >= kMaxBookmarkDepth) continue;
+      ++(*node_count);
+      e.is_folder = true;
+      ReadBookmarkNodesJson(item.Find("children"), e.title, &e.children, node_count, depth + 1);
+      out->push_back(std::move(e));
+    } else if (type == "url") {
+      std::string norm_url;
+      if (NormalizeWebUrl(item.GetString("url"), &norm_url, /*allow_userinfo=*/true)) {
+        ++(*node_count);
+        e.url = std::move(norm_url);
+        out->push_back(std::move(e));
+      }
+    }
+  }
+}
+
+std::string ResolveLocalizedNameSafe(const std::string& raw, int ext_dirfd) {
+  if (ext_dirfd < 0 || raw.rfind("__MSG_", 0) != 0 || raw.size() < 9 ||
+      raw.substr(raw.size() - 2) != "__") {
+    return raw;
+  }
+  const std::string key = Lower(raw.substr(6, raw.size() - 8));
+  int locales_fd =
+      ::openat(ext_dirfd, "_locales", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (locales_fd < 0) return raw;
+  static constexpr const char* kLocales[] = {"en", "en_US", "en_GB"};
+  for (const char* loc : kLocales) {
+    int loc_fd = ::openat(locales_fd, loc, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (loc_fd < 0) continue;
+    std::string text;
+    bool existed = false;
+    bool ok = ReadFileAtNoFollow(loc_fd, "messages.json", &text, &existed, 2 * 1024 * 1024);
+    ::close(loc_fd);
+    if (!ok || !existed || text.empty()) continue;
+    JsonValue parsed;
+    if (!ParseJson(text, &parsed) || !parsed.IsObject()) continue;
+    for (const auto& [k, v] : parsed.obj_val) {
+      if (Lower(k) == key && v.IsObject()) {
+        std::string msg = v.GetString("message");
+        if (!msg.empty()) {
+          ::close(locales_fd);
+          return msg;
+        }
+      }
+    }
+  }
+  ::close(locales_fd);
+  return raw;
+}
+
+std::string BestIconFromJsonObj(const JsonValue* icons, const std::string& ext_dir) {
+  if (!icons || !icons->IsObject()) return "";
+  int best_size = -1;
+  std::string best_path;
+  for (const auto& [k, v] : icons->obj_val) {
+    if (!v.IsString()) continue;
+    int sz = std::atoi(k.c_str());
+    std::string full = ResolveSafeExtensionIcon(ext_dir, v.str_val);
+    if (full.empty()) continue;
+    int score = (sz >= 32 && sz <= 64) ? (1000 + sz) : sz;
+    if (score > best_size) {
+      best_size = score;
+      best_path = std::move(full);
+    }
+  }
+  return best_path;
+}
+
+bool ParseExtensionDirSafe(const std::string& ext_dir,
+                           const std::string& id,
+                           bool enabled,
+                           bool pinned,
+                           bool unpacked,
+                           InstalledExtension* out) {
+  if (!out || ext_dir.empty()) return false;
+  int ext_dirfd = ::open(ext_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (ext_dirfd < 0) return false;
+  std::string text;
+  bool existed = false;
+  bool ok = ReadFileAtNoFollow(ext_dirfd, "manifest.json", &text, &existed, 2 * 1024 * 1024);
+  if (!ok || !existed || text.empty()) {
+    ::close(ext_dirfd);
+    return false;
+  }
+  JsonValue parsed;
+  if (!ParseJson(text, &parsed) || !parsed.IsObject()) {
+    ::close(ext_dirfd);
+    return false;
+  }
+
+  out->id = id;
+  out->name = TruncateUtf8Safe(ResolveLocalizedNameSafe(parsed.GetString("name"), ext_dirfd), 256);
+  if (out->name.empty()) out->name = id;
+  out->version = TruncateUtf8Safe(parsed.GetString("version"), 64);
+  out->description =
+      TruncateUtf8Safe(ResolveLocalizedNameSafe(parsed.GetString("description"), ext_dirfd), 512);
+  out->enabled = enabled;
+  out->pinned = pinned;
+  out->unpacked = unpacked;
+  out->popup_path.clear();
+  out->icon_path = BestIconFromJsonObj(parsed.Find("icons"), ext_dir);
+
+  static constexpr const char* kActKeys[] = {"action", "browser_action", "page_action"};
+  for (const char* act_key : kActKeys) {
+    const JsonValue* act = parsed.Find(act_key);
+    if (!act || !act->IsObject()) continue;
+    if (out->popup_path.empty()) {
+      std::string safe_popup = SanitizeExtensionPopupPath(act->GetString("default_popup"));
+      if (!safe_popup.empty()) out->popup_path = std::move(safe_popup);
+    }
+    if (out->icon_path.empty()) {
+      const JsonValue* di = act->Find("default_icon");
+      if (di && di->IsObject()) {
+        out->icon_path = BestIconFromJsonObj(di, ext_dir);
+      } else if (di && di->IsString()) {
+        std::string safe = ResolveSafeExtensionIcon(ext_dir, di->str_val);
+        if (!safe.empty()) out->icon_path = std::move(safe);
+      }
+    }
+  }
+  ::close(ext_dirfd);
+  return true;
+}
+
+}  // namespace
+
+std::string DetectSafeRasterImageMime(const std::string& bytes) {
+  const size_t n = bytes.size();
+  const auto* b = reinterpret_cast<const unsigned char*>(bytes.data());
+  if (n >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' &&
+      b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A) {
+    return "image/png";
+  }
+  if (n >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) {
+    return "image/jpeg";
+  }
+  if (n >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' &&
+      b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
+    return "image/webp";
+  }
+  if (n >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' &&
+      (b[4] == '7' || b[4] == '9') && b[5] == 'a') {
+    return "image/gif";
+  }
+  if (n >= 6 && b[0] == 0x00 && b[1] == 0x00 && (b[2] == 0x01 || b[2] == 0x02) && b[3] == 0x00) {
+    return "image/x-icon";
+  }
+  if (n >= 14 && b[0] == 'B' && b[1] == 'M') {
+    return "image/bmp";
+  }
+  return "";
+}
+
+bool HasRegularNonSymlinkLocalState(const std::string& root_dir) {
+  if (root_dir.empty()) return false;
+  int dirfd = ::open(root_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dirfd < 0) return false;
+  bool ok = IsRegularNonSymlinkAt(dirfd, "Local State");
+  ::close(dirfd);
+  return ok;
+}
+
+std::vector<ChromeProfile> ListChromeProfilesInDir(const std::string& dir,
+                                                   bool* local_state_absent_out) {
+  if (local_state_absent_out) *local_state_absent_out = false;
+  std::vector<ChromeProfile> out;
+  if (dir.empty()) return out;
+
+  // Allow symlinked third-party browser root dir (e.g. ~/.config/chromium -> /mnt/data/chromium),
+  // while strictly refusing symlinked Local State, profile folders, or profile pictures.
+  int root_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (root_fd < 0) {
+    if (errno == ENOENT && local_state_absent_out) *local_state_absent_out = true;
+    return out;
+  }
+  struct FdClose {
+    int fd = -1;
+    ~FdClose() {
+      if (fd >= 0) ::close(fd);
+    }
+  };
+  FdClose root_guard{root_fd};
+
+  std::string ls_raw;
+  bool ls_existed = false;
+  if (!ReadFileAtNoFollow(root_fd, "Local State", &ls_raw, &ls_existed, 16 * 1024 * 1024)) {
+    return out;  // Symlink / FIFO / oversize Local State -> fail closed (return empty)
+  }
+  if (!ls_existed && local_state_absent_out) {
+    *local_state_absent_out = true;
+  }
+
+  JsonValue root;
+  const JsonValue* cache = nullptr;
+  const JsonValue* order = nullptr;
+  if (ls_existed && !ls_raw.empty()) {
+    if (ParseJson(ls_raw, &root) && root.IsObject()) {
+      if (const JsonValue* profile = root.Find("profile"); profile && profile->IsObject()) {
+        if (const JsonValue* ic = profile->Find("info_cache"); ic && ic->IsObject()) cache = ic;
+        if (const JsonValue* po = profile->Find("profiles_order"); po && po->IsArray()) order = po;
+      }
+    }
+    SecureZeroString(&ls_raw);
+  }
+
+  constexpr size_t kMaxProfilesListed = 256;
+  std::vector<std::string> dirs;
+  std::set<std::string> seen;
+  if (order) {
+    for (const auto& item : order->arr_val) {
+      if (dirs.size() >= kMaxProfilesListed) break;
+      if (!item.IsString()) continue;
+      if (seen.insert(item.str_val).second) dirs.push_back(item.str_val);
+    }
+  }
+  if (cache) {
+    for (const auto& [k, v] : cache->obj_val) {
+      (void)v;
+      if (dirs.size() >= kMaxProfilesListed) break;
+      if (seen.insert(k).second) dirs.push_back(k);
+    }
+  }
+  if (dirs.empty() && IsRealDirAt(root_fd, "Default")) {
+    dirs.push_back("Default");
+  }
+
+  for (const auto& d : dirs) {
+    if (!ValidateProfileFolderName(d)) continue;
+    int prof_fd = ::openat(root_fd, d.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (prof_fd < 0) continue;
+
+    ChromeProfile p;
+    p.dir = d;
+    p.name = d;
+    if (cache) {
+      if (const JsonValue* e = cache->Find(d); e && e->IsObject()) {
+        std::string n = e->GetString("name");
+        if (!n.empty()) p.name = std::move(n);
+        p.gaia_name = e->GetString("gaia_name");
+        p.avatar = e->GetString("avatar_icon");
+        if (const JsonValue* cv = e->Find("profile_highlight_color"); cv && cv->IsNumber()) {
+          p.color = static_cast<uint32_t>(e->GetInt("profile_highlight_color", 0));
+        }
+      }
+    }
+    if (IsRegularNonSymlinkAt(prof_fd, "Google Profile Picture.png")) {
+      p.picture = dir + "/" + d + "/Google Profile Picture.png";
+    }
+    ::close(prof_fd);
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+std::string LastUsedProfileInDir(const std::string& dir) {
+  if (dir.empty()) return "Default";
+  int root_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (root_fd < 0) return "Default";
+  std::string ls_raw;
+  bool ls_existed = false;
+  bool ok = ReadFileAtNoFollow(root_fd, "Local State", &ls_raw, &ls_existed, 16 * 1024 * 1024);
+  std::string result = "Default";
+  if (ok && ls_existed && !ls_raw.empty()) {
+    JsonValue root;
+    if (ParseJson(ls_raw, &root) && root.IsObject()) {
+      if (const JsonValue* profile = root.Find("profile"); profile && profile->IsObject()) {
+        std::string last = profile->GetString("last_used");
+        if (ValidateProfileFolderName(last) && IsRealDirAt(root_fd, last.c_str())) {
+          result = std::move(last);
+        }
+      }
+    }
+  }
+  SecureZeroString(&ls_raw);
+  ::close(root_fd);
+  return result;
+}
+
+std::vector<HistoryEntry> QueryChromeHistoryFromDir(const std::string& data_dir,
+                                                    const std::string& state_dir,
+                                                    const std::string& profile_dir,
+                                                    const std::string& query,
+                                                    int limit) {
+  std::vector<HistoryEntry> rows;
+  if (data_dir.empty() || state_dir.empty() || !ValidateProfileFolderName(profile_dir)) return rows;
+  if (query.size() > 256 || HasAsciiControlOrNul(query)) return rows;
+  const int clamped_limit = std::clamp(limit, 1, 500);
+
+  std::lock_guard<std::mutex> lock(g_sqlite_cache_mu);
+  std::string copy_path;
+  bool has_wal = false;
+  if (!AcquireSqliteSnapshotLocked(data_dir, state_dir, profile_dir, "History", "history",
+                                   &copy_path, &has_wal)) {
+    return rows;
+  }
+
+  sqlite3* db = nullptr;
+  if (!OpenHardenedReadOnlySqlite(copy_path, has_wal, &db)) return rows;
+
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = query.empty()
+                        ? "SELECT url, title, visit_count, last_visit_time FROM urls "
+                          "WHERE hidden = 0 AND (url LIKE 'http://%' OR url LIKE 'https://%') "
+                          "ORDER BY last_visit_time DESC LIMIT ?1"
+                        : "SELECT url, title, visit_count, last_visit_time FROM urls "
+                          "WHERE hidden = 0 AND (url LIKE 'http://%' OR url LIKE 'https://%') "
+                          "AND (url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\') "
+                          "ORDER BY visit_count DESC, last_visit_time DESC LIMIT ?2";
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+    if (query.empty()) {
+      sqlite3_bind_int(stmt, 1, clamped_limit);
+    } else {
+      std::string pat = "%" + EscapeSqliteLike(query) + "%";
+      sqlite3_bind_text(stmt, 1, pat.data(), static_cast<int>(pat.size()), SQLITE_TRANSIENT);
+      sqlite3_bind_int(stmt, 2, clamped_limit);
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      const char* u = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      int u_len = sqlite3_column_bytes(stmt, 0);
+      if (!u || u_len <= 0 || static_cast<size_t>(u_len) > kMaxWebUrlBytesLimit) continue;
+      std::string raw_url(u, static_cast<size_t>(u_len));
+      std::string norm_url;
+      if (!NormalizeWebUrl(raw_url, &norm_url, /*allow_userinfo=*/true)) continue;
+
+      const char* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+      int t_len = sqlite3_column_bytes(stmt, 1);
+      std::string title;
+      if (t && t_len > 0) {
+        size_t safe_len = std::min<size_t>(static_cast<size_t>(t_len), 4096);
+        title = TruncateUtf8Safe(std::string(t, safe_len), 1024);
+      }
+
+      HistoryEntry e;
+      e.url = std::move(norm_url);
+      e.title = title.empty() ? e.url : std::move(title);
+      e.visit_count = sqlite3_column_int(stmt, 2);
+      e.last_visit = ChromeTimeToUnixLocal(sqlite3_column_int64(stmt, 3));
+      rows.push_back(std::move(e));
+    }
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_close(db);
+  return rows;
+}
+
+bool ReadChromeFaviconBytesFromDir(const std::string& data_dir,
+                                   const std::string& state_dir,
+                                   const std::string& profile_dir,
+                                   const std::string& page_url,
+                                   std::string* bytes_out,
+                                   std::string* mime_out) {
+  if (!bytes_out || !mime_out || data_dir.empty() || state_dir.empty() ||
+      !ValidateProfileFolderName(profile_dir)) {
+    return false;
+  }
+  bytes_out->clear();
+  mime_out->clear();
+  std::string norm_page;
+  if (!NormalizeWebUrl(page_url, &norm_page, /*allow_userinfo=*/true)) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(g_sqlite_cache_mu);
+  std::string copy_path;
+  bool has_wal = false;
+  if (!AcquireSqliteSnapshotLocked(data_dir, state_dir, profile_dir, "Favicons", "favicons",
+                                   &copy_path, &has_wal)) {
+    return false;
+  }
+
+  sqlite3* db = nullptr;
+  if (!OpenHardenedReadOnlySqlite(copy_path, has_wal, &db)) return false;
+
+  auto lookup = [&](const std::string& pattern, bool exact) -> bool {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        exact ? "SELECT fb.image_data FROM favicon_bitmaps fb "
+                "JOIN icon_mapping im ON fb.icon_id = im.icon_id "
+                "WHERE im.page_url = ?1 AND fb.image_data IS NOT NULL "
+                "AND length(fb.image_data) > 0 AND length(fb.image_data) <= ?2 "
+                "ORDER BY fb.width DESC LIMIT 8"
+              : "SELECT fb.image_data FROM favicon_bitmaps fb "
+                "JOIN icon_mapping im ON fb.icon_id = im.icon_id "
+                "WHERE im.page_url LIKE ?1 ESCAPE '\\' AND fb.image_data IS NOT NULL "
+                "AND length(fb.image_data) > 0 AND length(fb.image_data) <= ?2 "
+                "ORDER BY fb.width DESC LIMIT 8";
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(stmt, 1, pattern.data(), static_cast<int>(pattern.size()),
+                        SQLITE_TRANSIENT);
+      sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(kMaxFaviconBlobBytes));
+      while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (sqlite3_column_type(stmt, 0) != SQLITE_BLOB) continue;
+        const void* blob = sqlite3_column_blob(stmt, 0);
+        int n = sqlite3_column_bytes(stmt, 0);
+        if (!blob || n <= 0 || static_cast<size_t>(n) > kMaxFaviconBlobBytes) continue;
+        std::string cand(static_cast<const char*>(blob), static_cast<size_t>(n));
+        std::string mime = DetectSafeRasterImageMime(cand);
+        if (!mime.empty()) {
+          *bytes_out = std::move(cand);
+          *mime_out = std::move(mime);
+          ok = true;
+          break;
+        }
+      }
+      sqlite3_finalize(stmt);
+    }
+    return ok;
+  };
+
+  bool found = lookup(norm_page, true);
+  if (!found) {
+    auto scheme = norm_page.find("://");
+    if (scheme != std::string::npos) {
+      auto auth_end = norm_page.find_first_of("/?#", scheme + 3);
+      std::string auth = (auth_end == std::string::npos)
+                             ? norm_page.substr(scheme + 3)
+                             : norm_page.substr(scheme + 3, auth_end - (scheme + 3));
+      auto at = auth.rfind('@');
+      std::string hostport = (at == std::string::npos) ? auth : auth.substr(at + 1);
+      std::string origin = norm_page.substr(0, scheme + 3) + hostport;
+      found = lookup(EscapeSqliteLike(origin) + "/%", false);
+    }
+  }
+  sqlite3_close(db);
+  return found;
+}
+
+std::vector<BookmarkEntry> ReadChromeBookmarksFromDir(const std::string& data_dir,
+                                                      const std::string& profile_dir) {
+  std::vector<BookmarkEntry> out;
+  if (data_dir.empty() || !ValidateProfileFolderName(profile_dir)) return out;
+
+  int root_fd = ::open(data_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (root_fd < 0) return out;
+  int prof_fd =
+      ::openat(root_fd, profile_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  ::close(root_fd);
+  if (prof_fd < 0) return out;
+
+  std::string text;
+  bool existed = false;
+  bool ok = ReadFileAtNoFollow(prof_fd, "Bookmarks", &text, &existed, 16 * 1024 * 1024);
+  ::close(prof_fd);
+  if (!ok || !existed || text.empty()) return out;
+
+  JsonValue parsed;
+  if (!ParseJson(text, &parsed) || !parsed.IsObject()) return out;
+  const JsonValue* roots = parsed.Find("roots");
+  if (!roots || !roots->IsObject()) return out;
+
+  size_t node_count = 0;
+  static constexpr std::pair<const char*, const char*> kRoots[] = {
+      {"bookmark_bar", "Bookmarks Bar"},
+      {"other", "Other Bookmarks"},
+      {"synced", "Mobile Bookmarks"},
+  };
+  for (const auto& [key, label] : kRoots) {
+    if (node_count >= kMaxBookmarkNodes) break;
+    const JsonValue* node = roots->Find(key);
+    if (!node || !node->IsObject()) continue;
+    BookmarkEntry folder;
+    folder.id = key;
+    folder.title = label;
+    folder.is_folder = true;
+    ReadBookmarkNodesJson(node->Find("children"), label, &folder.children, &node_count, 1);
+    if (!folder.children.empty()) out.push_back(std::move(folder));
+  }
+  return out;
+}
+
+std::string SanitizeExtensionPopupPath(const std::string& raw) {
+  if (raw.empty() || raw.size() > 512) return "";
+  if (HasControlOrInvisibleUnicode(raw)) return "";
+  std::string s = raw;
+  // Chrome extensions frequently use a single leading '/' ("/popup.html") to mean extension-root.
+  if (s.front() == '/') s.erase(0, 1);
+  if (s.empty() || s.front() == '/') return "";  // Reject "//" protocol-relative
+  if (s.find('\\') != std::string::npos) return "";
+  std::string lo = Lower(s);
+  if (lo.find("%2e") != std::string::npos || lo.find("%2f") != std::string::npos ||
+      lo.find("%5c") != std::string::npos || lo.find("%00") != std::string::npos) {
+    return "";
+  }
+  // Reject URL schemes (colon before '/', '?', or '#').
+  size_t first_sep = s.find_first_of("/?#");
+  size_t colon = s.find(':');
+  if (colon != std::string::npos && (first_sep == std::string::npos || colon < first_sep)) {
+    return "";
+  }
+  std::string path_part = (first_sep == std::string::npos) ? s : s.substr(0, first_sep);
+  if (path_part.empty() || HasDotOrDotDotComponent(path_part)) return "";
+  return s;
+}
+
+std::string ResolveSafeExtensionIcon(const std::string& ext_dir, const std::string& raw_rel) {
+  if (ext_dir.empty() || raw_rel.empty() || raw_rel.size() > 512) return "";
+  if (HasUnsafePathChars(raw_rel)) return "";
+  std::string rel = raw_rel;
+  if (rel.front() == '/') rel.erase(0, 1);
+  if (rel.empty() || rel.front() == '/') return "";
+  if (rel.find('\\') != std::string::npos || HasDotOrDotDotComponent(rel)) return "";
+
+  std::string full = ext_dir + "/" + rel;
+  std::string canon;
+  if (!IsPathInsideDirLocal(ext_dir, full, &canon)) return "";
+  struct stat st {};
+  if (::lstat(canon.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) return "";
+  if (!IsSafeRasterIconExtensionLocal(canon)) return "";
+  return canon;
+}
+
+std::vector<InstalledExtension> ReadChromeExtensionsFromDir(
+    const std::string& data_dir,
+    const std::string& profile_dir,
+    const std::vector<std::string>& unpacked_ext_dirs) {
+  std::vector<InstalledExtension> out;
+  if (data_dir.empty() || !ValidateProfileFolderName(profile_dir)) return out;
+
+  int root_fd = ::open(data_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (root_fd < 0) return out;
+  int prof_fd =
+      ::openat(root_fd, profile_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  ::close(root_fd);
+  if (prof_fd < 0) return out;
+
+  std::string pref_text;
+  bool pref_existed = false;
+  bool pref_ok = ReadFileAtNoFollow(prof_fd, "Preferences", &pref_text, &pref_existed,
+                                    16 * 1024 * 1024);
+  const bool has_real_ext_subdir = IsRealDirAt(prof_fd, "Extensions");
+  ::close(prof_fd);
+  if (!pref_ok || !pref_existed || pref_text.empty()) return out;
+
+  JsonValue parsed;
+  if (!ParseJson(pref_text, &parsed) || !parsed.IsObject()) return out;
+  const JsonValue* ext_node = parsed.Find("extensions");
+  if (!ext_node || !ext_node->IsObject()) return out;
+
+  std::vector<std::string> pinned_order;
+  std::set<std::string> pinned_set;
+  if (const JsonValue* plist = ext_node->Find("pinned_extensions"); plist && plist->IsArray()) {
+    for (const auto& item : plist->arr_val) {
+      if (!item.IsString()) continue;
+      if (item.str_val.size() <= 128 && ValidateProfileFolderName(item.str_val)) {
+        if (pinned_set.insert(item.str_val).second) pinned_order.push_back(item.str_val);
+      }
+    }
+  }
+
+  const JsonValue* settings = ext_node->Find("settings");
+  if (!settings || !settings->IsObject()) return out;
+
+  const std::string prof_path = data_dir + "/" + profile_dir;
+  const std::string ext_root = prof_path + "/Extensions";
+
+  constexpr size_t kMaxExtensions = 512;
+  std::map<std::string, InstalledExtension> by_id;
+  std::set<std::string> seen_canon_dirs;
+
+  for (const auto& [id, entry] : settings->obj_val) {
+    if (by_id.size() >= kMaxExtensions) break;
+    if (!entry.IsObject() || id.size() > 128 || !ValidateProfileFolderName(id)) continue;
+    int loc = static_cast<int>(entry.GetInt("location", 0));
+    if (loc == 5 || loc == 10) continue;  // Built-in component extensions
+    bool enabled = (entry.GetInt("state", 1) == 1);
+    std::string path = entry.GetString("path");
+    if (path.empty() || path.size() > 4096 || HasUnsafePathChars(path)) continue;
+    bool unpacked = (loc == 4);
+    std::string full_dir;
+    if (unpacked && path[0] == '/') {
+      if (HasDotOrDotDotComponent(path)) continue;
+      std::error_code ec;
+      fs::path canon = fs::canonical(fs::path(path), ec);
+      if (ec || canon.empty() || !fs::is_directory(canon, ec) || ec) continue;
+      full_dir = canon.string();
+    } else {
+      if (!has_real_ext_subdir) continue;
+      if (path[0] == '/' || path.find('\\') != std::string::npos || HasDotOrDotDotComponent(path)) {
+        continue;
+      }
+      if (!IsPathInsideDirLocal(ext_root, ext_root + "/" + path, &full_dir)) continue;
+      std::error_code ec;
+      if (!fs::is_directory(fs::path(full_dir), ec) || ec) continue;
+    }
+    InstalledExtension ext;
+    if (ParseExtensionDirSafe(full_dir, id, enabled, pinned_set.count(id) > 0, unpacked, &ext)) {
+      seen_canon_dirs.insert(full_dir);
+      by_id[id] = std::move(ext);
+    }
+  }
+
+  for (const auto& dir : unpacked_ext_dirs) {
+    if (by_id.size() >= kMaxExtensions) break;
+    if (dir.empty() || dir.size() > 4096 || HasUnsafePathChars(dir)) continue;
+    std::error_code ec;
+    fs::path canon_dir = fs::canonical(fs::path(dir), ec);
+    if (ec || canon_dir.empty() || !fs::is_directory(canon_dir, ec) || ec) continue;
+    const std::string resolved_dir = canon_dir.string();
+    if (seen_canon_dirs.count(resolved_dir) > 0) continue;
+
+    std::string base = canon_dir.filename().string();
+    std::string fake_id = "unpacked-" + base;
+    if (base.empty() || fake_id.size() > 128 || !ValidateProfileFolderName(fake_id)) {
+      fake_id = "unpacked-" + Fnv1aHex(resolved_dir);
+    }
+    InstalledExtension ext;
+    if (ParseExtensionDirSafe(resolved_dir, fake_id, true, true, true, &ext)) {
+      seen_canon_dirs.insert(resolved_dir);
+      by_id[fake_id] = std::move(ext);
+    }
+  }
+
+  std::set<std::string> emitted;
+  for (const auto& id : pinned_order) {
+    auto it = by_id.find(id);
+    if (it != by_id.end()) {
+      out.push_back(it->second);
+      emitted.insert(id);
+    }
+  }
+  for (const auto& [id, e] : by_id) {
+    if (!emitted.count(id) && e.enabled) {
+      out.push_back(e);
+      emitted.insert(id);
+    }
+  }
+  for (const auto& [id, e] : by_id) {
+    if (!emitted.count(id)) out.push_back(e);
+  }
+  return out;
+}
+
+void CleanupSqliteSnapshotCache() {
+  std::lock_guard<std::mutex> lock(g_sqlite_cache_mu);
+  std::set<std::string> pid_dirs;
+  for (const auto& e : g_sqlite_cache_entries) {
+    UnlinkSnapshotGeneration(e.copy_path);
+    if (!e.pid_dir.empty()) pid_dirs.insert(e.pid_dir);
+  }
+  g_sqlite_cache_entries.clear();
+  g_swept_db_cache_dirs.clear();
+  const uid_t my_uid = ::geteuid();
+  for (const auto& pd : pid_dirs) {
+    struct stat st {};
+    if (::lstat(pd.c_str(), &st) == 0 && !S_ISLNK(st.st_mode) && S_ISDIR(st.st_mode) &&
+        st.st_uid == my_uid) {
+      std::error_code ec;
+      fs::remove_all(pd, ec);
+    }
+  }
 }
 
 }  // namespace qi

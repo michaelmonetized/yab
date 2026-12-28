@@ -95,11 +95,31 @@ void BlockDirCreation(const std::string& path) { BlockedDirs().push_back(path); 
 void ResetBlockedDirsForTest() { BlockedDirs().clear(); }
 
 bool MakeDirs(const std::string& path) {
-  if (path.empty() || DirCreationBlocked(path)) return false;
+  if (path.empty() || path.find('\0') != std::string::npos) return false;
+  // Pre-validate every path component BEFORE calling mkdir so invalid paths like
+  // "/tmp/newdir/../escape" never create partial directories on disk.
+  size_t pos = 0;
+  while (pos < path.size()) {
+    size_t slash = path.find('/', pos);
+    size_t len = (slash == std::string::npos) ? (path.size() - pos) : (slash - pos);
+    if ((len == 1 && path[pos] == '.') ||
+        (len == 2 && path[pos] == '.' && path[pos + 1] == '.')) {
+      return false;
+    }
+    if (slash == std::string::npos) break;
+    pos = slash + 1;
+  }
+
+  std::string clean_path = path;
+  while (clean_path.size() > 1 && clean_path.back() == '/') {
+    clean_path.pop_back();
+  }
+  if (clean_path.empty() || DirCreationBlocked(clean_path)) return false;
+
   std::string cur;
-  std::stringstream ss(path);
+  std::stringstream ss(clean_path);
   std::string part;
-  if (path[0] == '/') cur = "/";
+  if (clean_path[0] == '/') cur = "/";
   while (std::getline(ss, part, '/')) {
     if (part.empty()) continue;
     if (!cur.empty() && cur.back() != '/') cur.push_back('/');
@@ -107,8 +127,9 @@ bool MakeDirs(const std::string& path) {
     if (DirCreationBlocked(cur)) return false;
     ::mkdir(cur.c_str(), 0700);
   }
+  // Verify the leaf (with trailing slashes stripped) is a real directory, not a symlink.
   struct stat st {};
-  return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+  return ::lstat(clean_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 bool ReadRegularFileNoFollow(const std::string& path,

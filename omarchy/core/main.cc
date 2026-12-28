@@ -31,28 +31,7 @@ using namespace qi;
 
 namespace {
 
-std::string ReadAll(const std::string& path) {
-  std::ifstream f(path);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
-
-bool SingleFolder(const std::string& name) {
-  return !name.empty() && name != "." && name != ".." &&
-         name.find('/') == std::string::npos && name.find('\\') == std::string::npos;
-}
-
-std::string LastUsedProfile(const std::string& dir) {
-  auto v = CefParseJSON(ReadAll(dir + "/Local State"), JSON_PARSER_RFC);
-  if (v && v->GetType() == VTYPE_DICTIONARY) {
-    if (auto p = v->GetDictionary()->GetDictionary("profile")) {
-      std::string last = p->GetString("last_used");
-      if (SingleFolder(last) && IsDirectory(dir + "/" + last)) return last;
-    }
-  }
-  return "Default";
-}
+std::string LastUsedProfile(const std::string& dir) { return LastUsedProfileInDir(dir); }
 
 ProfileCryptoInfo InspectRootCrypto(const ChromeRoot& root, const std::string& primary_profile) {
   if (IsFlatpakOrSnapPath(root.dir)) {
@@ -438,7 +417,7 @@ static int RunBrowser(int argc, char* argv[], const CefMainArgs& main_args,
     ProfileClaim claim = ClaimProfile(root.dir);
     if (ClaimDenied(claim, root.dir, root.dir)) return 4;
     if (claim == ProfileClaim::Owner) {
-      if (root.id == "custom" && !MakeDirs(root.dir)) {
+      if (root.id == "custom" && !IsDirectory(root.dir) && !MakeDirs(root.dir)) {
         ReleaseProfileClaim();
         Tell("couldn't create " + root.dir);
         return 4;
@@ -551,6 +530,7 @@ static int RunBrowser(int argc, char* argv[], const CefMainArgs& main_args,
     ReleaseBrowserSessions(data_dir);
   }
   CefShutdown();
+  CleanupSqliteSnapshotCache();
   RestoreLastVersion();
   if (owns_profile) ReleaseProfileClaim();
   return 0;
