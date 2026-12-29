@@ -10,12 +10,55 @@
 # Standalone invocation should serialize heavy C++ builds externally (do NOT
 # self-lock inside this script, or run-ci.sh would deadlock):
 #   flock -o -w 600 /tmp/fleet-ci-heavy.lock nice -n 10 bash scripts/ci-local.sh
-set -euo pipefail
+# Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
+# options BEFORE enabling strict mode or invoking builtins/binaries so callers
+# cannot shadow set, unset, builtin, command, compgen, read, shopt, export, exec,
+# env, find, bash, git, python3, bun, cmake, or gitleaks — even under simultaneous
+# shadowing, TMOUT, hostile SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT smuggling.
+POSIXLY_CORRECT=1
+unset -f -- unset builtin command compgen read set true shopt export exec 2>/dev/null || :
+set +o posix +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
+builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4
+if [[ -n "${BASH_XTRACEFD+x}" ]]; then
+  _yab_ci_fd0="" _yab_ci_fd1="" _yab_ci_fd2=""
+  if { builtin true 9<&0; } 2>/dev/null; then exec {_yab_ci_fd0}<&0; fi
+  if { builtin true 9>&1; } 2>/dev/null; then exec {_yab_ci_fd1}>&1; fi
+  if { builtin true 9>&2; }; then exec {_yab_ci_fd2}>&2; fi
+  builtin unset -v -- BASH_XTRACEFD
+  if [[ -n "$_yab_ci_fd0" ]]; then exec 0<&"$_yab_ci_fd0" {_yab_ci_fd0}<&-; fi
+  if [[ -n "$_yab_ci_fd1" ]]; then exec 1>&"$_yab_ci_fd1" {_yab_ci_fd1}>&-; fi
+  if [[ -n "$_yab_ci_fd2" ]]; then exec 2>&"$_yab_ci_fd2" {_yab_ci_fd2}>&-; fi
+  builtin unset -v -- _yab_ci_fd0 _yab_ci_fd1 _yab_ci_fd2
+fi
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug varredir_close 2>/dev/null || builtin true
+while IFS= builtin read -r _yab_ci_fn; do
+  if [[ -n "$_yab_ci_fn" ]]; then
+    builtin unset -f -- "$_yab_ci_fn"
+  fi
+done < <(builtin compgen -A function || builtin true)
+builtin unset -v -- _yab_ci_fn
+IFS=$' \t\n'
+builtin set -euo pipefail
+_yab_ci_env_bin="env"
+if [[ -x /usr/bin/env ]]; then
+  _yab_ci_env_bin="/usr/bin/env"
+fi
+while IFS= builtin read -r -d '' _yab_ci_env; do
+  if [[ "${_yab_ci_env%%=*}" == BASH_FUNC_* ]]; then
+    builtin printf 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_yab_ci_env%%=*}" >&2
+    builtin exit 1
+  fi
+done < <("$_yab_ci_env_bin" -0)
+builtin wait "$!"
+builtin unset -v -- _yab_ci_env _yab_ci_env_bin
 
 # Capture optional job override before sanitizing ambient environment.
 RAW_CMAKE_JOBS="${FLEET_CI_CMAKE_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-}}"
 
-unset CDPATH BASH_ENV ENV \
+builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST \
+  CMAKE_BUILD_PARALLEL_LEVEL \
+  TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
   HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
   LD_LIBRARY_PATH LD_PRELOAD APPDIR APPIMAGE OWD \
@@ -26,9 +69,9 @@ unset CDPATH BASH_ENV ENV \
 # Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, BUN_*, QI_*, and OMAWEB_*
 # overrides so builds, tests, and secret scans never inherit host state.
 for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!BUN_@}" "${!QI_@}" "${!OMAWEB_@}"; do
-  unset "$_ci_var"
+  builtin unset -v -- "$_ci_var"
 done
-unset _ci_var
+builtin unset -v -- _ci_var
 
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -80,20 +123,31 @@ parse_bool_env() {
 }
 
 bootstrap_path() {
-  local new_path="" entry home_clean="${HOME:-}"
+  local new_path="" entry entry_norm rest home_clean="${HOME:-}"
   while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
     home_clean="${home_clean%/}"
   done
   local -a preferred=()
-  if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" && ! -L "$home_clean" && -d "$home_clean" ]]; then
+  local -a deferred_shims=()
+  if [[ -n "$home_clean" \
+    && "$home_clean" == /* \
+    && "$home_clean" != "/" \
+    && "$home_clean" != *:* \
+    && "$home_clean" != *$'\n'* \
+    && "$home_clean" != *$'\r'* \
+    && "/$home_clean/" != *"/../"* \
+    && ! -L "$home_clean" \
+    && -d "$home_clean" ]]; then
     preferred=(
       "$home_clean/.local/bin"
       "$home_clean/.vite-plus/bin"
       "$home_clean/.bun/bin"
       "$home_clean/.cargo/bin"
       "$home_clean/.local/share/pnpm"
-      "$home_clean/.local/share/mise/shims"
     )
+    if [[ -d "$home_clean/.local/share/mise/shims" ]]; then
+      deferred_shims+=("$home_clean/.local/share/mise/shims")
+    fi
   fi
   if (( ${#preferred[@]} > 0 )); then
     for entry in "${preferred[@]}"; do
@@ -105,14 +159,40 @@ bootstrap_path() {
       fi
     done
   fi
-  local -a old_entries=()
-  IFS=':' read -r -a old_entries <<< "${PATH:-}"
-  for entry in "${old_entries[@]}"; do
+  rest="${PATH:+${PATH}:}"
+  while [[ -n "$rest" ]]; do
+    entry="${rest%%:*}"
+    rest="${rest#*:}"
     [[ -n "$entry" ]] || continue
-    case ":${new_path}:" in
-      *":$entry:"*) ;;
-      *) new_path="${new_path:+$new_path:}$entry" ;;
+    entry_norm="$entry"
+    while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
+      entry_norm="${entry_norm%/}"
+    done
+    # Drop relative / CWD / root / control-char / '..' entries so tools cannot
+    # resolve from the working directory or through tainted PATH segments.
+    [[ "$entry_norm" == /* \
+      && "$entry_norm" != "/" \
+      && "$entry_norm" != *$'\n'* \
+      && "$entry_norm" != *$'\r'* \
+      && "/$entry_norm/" != *"/../"* ]] || continue
+    case "$entry_norm" in
+      */mise/shims|*/.asdf/shims)
+        deferred_shims+=("$entry_norm")
+        continue
+        ;;
     esac
+    case ":${new_path}:" in
+      *":$entry_norm:"*) ;;
+      *) new_path="${new_path:+$new_path:}$entry_norm" ;;
+    esac
+  done
+  for entry in "${deferred_shims[@]+"${deferred_shims[@]}"}"; do
+    if [[ -d "$entry" ]]; then
+      case ":${new_path}:" in
+        *":$entry:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry" ;;
+      esac
+    fi
   done
   export PATH="$new_path"
 }
@@ -125,6 +205,10 @@ mem_field_kb() {
     printf '0\n'
   fi
 }
+
+# Sanitize PATH (drop relative/CWD entries, defer shims, guard colon-HOME) before
+# invoking any external binary such as cat (in usage).
+bootstrap_path
 
 # Parse CLI args before validating ambient env vars so --help always exits 0.
 CLI_STRICT=0
@@ -183,8 +267,6 @@ trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
 
-bootstrap_path
-
 command -v python3 >/dev/null 2>&1 || die "Required tool not found on PATH: python3"
 
 # Validate regular non-symlink file paths via Python (trailing-slash & newline safe).
@@ -216,7 +298,14 @@ if stat.S_ISLNK(st.st_mode):
 if not stat.S_ISREG(st.st_mode):
     sys.stderr.write(f"ERROR [ci-local]: {label} is not a regular file: {raw}\n")
     sys.exit(1)
-canon = os.path.realpath(raw, strict=True)
+try:
+    canon = os.path.realpath(raw, strict=True)
+except OSError as exc:
+    sys.stderr.write(f"ERROR [ci-local]: failed to canonicalize {label}: {raw} ({exc})\n")
+    sys.exit(1)
+if "\n" in canon or "\r" in canon or canon == "/":
+    sys.stderr.write(f"ERROR [ci-local]: refusing invalid canonical {label}\n")
+    sys.exit(1)
 sys.stdout.write(canon)
 PY
 }
@@ -268,13 +357,20 @@ if mode == "tmpdir":
     if st is None or not stat.S_ISDIR(st.st_mode):
         sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
         sys.exit(1)
-    canon = os.path.realpath(trimmed, strict=True)
+    try:
+        canon = os.path.realpath(trimmed, strict=True)
+    except OSError as exc:
+        sys.stderr.write(f"ERROR [ci-local]: failed to canonicalize {label}: {raw} ({exc})\n")
+        sys.exit(1)
     norm = os.path.normpath(trimmed)
+    if "\n" in canon or "\r" in canon:
+        sys.stderr.write(f"ERROR [ci-local]: refusing newline in canonical {label}\n")
+        sys.exit(1)
     if canon != norm or canon == "/":
         sys.stderr.write(f"ERROR [ci-local]: refusing {label} resolving through symlink or root: {raw} -> {canon}\n")
         sys.exit(1)
-    if not os.access(canon, os.W_OK | os.X_OK):
-        sys.stderr.write(f"ERROR [ci-local]: {label} is not writable/searchable: {raw}\n")
+    if not os.access(canon, os.R_OK | os.W_OK | os.X_OK):
+        sys.stderr.write(f"ERROR [ci-local]: {label} is not readable/writable/searchable: {raw}\n")
         sys.exit(1)
     sys.stdout.write(canon)
 elif mode in ("absdir", "dir"):
@@ -296,7 +392,14 @@ elif mode in ("absdir", "dir"):
     if not stat.S_ISDIR(st.st_mode):
         sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
         sys.exit(1)
-    canon = os.path.realpath(trimmed, strict=True)
+    try:
+        canon = os.path.realpath(trimmed, strict=True)
+    except OSError as exc:
+        sys.stderr.write(f"ERROR [ci-local]: failed to canonicalize {label}: {raw} ({exc})\n")
+        sys.exit(1)
+    if "\n" in canon or "\r" in canon:
+        sys.stderr.write(f"ERROR [ci-local]: refusing newline in canonical {label}\n")
+        sys.exit(1)
     if canon == "/":
         sys.stderr.write(f"ERROR [ci-local]: refusing root directory as {label}\n")
         sys.exit(1)
@@ -521,8 +624,8 @@ import shutil
 import stat
 import sys
 
-if not hasattr(os, "O_NOFOLLOW"):
-    sys.stderr.write("ERROR [ci-local]: os.O_NOFOLLOW is required for safe secret-scan staging\n")
+if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK")):
+    sys.stderr.write("ERROR [ci-local]: os.O_NOFOLLOW/O_DIRECTORY/O_NONBLOCK are required for safe secret-scan staging\n")
     sys.exit(1)
 
 repo_dir, scan_dir, tracked_path, deleted_path, untracked_path = sys.argv[1:6]
@@ -558,7 +661,7 @@ def is_heavy_untracked(parts):
 
 
 dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 
@@ -862,27 +965,43 @@ def _on_walk_err(exc):
 for cur, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_on_walk_err):
     for d in list(dirnames):
         full = os.path.join(cur, d)
-        st = os.lstat(full)
+        try:
+            st = os.lstat(full)
+        except OSError as exc:
+            sys.stderr.write(f"ERROR [ci-local]: failed inspecting directory in omarchy/ui/tests: {full} ({exc})\n")
+            sys.exit(1)
         if stat.S_ISLNK(st.st_mode):
             sys.stderr.write(f"ERROR [ci-local]: refusing symlinked directory in omarchy/ui/tests: {full}\n")
             sys.exit(1)
         if not stat.S_ISDIR(st.st_mode):
             sys.stderr.write(f"ERROR [ci-local]: refusing non-directory entry in omarchy/ui/tests: {full}\n")
             sys.exit(1)
-        canon = os.path.realpath(full, strict=True)
+        try:
+            canon = os.path.realpath(full, strict=True)
+        except OSError as exc:
+            sys.stderr.write(f"ERROR [ci-local]: failed canonicalizing directory in omarchy/ui/tests: {full} ({exc})\n")
+            sys.exit(1)
         if not canon.startswith(root_prefix):
             sys.stderr.write(f"ERROR [ci-local]: refusing directory resolving outside omarchy/ui/tests: {full}\n")
             sys.exit(1)
     for f in filenames:
         full = os.path.join(cur, f)
-        st = os.lstat(full)
+        try:
+            st = os.lstat(full)
+        except OSError as exc:
+            sys.stderr.write(f"ERROR [ci-local]: failed inspecting file in omarchy/ui/tests: {full} ({exc})\n")
+            sys.exit(1)
         if stat.S_ISLNK(st.st_mode):
             sys.stderr.write(f"ERROR [ci-local]: refusing symlinked file in omarchy/ui/tests: {full}\n")
             sys.exit(1)
         if not stat.S_ISREG(st.st_mode):
             sys.stderr.write(f"ERROR [ci-local]: refusing non-regular file in omarchy/ui/tests: {full}\n")
             sys.exit(1)
-        canon = os.path.realpath(full, strict=True)
+        try:
+            canon = os.path.realpath(full, strict=True)
+        except OSError as exc:
+            sys.stderr.write(f"ERROR [ci-local]: failed canonicalizing file in omarchy/ui/tests: {full} ({exc})\n")
+            sys.exit(1)
         if not canon.startswith(root_prefix):
             sys.stderr.write(f"ERROR [ci-local]: refusing file resolving outside omarchy/ui/tests: {full}\n")
             sys.exit(1)
@@ -1045,12 +1164,17 @@ EOF
 {"profile":{"info_cache":{"Default":{"name":"CI Synthetic Profile"}}}}
 EOF
 
+  local e2e_path="/usr/bin:/bin"
+  if [[ "$e2e_bin" != *:* && "$e2e_bin" != *$'\n'* && "$e2e_bin" != *$'\r'* ]]; then
+    e2e_path="$e2e_bin:$e2e_path"
+  fi
+
   run_qi_isolated() {
     env -i \
       HOME="$e2e_home" \
       USER="${USER:-ci}" \
       LANG="${LANG:-C.UTF-8}" \
-      PATH="$e2e_bin:/usr/bin:/bin" \
+      PATH="$e2e_path" \
       TMPDIR="$CI_WORK/tmp" \
       XDG_CONFIG_HOME="$e2e_cfg" \
       XDG_DATA_HOME="$e2e_data" \
