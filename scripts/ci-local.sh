@@ -12,14 +12,19 @@
 #   flock -o -w 600 /tmp/fleet-ci-heavy.lock nice -n 10 bash scripts/ci-local.sh
 # Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
 # options BEFORE enabling strict mode or invoking builtins/binaries so callers
-# cannot shadow set, unset, builtin, command, compgen, read, shopt, export, exec,
-# env, find, bash, git, python3, bun, cmake, or gitleaks — even under simultaneous
-# shadowing, TMOUT, hostile SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT smuggling.
+# cannot shadow set, unset, builtin, command, compgen, read, true, :, shopt,
+# export, exec, env, find, bash, sh, git, python3, bun, node, cmake, make, c++,
+# pkg-config, readelf, nm, jq, or gitleaks — even under simultaneous shadowing,
+# TMOUT, hostile SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT smuggling.
 POSIXLY_CORRECT=1
-unset -f -- unset builtin command compgen read set true shopt export exec 2>/dev/null || :
-set +o posix +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
+unset -f -- unset builtin command compgen read set true : shopt export exec 2>/dev/null || :
+set +o posix +o errexit +o nounset +o pipefail +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
 builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
-builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4 GLOBIGNORE FUNCNEST EXECIGNORE
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug cdable_vars assoc_expand_once array_expand_once varredir_close bash_source_fullpath compat31 compat32 compat40 compat41 compat42 compat43 compat44 2>/dev/null || builtin true
+# Bash 5.3 closes the descriptor named by BASH_XTRACEFD when unset; preserve
+# any open standard FDs (0/1/2) via plain `exec` (never `builtin exec`, which
+# does not persist {var} redirections) and leave closed FDs closed.
 if [[ -n "${BASH_XTRACEFD+x}" ]]; then
   _yab_ci_fd0="" _yab_ci_fd1="" _yab_ci_fd2=""
   if { builtin true 9<&0; } 2>/dev/null; then exec {_yab_ci_fd0}<&0; fi
@@ -31,44 +36,61 @@ if [[ -n "${BASH_XTRACEFD+x}" ]]; then
   if [[ -n "$_yab_ci_fd2" ]]; then exec 2>&"$_yab_ci_fd2" {_yab_ci_fd2}>&-; fi
   builtin unset -v -- _yab_ci_fd0 _yab_ci_fd1 _yab_ci_fd2
 fi
-builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug varredir_close 2>/dev/null || builtin true
 while IFS= builtin read -r _yab_ci_fn; do
   if [[ -n "$_yab_ci_fn" ]]; then
     builtin unset -f -- "$_yab_ci_fn"
   fi
 done < <(builtin compgen -A function || builtin true)
+builtin wait "$!" 2>/dev/null || builtin true
 builtin unset -v -- _yab_ci_fn
 IFS=$' \t\n'
 builtin set -euo pipefail
-_yab_ci_env_bin="env"
-if [[ -x /usr/bin/env ]]; then
+_yab_ci_env_bin=""
+if [[ -f /usr/bin/env && -x /usr/bin/env ]]; then
   _yab_ci_env_bin="/usr/bin/env"
+elif [[ -f /bin/env && -x /bin/env ]]; then
+  _yab_ci_env_bin="/bin/env"
+else
+  _yab_ci_env_bin="$(builtin type -P -- env 2>/dev/null || builtin true)"
+  if [[ -z "$_yab_ci_env_bin" || "$_yab_ci_env_bin" != /* || ! -f "$_yab_ci_env_bin" || ! -x "$_yab_ci_env_bin" ]]; then
+    builtin printf 'ERROR [ci-local]: required env binary not found for residual BASH_FUNC_* check\n' >&2
+    builtin exit 1
+  fi
 fi
-while IFS= builtin read -r -d '' _yab_ci_env; do
+while IFS= builtin read -r -d '' _yab_ci_env || [[ -n "$_yab_ci_env" ]]; do
   if [[ "${_yab_ci_env%%=*}" == BASH_FUNC_* ]]; then
     builtin printf 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_yab_ci_env%%=*}" >&2
     builtin exit 1
   fi
 done < <("$_yab_ci_env_bin" -0)
 builtin wait "$!"
-builtin unset -v -- _yab_ci_env _yab_ci_env_bin
+builtin unset -v -- _yab_ci_env _yab_ci_env_bin _yab_ci_fn
 
 # Capture optional job override before sanitizing ambient environment.
 RAW_CMAKE_JOBS="${FLEET_CI_CMAKE_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-}}"
 
-builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST \
-  CMAKE_BUILD_PARALLEL_LEVEL \
+builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMPAT \
   TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
   HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
   LD_LIBRARY_PATH LD_PRELOAD APPDIR APPIMAGE OWD \
   GNOME_KEYRING_CONTROL XDG_CURRENT_DESKTOP DESKTOP_SESSION \
-  MISE_DATA_DIR MAKEFLAGS GNUMAKEFLAGS MFLAGS \
-  PREFIX NPROC
+  MISE_DATA_DIR MAKEFLAGS GNUMAKEFLAGS MFLAGS NINJA_STATUS \
+  CC CXX CPP CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LD AR NM RANLIB STRIP \
+  CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH \
+  PKG_CONFIG \
+  PREFIX NPROC TMP TEMP CI_TMPDIR CI_WORK \
+  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 \
+  _yab_ci_fd0 _yab_ci_fd1 _yab_ci_fd2
 
-# Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, BUN_*, QI_*, and OMAWEB_*
-# overrides so builds, tests, and secret scans never inherit host state.
-for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!BUN_@}" "${!QI_@}" "${!OMAWEB_@}"; do
+# Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, NODE_*, BUN_*, NPM_*,
+# npm_*, CMAKE_*, CTEST_*, CCACHE_*, PKG_CONFIG_*, QI_*, and OMAWEB_* overrides
+# so builds, tests, and secret scans never inherit host state.
+for _ci_var in \
+  "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" \
+  "${!NODE_@}" "${!BUN_@}" "${!NPM_@}" "${!npm_@}" \
+  "${!CMAKE_@}" "${!CTEST_@}" "${!CCACHE_@}" "${!PKG_CONFIG_@}" \
+  "${!QI_@}" "${!OMAWEB_@}"; do
   builtin unset -v -- "$_ci_var"
 done
 builtin unset -v -- _ci_var
@@ -122,71 +144,53 @@ parse_bool_env() {
   esac
 }
 
-bootstrap_path() {
-  local new_path="" entry entry_norm rest home_clean="${HOME:-}"
-  while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
-    home_clean="${home_clean%/}"
+normalize_safe_home() {
+  local out_var="$1" h="${HOME:-}"
+  while [[ "$h" == *"//"* ]]; do
+    h="${h//\/\//\/}"
   done
+  while [[ "$h" != "/" && "$h" == */ ]]; do
+    h="${h%/}"
+  done
+  if [[ -n "$h" \
+    && "$h" == /* \
+    && "$h" != "/" \
+    && "$h" != *:* \
+    && "$h" != *$'\n'* \
+    && "$h" != *$'\r'* \
+    && "${h}/" != *"/./"* \
+    && "${h}/" != *"/../"* \
+    && ! -L "$h" \
+    && -d "$h" ]]; then
+    printf -v "$out_var" '%s' "$h"
+    return 0
+  fi
+  return 1
+}
+
+bootstrap_path() {
+  local new_path="" entry entry_norm rest home_clean=""
+  local caller_valid=0
   local -a preferred=()
   local -a deferred_shims=()
-  if [[ -n "$home_clean" \
-    && "$home_clean" == /* \
-    && "$home_clean" != "/" \
-    && "$home_clean" != *:* \
-    && "$home_clean" != *$'\n'* \
-    && "$home_clean" != *$'\r'* \
-    && "/$home_clean/" != *"/../"* \
-    && ! -L "$home_clean" \
-    && -d "$home_clean" ]]; then
+  local -a home_deferred_shims=()
+  if normalize_safe_home home_clean; then
     preferred=(
       "$home_clean/.local/bin"
-      "$home_clean/.vite-plus/bin"
       "$home_clean/.bun/bin"
       "$home_clean/.cargo/bin"
       "$home_clean/.local/share/pnpm"
     )
-    if [[ -d "$home_clean/.local/share/mise/shims" ]]; then
-      deferred_shims+=("$home_clean/.local/share/mise/shims")
-    fi
-  fi
-  if (( ${#preferred[@]} > 0 )); then
-    for entry in "${preferred[@]}"; do
+    for entry in \
+      "$home_clean/.vite-plus/bin" \
+      "$home_clean/.local/share/mise/shims" \
+      "$home_clean/.asdf/shims"; do
       if [[ -d "$entry" ]]; then
-        case ":${new_path}:" in
-          *":$entry:"*) ;;
-          *) new_path="${new_path:+$new_path:}$entry" ;;
-        esac
+        home_deferred_shims+=("$entry")
       fi
     done
   fi
-  rest="${PATH:+${PATH}:}"
-  while [[ -n "$rest" ]]; do
-    entry="${rest%%:*}"
-    rest="${rest#*:}"
-    [[ -n "$entry" ]] || continue
-    entry_norm="$entry"
-    while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
-      entry_norm="${entry_norm%/}"
-    done
-    # Drop relative / CWD / root / control-char / '..' entries so tools cannot
-    # resolve from the working directory or through tainted PATH segments.
-    [[ "$entry_norm" == /* \
-      && "$entry_norm" != "/" \
-      && "$entry_norm" != *$'\n'* \
-      && "$entry_norm" != *$'\r'* \
-      && "/$entry_norm/" != *"/../"* ]] || continue
-    case "$entry_norm" in
-      */mise/shims|*/.asdf/shims)
-        deferred_shims+=("$entry_norm")
-        continue
-        ;;
-    esac
-    case ":${new_path}:" in
-      *":$entry_norm:"*) ;;
-      *) new_path="${new_path:+$new_path:}$entry_norm" ;;
-    esac
-  done
-  for entry in "${deferred_shims[@]+"${deferred_shims[@]}"}"; do
+  for entry in "${preferred[@]+"${preferred[@]}"}"; do
     if [[ -d "$entry" ]]; then
       case ":${new_path}:" in
         *":$entry:"*) ;;
@@ -194,20 +198,175 @@ bootstrap_path() {
       esac
     fi
   done
+  rest="${PATH:-}"
+  if [[ -n "$rest" ]]; then
+    rest="${rest}:"
+    while [[ -n "$rest" ]]; do
+      entry="${rest%%:*}"
+      rest="${rest#*:}"
+      # Drop empty, relative/CWD, CR/LF, root, or '/.'/'/..' entries so tools
+      # never resolve from CWD or tainted PATH segments.
+      [[ -n "$entry" && "$entry" == /* && "$entry" != *$'\n'* && "$entry" != *$'\r'* ]] || continue
+      entry_norm="$entry"
+      while [[ "$entry_norm" == *"//"* ]]; do
+        entry_norm="${entry_norm//\/\//\/}"
+      done
+      while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
+        entry_norm="${entry_norm%/}"
+      done
+      [[ "$entry_norm" != "/" \
+        && "${entry_norm}/" != *"/./"* \
+        && "${entry_norm}/" != *"/../"* ]] || continue
+      caller_valid=1
+      case "$entry_norm" in
+        */mise/shims|*/.asdf/shims|*/asdf/shims|*/.vite-plus/bin)
+          deferred_shims+=("$entry_norm")
+          continue
+          ;;
+      esac
+      case ":${new_path}:" in
+        *":$entry_norm:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry_norm" ;;
+      esac
+    done
+  fi
+  # Only fall back to /usr/bin:/bin when caller supplied zero valid absolute PATH
+  # entries, preserving explicit allowlist PATHs while preventing PATH="" (CWD)
+  # or missing core tools (e.g. cat in --help). Append before deferred shims.
+  if (( caller_valid == 0 )); then
+    for entry in /usr/bin /bin; do
+      case ":${new_path}:" in
+        *":$entry:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry" ;;
+      esac
+    done
+  fi
+  for entry in "${deferred_shims[@]+"${deferred_shims[@]}"}" "${home_deferred_shims[@]+"${home_deferred_shims[@]}"}"; do
+    case ":${new_path}:" in
+      *":$entry:"*) ;;
+      *) new_path="${new_path:+$new_path:}$entry" ;;
+    esac
+  done
   export PATH="$new_path"
 }
 
-mem_field_kb() {
-  local key="$1"
-  if [[ -r /proc/meminfo ]]; then
-    awk -v k="${key}:" '$1 == k { printf "%d\n", $2; found=1; exit } END { if (!found) print 0 }' /proc/meminfo
+# Resolve an executable regular file (or symlink to one) on PATH.
+# Pairing `type -P` with `== /* && -f && -x` rejects relative paths,
+# non-executable files, directories, and FIFOs.
+resolve_exec() {
+  local name="$1" p
+  p="$(type -P -- "$name" 2>/dev/null || true)"
+  if [[ -n "$p" && "$p" == /* && -f "$p" && -x "$p" ]]; then
+    printf '%s' "$p"
+    return 0
+  fi
+  return 1
+}
+
+READLINK_BIN=""
+_init_readlink_bin() {
+  READLINK_BIN=""
+  if [[ -f /usr/bin/readlink && -x /usr/bin/readlink ]]; then
+    READLINK_BIN="/usr/bin/readlink"
+  elif [[ -f /bin/readlink && -x /bin/readlink ]]; then
+    READLINK_BIN="/bin/readlink"
   else
-    printf '0\n'
+    local p="" p_norm=""
+    if p="$(resolve_exec readlink)"; then
+      p_norm="$p"
+      while [[ "$p_norm" == *"//"* ]]; do
+        p_norm="${p_norm//\/\//\/}"
+      done
+      case "$p_norm" in
+        */mise/shims/*|*/.asdf/shims/*|*/asdf/shims/*|*/.vite-plus/bin/*) ;;
+        *) READLINK_BIN="$p" ;;
+      esac
+    fi
   fi
 }
 
-# Sanitize PATH (drop relative/CWD entries, defer shims, guard colon-HOME) before
-# invoking any external binary such as cat (in usage).
+is_valid_nonshim_bin() {
+  local p="$1" p_norm="" resolved=""
+  [[ -n "$p" && "$p" == /* && -f "$p" && -x "$p" ]] || return 1
+  p_norm="$p"
+  while [[ "$p_norm" == *"//"* ]]; do
+    p_norm="${p_norm//\/\//\/}"
+  done
+  case "$p_norm" in
+    */mise/shims/*|*/.asdf/shims/*|*/asdf/shims/*|*/.vite-plus/bin/*) return 1 ;;
+  esac
+  if [[ -n "$READLINK_BIN" ]]; then
+    resolved="$("$READLINK_BIN" -f -- "$p" 2>/dev/null || true)"
+    [[ -n "$resolved" && "$resolved" == /* && -f "$resolved" && -x "$resolved" ]] || return 1
+    case "$resolved" in
+      */mise/shims/*|*/.asdf/shims/*|*/asdf/shims/*|*/.vite-plus/bin/*) return 1 ;;
+    esac
+    case "${resolved##*/}" in
+      mise|asdf|vp) return 1 ;;
+    esac
+  else
+    [[ ! -L "$p" ]] || return 1
+  fi
+  return 0
+}
+
+resolve_nonshim() {
+  local name="$1" p=""
+  p="$(resolve_exec "$name")" || return 1
+  is_valid_nonshim_bin "$p" || return 1
+  printf '%s' "$p"
+  return 0
+}
+
+resolve_python3() {
+  local rest="${PATH:-}" d d_norm cand
+  [[ -n "$rest" ]] || die "Required non-shim tool not found on PATH: python3"
+  rest="${rest}:"
+  while [[ -n "$rest" ]]; do
+    d="${rest%%:*}"
+    rest="${rest#*:}"
+    [[ -n "$d" && "$d" == /* && "$d" != *$'\n'* && "$d" != *$'\r'* ]] || continue
+    d_norm="$d"
+    while [[ "$d_norm" == *"//"* ]]; do
+      d_norm="${d_norm//\/\//\/}"
+    done
+    while [[ "$d_norm" != "/" && "$d_norm" == */ ]]; do
+      d_norm="${d_norm%/}"
+    done
+    [[ "$d_norm" != "/" \
+      && "${d_norm}/" != *"/./"* \
+      && "${d_norm}/" != *"/../"* ]] || continue
+    case "$d_norm" in
+      */mise/shims|*/.asdf/shims|*/asdf/shims|*/.vite-plus/bin) continue ;;
+    esac
+    cand="$d_norm/python3"
+    if is_valid_nonshim_bin "$cand"; then
+      PYTHON3_BIN="$cand"
+      return 0
+    fi
+  done
+  die "Required non-shim tool not found on PATH: python3"
+}
+
+resolve_gitleaks() {
+  resolve_nonshim gitleaks
+}
+
+mem_field_kb() {
+  local key="$1" k="" v="" _rest=""
+  if [[ -r /proc/meminfo ]]; then
+    while IFS=$' \t' read -r k v _rest || [[ -n "$k" ]]; do
+      if [[ "$k" == "${key}:" && "$v" =~ ^[0-9]+$ ]]; then
+        printf '%d\n' "$((10#$v))"
+        return 0
+      fi
+    done < /proc/meminfo
+  fi
+  printf '0\n'
+}
+
+# Sanitize PATH (drop relative/CWD/CR/LF entries, defer shims, guard colon/CR/LF/
+# dot/'//'/symlink HOME) before invoking any external binary such as cat (in usage).
 bootstrap_path
 
 # Parse CLI args before validating ambient env vars so --help always exits 0.
@@ -238,27 +397,30 @@ fi
 CI_TMPDIR=""
 CI_WORK=""
 CLEANUP_DONE=0
+FIND_BIN=""
 safe_rm_dir() {
   local d="$1"
   if [[ -n "$d" && "$d" == /* && "$d" != "/" && ! -L "$d" && -d "$d" ]]; then
-    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+    "${FIND_BIN:-/usr/bin/find}" "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} + 2>/dev/null || true
     rm -rf -- "$d"
   fi
 }
 cleanup() {
   local rc=$?
+  trap '' INT TERM HUP
+  set +e
   if (( CLEANUP_DONE == 1 )); then
     return "$rc"
   fi
   CLEANUP_DONE=1
-  set +e
   safe_rm_dir "${CI_WORK:-}"
   safe_rm_dir "${CI_TMPDIR:-}"
   return "$rc"
 }
 on_signal() {
   local sig_rc="$1"
-  trap - INT TERM HUP
+  trap '' INT TERM HUP
+  set +e
   cleanup
   exit "$sig_rc"
 }
@@ -267,12 +429,50 @@ trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
 
-command -v python3 >/dev/null 2>&1 || die "Required tool not found on PATH: python3"
+PYTHON3_BIN=""
+ENV_BIN=""
+MKTEMP_BIN=""
+DIRNAME_BIN=""
+STAT_BIN=""
+GIT_BIN=""
+GITLEAKS_BIN=""
+BASH_BIN=""
+SH_BIN=""
+CMAKE_BIN=""
+MAKE_BIN=""
+CXX_BIN=""
+PKG_CONFIG_BIN=""
+BUN_BIN=""
+NODE_BIN=""
+READELF_BIN=""
+NM_BIN=""
+JQ_BIN=""
+GREP_BIN=""
+WC_BIN=""
+NPROC_BIN=""
+
+_init_readlink_bin
+resolve_python3
+
+if [[ -f /usr/bin/env && -x /usr/bin/env ]]; then
+  ENV_BIN="/usr/bin/env"
+elif [[ -f /bin/env && -x /bin/env ]]; then
+  ENV_BIN="/bin/env"
+elif ENV_BIN="$(resolve_nonshim env)"; then
+  :
+else
+  die "Required tool not found on PATH: env"
+fi
+
+FIND_BIN="$(resolve_nonshim find)" || die "Required tool not found on PATH: find"
+MKTEMP_BIN="$(resolve_nonshim mktemp)" || die "Required tool not found on PATH: mktemp"
+DIRNAME_BIN="$(resolve_nonshim dirname)" || die "Required tool not found on PATH: dirname"
+STAT_BIN="$(resolve_nonshim stat || true)"
 
 # Validate regular non-symlink file paths via Python (trailing-slash & newline safe).
 validate_file_py() {
   local raw="$1" label="$2"
-  python3 -I -B - "$raw" "$label" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
@@ -316,7 +516,7 @@ PY
 # mode=dir:    non-empty, non-'/', target non-symlink existing dir, canonical != '/'.
 validate_dir_py() {
   local mode="$1" raw="$2" label="$3"
-  python3 -I -B - "$mode" "$raw" "$label" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$mode" "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
@@ -339,6 +539,9 @@ if mode == "tmpdir":
         sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
         sys.exit(1)
     parts = [p for p in trimmed.split("/") if p]
+    if "." in parts:
+        sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
+        sys.exit(1)
     if ".." in parts:
         sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
         sys.exit(1)
@@ -374,13 +577,27 @@ if mode == "tmpdir":
         sys.exit(1)
     sys.stdout.write(canon)
 elif mode in ("absdir", "dir"):
+    parts = [p for p in trimmed.split("/") if p]
     if mode == "absdir":
         if not os.path.isabs(trimmed):
             sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
             sys.exit(1)
-        if ".." in [p for p in trimmed.split("/") if p]:
+        if "." in parts:
+            sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
+            sys.exit(1)
+        if ".." in parts:
             sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
             sys.exit(1)
+    else:
+        if os.path.isabs(trimmed):
+            if "." in parts:
+                sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
+                sys.exit(1)
+        elif trimmed != ".":
+            check_parts = parts[1:] if parts and parts[0] == "." else parts
+            if "." in check_parts:
+                sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
+                sys.exit(1)
     try:
         st = os.lstat(trimmed)
     except OSError as exc:
@@ -415,7 +632,7 @@ REAL_HOME="$CANON_HOME"
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 validate_file_py "$SCRIPT_SOURCE" "script path" >/dev/null
-SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
+SCRIPT_PARENT="$("$DIRNAME_BIN" -- "$SCRIPT_SOURCE")"
 SCRIPT_DIR="$(validate_dir_py dir "$SCRIPT_PARENT" "script directory")"
 SCRIPT_REPO_DIR="$(validate_dir_py dir "$SCRIPT_DIR/.." "script repository directory")"
 
@@ -441,7 +658,10 @@ if [[ -n "${TMPDIR:-}" ]]; then
   if [[ "$tmp_canon" == "$REPO_DIR" || "$tmp_canon" == "$REPO_DIR/"* ]]; then
     die "Refusing TMPDIR inside repository directory: $tmp_canon (repo: $REPO_DIR)"
   fi
-  tmp_fs="$(LC_ALL=C stat -f -c '%T' -- "$tmp_canon" 2>/dev/null || true)"
+  tmp_fs=""
+  if [[ -n "$STAT_BIN" ]]; then
+    tmp_fs="$(LC_ALL=C "$STAT_BIN" -f -c '%T' -- "$tmp_canon" 2>/dev/null || true)"
+  fi
   if [[ "$tmp_canon" == "$CANON_HOME/"* && -n "$tmp_fs" && "$tmp_fs" != "tmpfs" && "$tmp_fs" != "ramfs" ]]; then
     BASE_TMP="$tmp_canon"
   fi
@@ -462,7 +682,7 @@ if [[ -z "$BASE_TMP" ]]; then
   fi
   old_umask="$(umask)"
   umask 077
-  CI_TMPDIR="$(mktemp -d -- "$cache_canon/yab-ci.XXXXXX")"
+  CI_TMPDIR="$("$MKTEMP_BIN" -d -- "$cache_canon/yab-ci.XXXXXX")"
   umask "$old_umask"
   [[ -d "$CI_TMPDIR" && ! -L "$CI_TMPDIR" ]] || die "Failed to create private temporary directory"
   BASE_TMP="$CI_TMPDIR"
@@ -473,7 +693,7 @@ fi
 
 old_umask="$(umask)"
 umask 077
-CI_WORK="$(mktemp -d -- "$BASE_TMP/yab-work.XXXXXX")"
+CI_WORK="$("$MKTEMP_BIN" -d -- "$BASE_TMP/yab-work.XXXXXX")"
 mkdir -p -m 700 -- \
   "$CI_WORK/tmp" \
   "$CI_WORK/wt-scan" \
@@ -542,27 +762,31 @@ check_no_gitleaks_overrides() {
   done
 
   local nested_file="$CI_WORK/gitleaks-overrides.nul"
-  find . \
+  "$FIND_BIN" . \
     \( -type d \( -name '.git' -o -path './omarchy/build' -o -path './omarchy/third_party' -o -path './omarchy/ui/node_modules' \) -prune \) \
     -o \( -name '.gitleaks.toml' -o -name '.gitleaksignore' \) -print0 > "$nested_file"
   if [[ -s "$nested_file" ]]; then
     printf 'ERROR [ci-local]: Unexpected gitleaks override file in repository:\n' >&2
-    tr '\0' '\n' < "$nested_file" >&2
+    local _ov=""
+    while IFS= read -r -d '' _ov || [[ -n "$_ov" ]]; do
+      printf '%s\n' "$_ov" >&2
+    done < "$nested_file"
     return 1
   fi
 
   # Also reject any git-tracked override file, even if located under a pruned directory.
-  if [[ -e "$REPO_DIR/.git" && ! -L "$REPO_DIR/.git" && ( -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ) ]] \
-    && command -v git >/dev/null 2>&1; then
-    local git_top canon_top
-    if git_top="$(git rev-parse --show-toplevel 2>/dev/null)" \
-      && canon_top="$(validate_dir_py dir "$git_top" "git toplevel" 2>/dev/null)" \
-      && [[ "$canon_top" == "$REPO_DIR" ]]; then
-      python3 -I -B - <<'PY'
+  if [[ -e "$REPO_DIR/.git" && ! -L "$REPO_DIR/.git" && ( -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ) ]]; then
+    [[ -n "${GIT_BIN:-}" ]] || GIT_BIN="$(resolve_nonshim git || true)"
+    if [[ -n "$GIT_BIN" ]]; then
+      local git_top canon_top
+      if git_top="$("$GIT_BIN" rev-parse --show-toplevel 2>/dev/null)" \
+        && canon_top="$(validate_dir_py dir "$git_top" "git toplevel" 2>/dev/null)" \
+        && [[ "$canon_top" == "$REPO_DIR" ]]; then
+        "$PYTHON3_BIN" -I -B - "$GIT_BIN" <<'PY'
 import subprocess
 import sys
 
-proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
+proc = subprocess.run([sys.argv[1], "ls-files", "-z"], capture_output=True, check=True)
 bad = []
 for raw in proc.stdout.split(b"\0"):
     if not raw:
@@ -577,6 +801,7 @@ if bad:
         sys.stderr.write(f"  {item}\n")
     sys.exit(1)
 PY
+      fi
     fi
   fi
 
@@ -590,21 +815,21 @@ check_git_repo_and_upstream() {
     || die "Refusing symlinked .git in repository root: $REPO_DIR/.git"
   [[ -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ]] \
     || die "Refusing non-regular/non-directory .git in repository root: $REPO_DIR/.git"
-  command -v git >/dev/null 2>&1 \
+  GIT_BIN="$(resolve_nonshim git)" \
     || die "Required tool not found on PATH: git"
 
   local git_top canon_top
-  git_top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  git_top="$("$GIT_BIN" rev-parse --show-toplevel 2>/dev/null || true)"
   [[ -n "$git_top" ]] || die "Fail-closed: $REPO_DIR is not a valid git repository"
   canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
   [[ "$canon_top" == "$REPO_DIR" ]] \
     || die "Fail-closed: git toplevel '$canon_top' does not match REPO_DIR '$REPO_DIR'"
 
-  git rev-parse --verify HEAD >/dev/null 2>&1 \
+  "$GIT_BIN" rev-parse --verify HEAD >/dev/null 2>&1 \
     || die "Fail-closed: HEAD commit missing in $REPO_DIR"
-  git cat-file -e "${UPSTREAM_BASE}^{commit}" 2>/dev/null \
+  "$GIT_BIN" cat-file -e "${UPSTREAM_BASE}^{commit}" 2>/dev/null \
     || die "Fail-closed: upstream base commit $UPSTREAM_BASE missing (shallow clone not supported for fail-closed history scan)"
-  git merge-base --is-ancestor "$UPSTREAM_BASE" HEAD \
+  "$GIT_BIN" merge-base --is-ancestor "$UPSTREAM_BASE" HEAD \
     || die "Fail-closed: upstream base commit $UPSTREAM_BASE is not an ancestor of HEAD"
 
   printf 'Verified git repository and pinned upstream base %s.\n' "${UPSTREAM_BASE:0:8}"
@@ -617,7 +842,7 @@ copy_for_scan_batch() {
   local tracked_list="$1"
   local deleted_list="$2"
   local untracked_list="$3"
-  python3 -I -B - "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$deleted_list" "$untracked_list" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$deleted_list" "$untracked_list" <<'PY'
 import errno
 import os
 import shutil
@@ -794,36 +1019,50 @@ PY
 }
 
 run_gitleaks_git() {
-  env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
+  "$ENV_BIN" -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
     TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
-    gitleaks git --no-banner --no-color --redact --ignore-gitleaks-allow \
+    "$GITLEAKS_BIN" git --no-banner --no-color --redact --ignore-gitleaks-allow \
     --gitleaks-ignore-path "$EMPTY_IGNORE" "$@"
 }
 
 run_gitleaks_dir() {
-  env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
+  "$ENV_BIN" -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
     TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
-    gitleaks dir --max-archive-depth 2 --no-banner --no-color --redact \
+    "$GITLEAKS_BIN" dir --max-archive-depth 2 --no-banner --no-color --redact \
     --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" "$@"
 }
 
 # Stage 0: Fail-fast gitleaks override preflight & git/upstream verification
 # (runs BEFORE build-tool checks and heavy C++ builds).
 run_stage "gitleaks override preflight" check_no_gitleaks_overrides
-command -v gitleaks >/dev/null 2>&1 || die "Required tool not found on PATH: gitleaks"
+GITLEAKS_BIN="$(resolve_gitleaks)" || die "Required tool not found on PATH: gitleaks"
 run_stage "git repository & upstream base verification" check_git_repo_and_upstream
 
-# Fail-fast required build/test tools
-for tool in bash sh cmake make c++ pkg-config bun node git readelf nm jq; do
-  command -v "$tool" >/dev/null 2>&1 || die "Required tool not found on PATH: $tool"
-done
+# Fail-fast required build/test tools (rejecting non-exec, FIFO, and mise/asdf/vp shims).
+BASH_BIN="$(resolve_nonshim bash)" || die "Required tool not found on PATH: bash"
+SH_BIN="$(resolve_nonshim sh)" || die "Required tool not found on PATH: sh"
+CMAKE_BIN="$(resolve_nonshim cmake)" || die "Required tool not found on PATH: cmake"
+MAKE_BIN="$(resolve_nonshim make)" || die "Required tool not found on PATH: make"
+CXX_BIN="$(resolve_nonshim c++)" || die "Required tool not found on PATH: c++"
+PKG_CONFIG_BIN="$(resolve_nonshim pkg-config)" || die "Required tool not found on PATH: pkg-config"
+BUN_BIN="$(resolve_nonshim bun)" || die "Required tool not found on PATH: bun"
+NODE_BIN="$(resolve_nonshim node)" || die "Required tool not found on PATH: node"
+READELF_BIN="$(resolve_nonshim readelf)" || die "Required tool not found on PATH: readelf"
+NM_BIN="$(resolve_nonshim nm)" || die "Required tool not found on PATH: nm"
+JQ_BIN="$(resolve_nonshim jq)" || die "Required tool not found on PATH: jq"
+GREP_BIN="$(resolve_nonshim grep)" || die "Required tool not found on PATH: grep"
+WC_BIN="$(resolve_nonshim wc)" || die "Required tool not found on PATH: wc"
+NPROC_BIN="$(resolve_nonshim nproc || true)"
 
 # Compute OOM-safe C++ build parallelism (hard-capped <=2 on <=8 GiB hosts,
 # dropping to 1 under low MemAvailable or SwapFree because zram uses physical RAM).
 MEM_TOTAL_KB="$(mem_field_kb MemTotal)"
 MEM_AVAIL_MB="$(( $(mem_field_kb MemAvailable) / 1024 ))"
 SWAP_FREE_MB="$(( $(mem_field_kb SwapFree) / 1024 ))"
-CPU_COUNT="$(nproc 2>/dev/null || echo 1)"
+CPU_COUNT=1
+if [[ -n "$NPROC_BIN" ]]; then
+  CPU_COUNT="$("$NPROC_BIN" 2>/dev/null || echo 1)"
+fi
 [[ "$CPU_COUNT" =~ ^[1-9][0-9]*$ ]] || CPU_COUNT=1
 
 MAX_JOBS="$CPU_COUNT"
@@ -846,10 +1085,8 @@ if [[ -n "$RAW_CMAKE_JOBS" ]]; then
 fi
 export CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS"
 
-# Cap Node heap if node is used in any tooling
-if [[ "${NODE_OPTIONS:-}" != *"--max-old-space-size"* ]]; then
-  export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=1024"
-fi
+# Set a clean, capped Node heap ceiling (ambient NODE_* was scrubbed at startup).
+export NODE_OPTIONS="--max-old-space-size=1024"
 
 printf '[ci-local] repo=%s jobs=%d (max=%d) mem_avail=%dMB swap_free=%dMB strict=%d tmpdir=%s\n' \
   "$REPO_DIR" "$BUILD_JOBS" "$MAX_JOBS" "$MEM_AVAIL_MB" "$SWAP_FREE_MB" "$STRICT" "$TMPDIR"
@@ -872,17 +1109,17 @@ check_syntax() {
     [[ "$file_canon" == "$REPO_DIR/$s" ]] \
       || die "Refusing script resolving through symlinked directory: $s -> $file_canon"
     printf 'bash -n -- %s\n' "$s"
-    bash -n -- "$s"
+    "$BASH_BIN" -n -- "$s"
   done
   printf 'sh -n -- omarchy/qi.sh\n'
-  sh -n -- omarchy/qi.sh
+  "$SH_BIN" -n -- omarchy/qi.sh
 
   local build_mjs_canon
   build_mjs_canon="$(validate_file_py "$REPO_DIR/omarchy/ui/build.mjs" "omarchy/ui/build.mjs")"
   [[ "$build_mjs_canon" == "$REPO_DIR/omarchy/ui/build.mjs" ]] \
     || die "Refusing omarchy/ui/build.mjs resolving through symlinked directory: $build_mjs_canon"
   printf 'node --check -- omarchy/ui/build.mjs\n'
-  node --check -- omarchy/ui/build.mjs
+  "$NODE_BIN" --check -- omarchy/ui/build.mjs
 }
 run_stage "syntax checks (omarchy scripts + ui/build.mjs)" check_syntax
 
@@ -901,7 +1138,7 @@ UI_EXPECTED_FILES=(
 )
 
 run_bun_isolated() {
-  env -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
+  "$ENV_BIN" -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
     -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY -u WAYLAND_DISPLAY \
     BUN_DO_NOT_TRACK=1 \
     HOME="$CI_WORK/bun-home" \
@@ -910,7 +1147,7 @@ run_bun_isolated() {
     XDG_DATA_HOME="$CI_WORK/bun-home/.local/share" \
     XDG_STATE_HOME="$CI_WORK/bun-home/.local/state" \
     TMPDIR="$CI_WORK/tmp" \
-    bun "$@"
+    "$BUN_BIN" "$@"
 }
 
 verify_ui_dist_artifacts() {
@@ -949,7 +1186,7 @@ test_webui() {
 
   # Fail closed on any symlinked subdir/file or non-regular file inside omarchy/ui/tests
   # BEFORE executing bun test, and require >= 1 regular *.test.ts file.
-  test_count="$(python3 -I -B - "$tests_canon" <<'PY'
+  test_count="$("$PYTHON3_BIN" -I -B - "$tests_canon" <<'PY'
 import os
 import stat
 import sys
@@ -1038,10 +1275,21 @@ build_omarchy_cpp() {
   [[ ! -L "$cache_file" ]] || die "Refusing symlinked CMakeCache.txt: $cache_file"
 
   if [[ -f "$cache_file" ]]; then
-    local cached_src cached_type cached_gen
-    cached_src="$(awk -F= '/^CMAKE_HOME_DIRECTORY:INTERNAL=/ { print substr($0, index($0, "=") + 1); exit }' "$cache_file")"
-    cached_type="$(awk -F= '/^CMAKE_BUILD_TYPE:STRING=/ { print substr($0, index($0, "=") + 1); exit }' "$cache_file")"
-    cached_gen="$(awk -F= '/^CMAKE_GENERATOR:INTERNAL=/ { print substr($0, index($0, "=") + 1); exit }' "$cache_file")"
+    local cached_src="" cached_type="" cached_gen="" _line=""
+    local seen_src=0 seen_type=0 seen_gen=0
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+      case "$_line" in
+        CMAKE_HOME_DIRECTORY:INTERNAL=*)
+          if (( seen_src == 0 )); then cached_src="${_line#*=}"; seen_src=1; fi
+          ;;
+        CMAKE_BUILD_TYPE:STRING=*)
+          if (( seen_type == 0 )); then cached_type="${_line#*=}"; seen_type=1; fi
+          ;;
+        CMAKE_GENERATOR:INTERNAL=*)
+          if (( seen_gen == 0 )); then cached_gen="${_line#*=}"; seen_gen=1; fi
+          ;;
+      esac
+    done < "$cache_file"
 
     [[ -n "$cached_src" && -d "$cached_src" ]] \
       || die "Invalid CMAKE_HOME_DIRECTORY in $cache_file: '$cached_src'"
@@ -1068,21 +1316,21 @@ build_omarchy_cpp() {
     printf 'Reusing warm CMake build in %s (generator=%s, type=%s)\n' "$build_dir" "$cached_gen" "$cached_type"
   else
     printf 'Configuring fresh CMake Release build in %s\n' "$build_dir"
-    env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u OWD -u MAKEFLAGS -u GNUMAKEFLAGS -u MFLAGS \
-      cmake -S "$omarchy_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release
+    "$ENV_BIN" -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u OWD -u MAKEFLAGS -u GNUMAKEFLAGS -u MFLAGS \
+      "$CMAKE_BIN" -S "$omarchy_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release
   fi
 
   # Sequential target builds guarantee zero overlap under Unix Makefiles or Ninja
   # and fail fast on unit-test compile errors before heavy CEF linking.
   printf 'Building target qi-tests (jobs=%d)...\n' "$BUILD_JOBS"
-  env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u OWD -u MAKEFLAGS -u GNUMAKEFLAGS -u MFLAGS \
+  "$ENV_BIN" -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u OWD -u MAKEFLAGS -u GNUMAKEFLAGS -u MFLAGS \
     CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" \
-    cmake --build "$build_dir" --target qi-tests -j "$BUILD_JOBS"
+    "$CMAKE_BIN" --build "$build_dir" --target qi-tests -j "$BUILD_JOBS"
 
   printf 'Building target qi (jobs=%d)...\n' "$BUILD_JOBS"
-  env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u OWD -u MAKEFLAGS -u GNUMAKEFLAGS -u MFLAGS \
+  "$ENV_BIN" -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u OWD -u MAKEFLAGS -u GNUMAKEFLAGS -u MFLAGS \
     CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" \
-    cmake --build "$build_dir" --target qi -j "$BUILD_JOBS"
+    "$CMAKE_BIN" --build "$build_dir" --target qi -j "$BUILD_JOBS"
 
   [[ -d "$build_dir/Release" && ! -L "$build_dir/Release" ]] \
     || die "Expected non-symlink build output directory missing: $build_dir/Release"
@@ -1110,24 +1358,24 @@ run_stage "bounded C++ build (qi-tests -> qi, jobs=$BUILD_JOBS) + UI sync" build
 run_omarchy_tests() {
   local release_dir="$REPO_DIR/omarchy/build/Release"
   printf 'Running qi-tests...\n'
-  env -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
+  "$ENV_BIN" -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
     -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY -u WAYLAND_DISPLAY \
     "$release_dir/qi-tests"
 
   printf 'Running test_elf_binding.sh...\n'
-  env -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
+  "$ENV_BIN" -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
     -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY -u WAYLAND_DISPLAY \
-    bash -- "$REPO_DIR/omarchy/core/tests/test_elf_binding.sh" "$release_dir"
+    "$BASH_BIN" -- "$REPO_DIR/omarchy/core/tests/test_elf_binding.sh" "$release_dir"
 
   printf 'Running test_qi_sh.sh...\n'
-  env -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
+  "$ENV_BIN" -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
     -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY -u WAYLAND_DISPLAY \
-    bash -- "$REPO_DIR/omarchy/core/tests/test_qi_sh.sh" "$release_dir/qi"
+    "$BASH_BIN" -- "$REPO_DIR/omarchy/core/tests/test_qi_sh.sh" "$release_dir/qi"
 
   printf 'Running test_ci_local.sh...\n'
-  env -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
+  "$ENV_BIN" -u LD_LIBRARY_PATH -u LD_PRELOAD -u APPDIR -u APPIMAGE -u OWD \
     -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY -u WAYLAND_DISPLAY \
-    bash -- "$REPO_DIR/omarchy/core/tests/test_ci_local.sh"
+    "$BASH_BIN" -- "$REPO_DIR/omarchy/core/tests/test_ci_local.sh"
 }
 run_stage "omarchy unit, ELF binding, qi.sh & R2 ci-local suites" run_omarchy_tests
 
@@ -1170,7 +1418,7 @@ EOF
   fi
 
   run_qi_isolated() {
-    env -i \
+    "$ENV_BIN" -i \
       HOME="$e2e_home" \
       USER="${USER:-ci}" \
       LANG="${LANG:-C.UTF-8}" \
@@ -1194,18 +1442,18 @@ EOF
   # 2. --theme (must resolve synthetic Omarchy theme, not built-in tokyo-night)
   local theme_out
   theme_out="$(run_qi_isolated --theme)"
-  printf '%s\n' "$theme_out" | grep -q '^Theme: ci-synthetic ' \
+  printf '%s\n' "$theme_out" | "$GREP_BIN" -q '^Theme: ci-synthetic ' \
     || die "qi --theme did not load synthetic theme name: $theme_out"
-  printf '%s\n' "$theme_out" | grep -q 'accent = #12ab34' \
+  printf '%s\n' "$theme_out" | "$GREP_BIN" -q 'accent = #12ab34' \
     || die "qi --theme did not resolve synthetic accent #12ab34: $theme_out"
-  printf '%s\n' "$theme_out" | grep -qF "Source: $e2e_state/omarchy/current/theme" \
+  printf '%s\n' "$theme_out" | "$GREP_BIN" -qF "Source: $e2e_state/omarchy/current/theme" \
     || die "qi --theme did not report synthetic theme source: $theme_out"
   printf 'qi --theme -> synthetic ci-synthetic (#12ab34) verified.\n'
 
   # 3. --list-profiles --json (must detect synthetic Chromium profile with no live D-Bus)
   local prof_json
   prof_json="$(run_qi_isolated --list-profiles --json)"
-  printf '%s\n' "$prof_json" | jq -e --arg cfg "$e2e_cfg/chromium" '
+  printf '%s\n' "$prof_json" | "$JQ_BIN" -e --arg cfg "$e2e_cfg/chromium" '
     type == "array"
     and length == 1
     and .[0].id == "chromium"
@@ -1214,7 +1462,7 @@ EOF
     and any(.[0].profiles[]; .dir == "Default" and .name == "CI Synthetic Profile")
   ' >/dev/null || die "qi --list-profiles --json failed validation: $prof_json"
   local stripped_prof="${prof_json//"$e2e_home"/<E2E_HOME>}"
-  if printf '%s\n' "$stripped_prof" | grep -qF "$REAL_HOME"; then
+  if printf '%s\n' "$stripped_prof" | "$GREP_BIN" -qF "$REAL_HOME"; then
     die "qi --list-profiles --json leaked host REAL_HOME path: $stripped_prof"
   fi
   printf 'qi --list-profiles --json -> synthetic Chromium root (keyring_status=basic) verified.\n'
@@ -1222,14 +1470,14 @@ EOF
   # 4. --list-acps (must emit TSV rows with zero leaked REAL_HOME references)
   local acps_out tab=$'\t'
   acps_out="$(run_qi_isolated --list-acps)"
-  printf '%s\n' "$acps_out" | grep -Eq "^(installed|missing  )${tab}[a-z0-9-]+${tab}" \
+  printf '%s\n' "$acps_out" | "$GREP_BIN" -Eq "^(installed|missing  )${tab}[a-z0-9-]+${tab}" \
     || die "qi --list-acps output did not match expected TSV format"
   local stripped_acps="${acps_out//"$e2e_home"/<E2E_HOME>}"
-  if printf '%s\n' "$stripped_acps" | grep -qF "$REAL_HOME"; then
+  if printf '%s\n' "$stripped_acps" | "$GREP_BIN" -qF "$REAL_HOME"; then
     die "qi --list-acps leaked host REAL_HOME path in isolated PATH"
   fi
   local acp_rows
-  acp_rows="$(printf '%s\n' "$acps_out" | wc -l)"
+  acp_rows="$(printf '%s\n' "$acps_out" | "$WC_BIN" -l)"
   printf 'qi --list-acps -> %s TSV harness rows verified (zero host HOME leakage).\n' "$acp_rows"
 }
 run_stage "hermetic headless qi CLI E2E (4 checks)" run_headless_e2e
@@ -1246,7 +1494,7 @@ run_gitleaks_scan() {
   run_gitleaks_git --log-opts="--full-history -m --all ^$UPSTREAM_BASE"
 
   local staged_rc=0
-  git diff --cached --quiet -- || staged_rc=$?
+  "$GIT_BIN" diff --cached --quiet -- || staged_rc=$?
   if (( staged_rc == 1 )); then
     printf 'Scanning staged changes with gitleaks...\n'
     run_gitleaks_git --staged
@@ -1260,14 +1508,14 @@ run_gitleaks_scan() {
   local wt_deleted="$CI_WORK/wt-deleted.nul"
   local wt_untracked="$CI_WORK/wt-untracked.nul"
   : > "$wt_tracked"
-  git ls-files -z -- omarchy/ scripts/ >> "$wt_tracked"
-  git diff --no-renames -z --name-only --diff-filter=d >> "$wt_tracked"
-  git ls-files -z --deleted > "$wt_deleted"
-  git ls-files -z --others --exclude-standard > "$wt_untracked"
+  "$GIT_BIN" ls-files -z -- omarchy/ scripts/ >> "$wt_tracked"
+  "$GIT_BIN" diff --no-renames -z --name-only --diff-filter=d >> "$wt_tracked"
+  "$GIT_BIN" ls-files -z --deleted > "$wt_deleted"
+  "$GIT_BIN" ls-files -z --others --exclude-standard > "$wt_untracked"
 
   # git ls-files silently omits FIFOs/sockets/devices; append any special files
   # outside pruned generated/cache dirs so copy_for_scan_batch rejects them fail-closed.
-  find . \
+  "$FIND_BIN" . \
     \( -type d \( -name '.git' -o -path './omarchy/build' -o -path './omarchy/third_party' -o -path './omarchy/ui/dist' -o -path './omarchy/ui/node_modules' \) -prune \) \
     -o \( ! -type d ! -type f ! -type l \) -print0 >> "$wt_untracked"
 
