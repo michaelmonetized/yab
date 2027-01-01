@@ -117,6 +117,7 @@ builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMP
   GIT_BIN GITLEAKS_BIN BASH_BIN SH_BIN CMAKE_BIN MAKE_BIN CXX_BIN PKG_CONFIG_BIN \
   BUN_BIN NODE_BIN READELF_BIN NM_BIN JQ_BIN GREP_BIN WC_BIN NPROC_BIN \
   _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed \
+  _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin \
   _yab_ci_fd0 _yab_ci_fd1 _yab_ci_fd2 _yab_ci_fd2_closed \
   _yab_ci_fn _yab_ci_env _yab_ci_env_bin
 
@@ -540,15 +541,17 @@ MKTEMP_BIN="$(resolve_nonshim mktemp)" || die "Required tool not found on PATH: 
 DIRNAME_BIN="$(resolve_nonshim dirname)" || die "Required tool not found on PATH: dirname"
 STAT_BIN="$(resolve_nonshim stat || true)"
 
-# Validate regular non-symlink file paths via Python (trailing-slash, dot/dotdot,
-# and newline safe; uses direct os.write(2, ...) so Bash 5.3 $(...) O_RDONLY FD 2
-# or broken-pipe stderr never triggers CPython exit 120).
+# Validate regular non-symlink file paths via Python (trailing-slash, dot/dotdot
+# symlink-traversal, and newline safe; uses direct os.write(2, ...) +
+# warnings.showwarning direct-FD-2 hook so Bash 5.3 $(...) O_RDONLY FD 2 or
+# broken-pipe stderr never triggers CPython exit 120).
 validate_file_py() {
   local raw="$1" label="$2"
   "$PYTHON3_BIN" -I -B - "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -561,6 +564,19 @@ def err_write(msg):
             view = view[n:]
     except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
@@ -586,7 +602,7 @@ else:
     if "." in check_dot:
         fail(f"refusing '.' component in {label}: {raw}")
     seen_non_dotdot = False
-    for part in parts:
+    for part in check_dot:
         if part == "..":
             if seen_non_dotdot:
                 fail(f"refusing '..' component in {label}: {raw}")
@@ -610,18 +626,20 @@ sys.stdout.write(canon)
 PY
 }
 
-# Validate directory paths via Python (trailing-slash, lstat('/sym/.')/dotdot,
-# newline, writability, and ancestor-symlink safe; uses direct os.write(2, ...)
-# so Bash 5.3 $(...) O_RDONLY FD 2 or broken-pipe stderr never triggers CPython exit 120).
+# Validate directory paths via Python (trailing-slash, lstat('/sym/.'), '..'
+# symlink-traversal, newline, writability, and ancestor-symlink safe; uses direct
+# os.write(2, ...) + warnings.showwarning direct-FD-2 hook so Bash 5.3 $(...)
+# O_RDONLY FD 2 or broken-pipe stderr never triggers CPython exit 120).
 # mode=tmpdir: absolute, non-'/', no '.'/'..', zero symlink components anywhere, writable existing dir.
 # mode=absdir: absolute, non-'/', no '.'/'..', non-symlink existing dir, canonical != '/'.
-# mode=dir:    non-empty, non-'/', no '.'/'..' symlink bypass, target non-symlink existing dir, canonical != '/'.
+# mode=dir:    non-empty, non-'/', no '.' or non-leading '..' symlink bypass, target non-symlink existing dir, canonical != '/'.
 validate_dir_py() {
   local mode="$1" raw="$2" label="$3"
   "$PYTHON3_BIN" -I -B - "$mode" "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -634,6 +652,19 @@ def err_write(msg):
             view = view[n:]
     except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
@@ -703,7 +734,7 @@ elif mode in ("absdir", "dir"):
             if "." in check_parts:
                 fail(f"refusing '.' component in {label}: {raw}")
             seen_non_dotdot = False
-            for part in parts:
+            for part in check_parts:
                 if part == "..":
                     if seen_non_dotdot:
                         fail(f"refusing '..' component in {label}: {raw}")
@@ -848,11 +879,11 @@ if (( use_caller_tmp == 0 )); then
   _mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "temporary directory")" || _py_rc=$?
   (( _py_rc == 0 )) || exit "$_py_rc"
   [[ "$_mk_canon" == "$_mk_dir" ]] || die "Failed to validate private temporary directory: $_mk_dir"
-  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
-    die "Refusing TMPDIR inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+    die "Refusing TMPDIR overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
   fi
   CI_TMPDIR="$_mk_dir"
-  builtin unset -v -- _mk_dir _mk_rc _mk_canon
+  builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
   BASE_TMPDIR="$CI_TMPDIR"
 fi
 if [[ "$BASE_TMPDIR" == "$REPO_DIR" || "$BASE_TMPDIR" == "$REPO_DIR/"* ]]; then
@@ -885,12 +916,12 @@ if [[ "$_mk_canon" != "$_mk_dir" ]]; then
   umask "$old_umask"
   die "Failed to validate private CI work directory: $_mk_dir"
 fi
-if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
+if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
   umask "$old_umask"
-  die "Refusing CI work directory inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+  die "Refusing CI work directory overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
 fi
 CI_WORK="$_mk_dir"
-builtin unset -v -- _mk_dir _mk_rc _mk_canon
+builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
 mkdir -p -m 700 -- \
   "$CI_WORK/tmp" \
   "$CI_WORK/wt-scan" \
@@ -969,8 +1000,10 @@ detect_git_repo() {
       || die "Refusing non-regular/non-directory .git in repository root: $REPO_DIR/.git"
     GIT_BIN="$(resolve_nonshim git)" \
       || die "Required tool not found on PATH: git"
+    [[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]] || die "Invalid GIT_BIN path: $GIT_BIN"
     local git_top canon_top _py_rc=0
-    git_top="$("$GIT_BIN" rev-parse --show-toplevel 2>/dev/null || true)"
+    git_top="$("$GIT_BIN" rev-parse --show-toplevel 2>/dev/null)" \
+      || die "Fail-closed: $REPO_DIR is not a valid git repository"
     [[ -n "$git_top" ]] || die "Fail-closed: $REPO_DIR is not a valid git repository"
     canon_top="$(validate_dir_py dir "$git_top" "git toplevel")" || _py_rc=$?
     (( _py_rc == 0 )) || return "$_py_rc"
@@ -1051,8 +1084,9 @@ check_git_repo_and_upstream() {
 # Stage tracked and working-tree files into $CI_WORK/wt-scan using strict dual-dir_fd
 # + O_NOFOLLOW traversal on BOTH source and destination, rejecting '..' traversal,
 # absolute paths, symlink escapes, non-regular files, and inode swaps. Uses direct
-# os.write(2, ...) on stderr so Bash 5.3 $(...) O_RDONLY FD 2 or broken-pipe stderr
-# never triggers CPython exit 120.
+# os.write(2, ...) + warnings.showwarning direct-FD-2 hook and BaseException-safe
+# FD closure so Bash 5.3 $(...) O_RDONLY FD 2 or broken-pipe stderr never triggers
+# CPython exit 120.
 copy_for_scan_batch() {
   local tracked_list="$1"
   local deleted_list="$2"
@@ -1063,6 +1097,7 @@ import os
 import shutil
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -1077,9 +1112,30 @@ def err_write(msg):
         pass
 
 
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
+
+
 def fail(msg):
     err_write(f"ERROR [ci-local]: {msg}\n")
     sys.exit(1)
+
+
+def _safe_close(fd):
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK")):
@@ -1145,9 +1201,10 @@ def stage_one(root_fd, scan_root_fd, rel, allow_deleted, deleted_set):
                 if allow_deleted and rel in deleted_set and exc.errno == errno.ENOENT:
                     return False
                 fail(f"refusing unsafe or symlinked directory component '{comp}' in {rel}: {exc}")
-            if cur_fd != root_fd:
-                os.close(cur_fd)
+            prev_fd = cur_fd
             cur_fd = next_fd
+            if prev_fd != root_fd:
+                _safe_close(prev_fd)
 
         try:
             leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=cur_fd)
@@ -1185,9 +1242,10 @@ def stage_one(root_fd, scan_root_fd, rel, allow_deleted, deleted_set):
                 next_dst_fd = os.open(comp, dir_flags, dir_fd=dst_cur_fd)
             except OSError as exc:
                 fail(f"failed to open staging directory '{comp}' for {rel}: {exc}")
-            if dst_cur_fd != scan_root_fd:
-                os.close(dst_cur_fd)
+            prev_dst_fd = dst_cur_fd
             dst_cur_fd = next_dst_fd
+            if prev_dst_fd != scan_root_fd:
+                _safe_close(prev_dst_fd)
 
         try:
             dst_fd = os.open(parts[-1], dst_flags, 0o600, dir_fd=dst_cur_fd)
@@ -1203,14 +1261,12 @@ def stage_one(root_fd, scan_root_fd, rel, allow_deleted, deleted_set):
             fail(f"failed to copy file during secret scan: {rel} ({exc})")
         return True
     finally:
-        if dst_fd >= 0:
-            os.close(dst_fd)
-        if leaf_fd >= 0:
-            os.close(leaf_fd)
+        _safe_close(dst_fd)
+        _safe_close(leaf_fd)
         if dst_cur_fd != scan_root_fd:
-            os.close(dst_cur_fd)
+            _safe_close(dst_cur_fd)
         if cur_fd != root_fd:
-            os.close(cur_fd)
+            _safe_close(cur_fd)
 
 
 root_fd = -1
@@ -1249,10 +1305,8 @@ try:
         if stage_one(root_fd, scan_root_fd, rel, False, deleted_set):
             copied += 1
 finally:
-    if scan_root_fd >= 0:
-        os.close(scan_root_fd)
-    if root_fd >= 0:
-        os.close(root_fd)
+    _safe_close(scan_root_fd)
+    _safe_close(root_fd)
 
 sys.stdout.write(str(copied))
 PY
@@ -1443,6 +1497,7 @@ test_webui() {
 import os
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -1455,6 +1510,19 @@ def err_write(msg):
             view = view[n:]
     except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):

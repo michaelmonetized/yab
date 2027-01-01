@@ -2,14 +2,190 @@
 # Offline R2 regression test suite for scripts/ci-local.sh and omarchy/install.sh.
 # Runs completely isolated on lightweight synthetic temp fixtures (~200 KB disk,
 # zero C++ rebuilds, zero 511 MB libcef copies, zero host HOME/repo mutations).
-set -euo pipefail
+# Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
+# options BEFORE enabling strict mode or invoking builtins/binaries so callers
+# cannot shadow set, unset, builtin, command, compgen, read, true, :, shopt,
+# export, exec, break, or host tools — even under simultaneous shadowing, TMOUT,
+# hostile SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT smuggling.
+POSIXLY_CORRECT=1
+unset -f -- unset builtin command compgen read set true : shopt export exec break 2>/dev/null || :
+set +o posix +o errexit +o nounset +o pipefail +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
+builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4 GLOBIGNORE FUNCNEST EXECIGNORE _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug cdable_vars assoc_expand_once array_expand_once varredir_close bash_source_fullpath compat31 compat32 compat40 compat41 compat42 compat43 compat44 2>/dev/null || builtin true
+_fleet_ci_fd2_closed=0
+if ! { builtin true 9>&2; }; then
+  _fleet_ci_fd2_closed=1
+elif [[ -r /proc/self/fdinfo/2 ]]; then
+  while IFS=$' \t' builtin read -r _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin; do
+    if [[ "$_fleet_ci_fn" == "flags:" ]]; then
+      case "$_fleet_ci_env" in
+        ''|*[!0-7]*) ;;
+        *) if (( (8#"$_fleet_ci_env" & 3) == 0 )); then _fleet_ci_fd2_closed=1; fi ;;
+      esac
+      builtin break
+    fi
+  done < /proc/self/fdinfo/2
+  builtin unset -v -- _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
+fi
+if [[ -n "${BASH_XTRACEFD+x}" ]]; then
+  _fleet_ci_fd0="" _fleet_ci_fd1="" _fleet_ci_fd2=""
+  if { builtin true 9<&0; } 2>/dev/null; then exec {_fleet_ci_fd0}<&0; fi
+  if { builtin true 9>&1; } 2>/dev/null; then exec {_fleet_ci_fd1}>&1; fi
+  if (( _fleet_ci_fd2_closed == 0 )) && { builtin true 9>&2; }; then exec {_fleet_ci_fd2}>&2; fi
+  builtin unset -v -- BASH_XTRACEFD
+  if [[ -n "$_fleet_ci_fd0" ]]; then exec 0<&"$_fleet_ci_fd0" {_fleet_ci_fd0}<&-; fi
+  if [[ -n "$_fleet_ci_fd1" ]]; then exec 1>&"$_fleet_ci_fd1" {_fleet_ci_fd1}>&-; fi
+  if [[ -n "$_fleet_ci_fd2" ]]; then exec 2>&"$_fleet_ci_fd2" {_fleet_ci_fd2}>&-; fi
+  builtin unset -v -- _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
+fi
+while IFS= builtin read -r _fleet_ci_fn; do
+  if [[ -n "$_fleet_ci_fn" ]]; then
+    builtin unset -f -- "$_fleet_ci_fn"
+  fi
+done < <(builtin compgen -A function || builtin true)
+builtin wait "$!" 2>/dev/null || builtin true
+builtin unset -v -- _fleet_ci_fn
+builtin export -n -- IFS 2>/dev/null || builtin true
+IFS=$' \t\n'
+builtin set -euo pipefail
+_fleet_ci_env_bin=""
+if [[ -f /usr/bin/env && -x /usr/bin/env ]]; then
+  _fleet_ci_env_bin="/usr/bin/env"
+elif [[ -f /bin/env && -x /bin/env ]]; then
+  _fleet_ci_env_bin="/bin/env"
+else
+  _fleet_ci_env_bin="$(builtin type -P -- env 2>/dev/null || builtin true)"
+  if [[ -z "$_fleet_ci_env_bin" || "$_fleet_ci_env_bin" != /* || ! -f "$_fleet_ci_env_bin" || ! -x "$_fleet_ci_env_bin" ]]; then
+    builtin printf 'FAIL [test_ci_local]: required env binary not found for residual BASH_FUNC_* check\n' >&2 || builtin true
+    builtin exit 1
+  fi
+fi
+while IFS= builtin read -r -d '' _fleet_ci_env || [[ -n "$_fleet_ci_env" ]]; do
+  if [[ "${_fleet_ci_env%%=*}" == BASH_FUNC_* ]]; then
+    builtin printf 'FAIL [test_ci_local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_fleet_ci_env%%=*}" >&2 || builtin true
+    builtin exit 1
+  fi
+done < <("$_fleet_ci_env_bin" -0)
+builtin wait "$!"
+if (( _fleet_ci_fd2_closed == 1 )); then
+  exec 2>&-
+fi
+builtin unset -v -- _fleet_ci_env _fleet_ci_env_bin _fleet_ci_fn _fleet_ci_fd2_closed
 
-SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
-[[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || {
-  printf 'FAIL: missing or symlinked test script: %s\n' "$SCRIPT_SOURCE" >&2
+# Static and dynamic env scrub (deliberately preserving TMPDIR, HOME, PATH,
+# _YAB_CI_ACTIVE_REPO, and _YAB_CI_TEST_ACTIVE).
+builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMPAT \
+  TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
+  TMP TEMP _mk_dir _mk_rc _mk_canon _py_rc \
+  TEST_ROOT SCRATCH_PARENT CLEANUP_DONE PASS_COUNT FAIL_COUNT \
+  SCRIPT_SOURCE INVOKED_SCRIPT SCRIPT_DIR INVOKED_DIR \
+  ROOT CI_LOCAL INSTALL_SH \
+  REAL_BASH REAL_PYTHON3 REAL_GIT REAL_GITLEAKS REAL_JQ REAL_CAT REAL_RM \
+  REAL_SLEEP REAL_MKFIFO REAL_DIRNAME REAL_READLINK REAL_MKTEMP REAL_PRINTF \
+  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed \
+  _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
+for _ci_var in \
+  "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" \
+  "${!NODE_@}" "${!BUN_@}" "${!NPM_@}" "${!npm_@}" \
+  "${!CMAKE_@}" "${!CTEST_@}" "${!CCACHE_@}" "${!PKG_CONFIG_@}" \
+  "${!QI_@}" "${!OMAWEB_@}" "${!FLEET_CI_@}"; do
+  builtin unset -v -- "$_ci_var"
+done
+builtin unset -v -- _ci_var
+export PYTHONDONTWRITEBYTECODE=1
+
+_fail_early() {
+  printf 'FAIL: %s\n' "$1" >&2 || true
   exit 1
 }
-ROOT="$(CDPATH='' cd -- "$(dirname -- "$SCRIPT_SOURCE")/../../.." && pwd -P)"
+
+_check_non_symlink_parent() {
+  local raw="$1" label="$2" out_var="$3"
+  [[ -n "$raw" && "$raw" != *$'\n'* && "$raw" != *$'\r'* ]] \
+    || _fail_early "invalid $label: $raw"
+  local trimmed="$raw"
+  while [[ "$trimmed" != "/" && "$trimmed" == */ ]]; do
+    trimmed="${trimmed%/}"
+  done
+  [[ -n "$trimmed" ]] || trimmed="/"
+  if [[ "$trimmed" != "." && "$trimmed" != "/" ]]; then
+    local rest="$trimmed" part="" seen_non_dotdot=0 is_abs=0 idx=0
+    if [[ "$trimmed" == /* ]]; then
+      is_abs=1
+      rest="${rest#/}"
+    fi
+    rest="${rest}/"
+    while [[ -n "$rest" ]]; do
+      part="${rest%%/*}"
+      rest="${rest#*/}"
+      [[ -n "$part" ]] || continue
+      if (( is_abs == 1 )); then
+        if [[ "$part" == "." ]]; then
+          _fail_early "refusing '.' component in $label: $raw"
+        elif [[ "$part" == ".." ]]; then
+          _fail_early "refusing '..' component in $label: $raw"
+        fi
+      else
+        if (( idx == 0 )) && [[ "$part" == "." ]]; then
+          idx=$((idx + 1))
+          continue
+        fi
+        if [[ "$part" == "." ]]; then
+          _fail_early "refusing '.' component in $label: $raw"
+        elif [[ "$part" == ".." ]]; then
+          if (( seen_non_dotdot == 1 )); then
+            _fail_early "refusing '..' component in $label: $raw"
+          fi
+        else
+          seen_non_dotdot=1
+        fi
+      fi
+      idx=$((idx + 1))
+    done
+  fi
+  [[ -d "$trimmed" && ! -L "$trimmed" ]] \
+    || _fail_early "missing or symlinked $label: $raw"
+  local canon=""
+  canon="$(CDPATH='' cd -- "$trimmed" && pwd -P)" \
+    || _fail_early "failed to resolve $label: $raw"
+  [[ -n "$canon" && "$canon" == /* && "$canon" != "/" ]] \
+    || _fail_early "refusing invalid canonical $label: $canon"
+  printf -v "$out_var" '%s' "$canon"
+}
+
+_validate_test_script_path() {
+  local raw="$1" file_label="$2" dir_label="$3" out_dir_var="$4"
+  [[ -n "$raw" && "$raw" != *$'\n'* && "$raw" != *$'\r'* && "$raw" != */ ]] \
+    || _fail_early "invalid $file_label: $raw"
+  local parent="."
+  if [[ "$raw" == */* ]]; then
+    parent="${raw%/*}"
+    [[ -n "$parent" ]] || parent="/"
+  fi
+  local base="${raw##*/}"
+  [[ -n "$base" && "$base" != "." && "$base" != ".." ]] \
+    || _fail_early "unsafe filename in $file_label: $raw"
+  _check_non_symlink_parent "$parent" "$dir_label" "$out_dir_var"
+  [[ -f "$raw" && ! -L "$raw" ]] \
+    || _fail_early "missing or symlinked $file_label: $raw"
+}
+
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+_validate_test_script_path "$SCRIPT_SOURCE" "test script" "test script directory" SCRIPT_DIR
+INVOKED_SCRIPT="${0:-}"
+_validate_test_script_path "$INVOKED_SCRIPT" "invoked test script" "invoked test script directory" INVOKED_DIR
+[[ "$INVOKED_DIR" == "$SCRIPT_DIR" ]] \
+  || _fail_early "invoked test script directory ($INVOKED_DIR) does not match test script directory ($SCRIPT_DIR)"
+[[ "${INVOKED_SCRIPT##*/}" == "${SCRIPT_SOURCE##*/}" ]] \
+  || _fail_early "invoked test script ($INVOKED_SCRIPT) does not match test script ($SCRIPT_SOURCE)"
+
+if [[ -n "${_YAB_CI_TEST_ACTIVE:-}" ]]; then
+  _fail_early "Refusing nested recursive invocation of omarchy/core/tests/test_ci_local.sh"
+fi
+export _YAB_CI_TEST_ACTIVE=1
+
+ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/../../.." && pwd -P)"
 CI_LOCAL="$ROOT/scripts/ci-local.sh"
 INSTALL_SH="$ROOT/omarchy/install.sh"
 UPSTREAM_BASE="679760940650229bd08f1304bdc4fb2f5070315f"
@@ -59,7 +235,7 @@ pass() {
 
 fail() {
   FAIL_COUNT=$((FAIL_COUNT + 1))
-  printf 'FAIL: %s\n' "$1" >&2
+  printf 'FAIL: %s\n' "$1" >&2 || true
   exit 1
 }
 
@@ -88,6 +264,7 @@ REAL_SLEEP="$(resolve_bin sleep)"
 REAL_MKFIFO="$(resolve_bin mkfifo)"
 REAL_DIRNAME="$(resolve_bin dirname)"
 REAL_READLINK="$(resolve_bin readlink)"
+REAL_MKTEMP="$(resolve_bin mktemp)"
 REAL_PRINTF=""
 if REAL_PRINTF="$(type -P printf 2>/dev/null)" && [[ -x "$REAL_PRINTF" ]]; then
   REAL_PRINTF="$(readlink -f -- "$REAL_PRINTF")"
@@ -99,25 +276,71 @@ fi
 
 # Pick a disk-backed scratch parent disjoint from $ROOT (never tmpfs/ramfs or symlinked cache).
 SCRATCH_PARENT=""
-if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" && ! -L "$TMPDIR" ]]; then
-  cand="$(readlink -f -- "$TMPDIR")"
-  cand_fs="$(LC_ALL=C stat -f -c '%T' -- "$cand" 2>/dev/null || true)"
-  if [[ "$cand" != "$ROOT" && "$cand" != "$ROOT/"* && -n "$cand_fs" && "$cand_fs" != "tmpfs" && "$cand_fs" != "ramfs" ]]; then
-    SCRATCH_PARENT="$cand"
+if [[ -n "${TMPDIR:-}" && "$TMPDIR" == /* && "$TMPDIR" != *$'\n'* && "$TMPDIR" != *$'\r'* ]]; then
+  tmp_norm="$TMPDIR"
+  while [[ "$tmp_norm" == *"//"* ]]; do tmp_norm="${tmp_norm//\/\//\/}"; done
+  while [[ "$tmp_norm" != "/" && "$tmp_norm" == */ ]]; do tmp_norm="${tmp_norm%/}"; done
+  if [[ "$tmp_norm" != "/" \
+    && "${tmp_norm}/" != *"/./"* \
+    && "${tmp_norm}/" != *"/../"* \
+    && -d "$tmp_norm" \
+    && ! -L "$tmp_norm" ]]; then
+    cand="$("$REAL_READLINK" -f -- "$tmp_norm" 2>/dev/null || true)"
+    cand_fs="$(LC_ALL=C stat -f -c '%T' -- "$cand" 2>/dev/null || true)"
+    if [[ -n "$cand" && "$cand" == "$tmp_norm" && "$cand" != "$ROOT" && "$cand" != "$ROOT/"* && -n "$cand_fs" && "$cand_fs" != "tmpfs" && "$cand_fs" != "ramfs" ]]; then
+      SCRATCH_PARENT="$cand"
+    fi
   fi
 fi
 if [[ -z "$SCRATCH_PARENT" ]]; then
-  [[ -n "${HOME:-}" && -d "$HOME" && ! -L "$HOME" ]] || fail "HOME must be a non-symlink directory"
-  home_real="$(readlink -f -- "$HOME")"
-  [[ ! -L "$home_real/.cache" ]] || fail "HOME/.cache must not be a symlink"
-  mkdir -p -- "$home_real/.cache"
-  SCRATCH_PARENT="$home_real/.cache"
+  [[ -n "${HOME:-}" && "$HOME" == /* && "$HOME" != *$'\n'* && "$HOME" != *$'\r'* ]] \
+    || fail "HOME must be a non-symlink absolute directory"
+  home_norm="$HOME"
+  while [[ "$home_norm" == *"//"* ]]; do home_norm="${home_norm//\/\//\/}"; done
+  while [[ "$home_norm" != "/" && "$home_norm" == */ ]]; do home_norm="${home_norm%/}"; done
+  [[ "$home_norm" != "/" \
+    && "${home_norm}/" != *"/./"* \
+    && "${home_norm}/" != *"/../"* \
+    && -d "$home_norm" \
+    && ! -L "$home_norm" ]] || fail "HOME must be a non-symlink directory"
+  home_real="$("$REAL_READLINK" -f -- "$home_norm")"
+  [[ -n "$home_real" && "$home_real" == /* && "$home_real" != "/" ]] || fail "invalid canonical HOME"
+  cache_dir="$home_real/.cache"
+  [[ "$cache_dir" != "$ROOT" && "$cache_dir" != "$ROOT/"* ]] || fail "HOME/.cache must not be inside repo root"
+  [[ ! -L "$cache_dir" ]] || fail "HOME/.cache must not be a symlink"
+  if [[ -e "$cache_dir" && ! -d "$cache_dir" ]]; then
+    fail "HOME/.cache exists and is not a directory"
+  fi
+  mkdir -p -- "$cache_dir"
+  cache_real="$("$REAL_READLINK" -f -- "$cache_dir")"
+  [[ -n "$cache_real" && "$cache_real" == "$cache_dir" && "$cache_real" != "$ROOT" && "$cache_real" != "$ROOT/"* ]] \
+    || fail "invalid canonical HOME/.cache: $cache_real"
+  SCRATCH_PARENT="$cache_real"
 fi
 
 old_umask="$(umask)"
 umask 077
-TEST_ROOT="$(mktemp -d -- "$SCRATCH_PARENT/yab-ci-test.XXXXXX")"
+_mk_rc=0
+_mk_dir="$("$REAL_MKTEMP" -d -- "$SCRATCH_PARENT/yab-ci-test.XXXXXX")" || _mk_rc=$?
 umask "$old_umask"
+if (( _mk_rc != 0 )) \
+  || [[ -z "$_mk_dir" \
+  || "$_mk_dir" == *$'\n'* \
+  || "$_mk_dir" == *$'\r'* \
+  || "$_mk_dir" != "$SCRATCH_PARENT/yab-ci-test."?* \
+  || "${_mk_dir#"$SCRATCH_PARENT/"}" == */* \
+  || "$_mk_dir" == "/" \
+  || ! -d "$_mk_dir" \
+  || -L "$_mk_dir" ]]; then
+  fail "failed to create private TEST_ROOT under $SCRATCH_PARENT"
+fi
+_mk_canon="$("$REAL_READLINK" -f -- "$_mk_dir" 2>/dev/null || true)"
+[[ "$_mk_canon" == "$_mk_dir" ]] || fail "failed to canonicalize TEST_ROOT: $_mk_dir"
+if [[ "$_mk_dir" == "$ROOT" || "$_mk_dir" == "$ROOT/"* || "$ROOT" == "$_mk_dir/"* ]]; then
+  fail "refusing TEST_ROOT overlapping repository root: $_mk_dir (root: $ROOT)"
+fi
+TEST_ROOT="$_mk_dir"
+builtin unset -v -- _mk_dir _mk_rc _mk_canon
 
 # Assemble synthetic secret & allow-tag dynamically at runtime so this test
 # script contains zero literal secret patterns.
@@ -459,7 +682,7 @@ assert_rc() {
   local expected="$1"
   local label="$2"
   if [[ "$LAST_RC" -ne "$expected" ]]; then
-    printf -- '--- output (%s) ---\n%s\n---\n' "$label" "$LAST_OUT" >&2
+    printf -- '--- output (%s) ---\n%s\n---\n' "$label" "$LAST_OUT" >&2 || true
     fail "$label: expected exit code $expected, got $LAST_RC"
   fi
 }
@@ -468,7 +691,7 @@ assert_match() {
   local pattern="$1"
   local label="$2"
   if ! grep -Eq -- "$pattern" <<< "$LAST_OUT"; then
-    printf -- '--- output (%s) ---\n%s\n---\n' "$label" "$LAST_OUT" >&2
+    printf -- '--- output (%s) ---\n%s\n---\n' "$label" "$LAST_OUT" >&2 || true
     fail "$label: output did not match /$pattern/"
   fi
 }
@@ -951,7 +1174,7 @@ printf 'stub-libcef\n' > "$INST_OMARCHY/build/Release/libcef.so"
 SPECIAL_PREFIX="$INST_DIR/my prefix \"q\" \\ 100% dir"
 INST_RC=0
 INST_OUT="$(PREFIX="$SPECIAL_PREFIX" "$REAL_BASH" -- "$INST_OMARCHY/install.sh" 2>&1)" || INST_RC=$?
-[[ "$INST_RC" -eq 0 ]] || { printf '%s\n' "$INST_OUT" >&2; fail "install.sh failed on special PREFIX (rc=$INST_RC)"; }
+[[ "$INST_RC" -eq 0 ]] || { printf '%s\n' "$INST_OUT" >&2 || true; fail "install.sh failed on special PREFIX (rc=$INST_RC)"; }
 [[ ! -e "$SPECIAL_PREFIX/lib/qi/qi-tests" ]] || fail "install.sh must remove qi-tests from installed lib/qi"
 [[ -f "$SPECIAL_PREFIX/share/applications/qi.desktop" ]] || fail "qi.desktop missing after install.sh"
 leftover_apps="$(find "$SPECIAL_PREFIX/share/applications" -maxdepth 1 -name '.qi.desktop.*' -print)"
@@ -1907,12 +2130,12 @@ local err_f="$FX_DIR/g9.err"
 local hlog="$FX_DIR/g9.hijack"
 local active_repo="${_YAB_CI_ACTIVE_REPO:-$ROOT}"
 
-# 9.0 Structural invariant check on scripts/ci-local.sh
-"$REAL_PYTHON3" -I -B - "$CI_LOCAL" <<'PY' || fail "9.0 structural invariant check failed"
+# 9.0 Structural invariant check on scripts/ci-local.sh and self-hardened test_ci_local.sh
+"$REAL_PYTHON3" -I -B - "$CI_LOCAL" "$SCRIPT_SOURCE" <<'PY' || fail "9.0 structural invariant check failed"
 import re
 import sys
 
-path = sys.argv[1]
+path, test_path = sys.argv[1], sys.argv[2]
 txt = open(path, encoding="utf-8").read()
 
 m_unset = re.search(r"^unset -f -- ([^\n]+)$", txt, re.M)
@@ -1979,6 +2202,13 @@ if compgen_idx < 0 or env_idx < 0:
 if 'builtin wait "$!"' not in txt[compgen_idx : compgen_idx + 250]:
     sys.stderr.write("9.0 missing builtin wait after compgen -A function\n")
     sys.exit(1)
+
+ifs_unexport_idx = txt.find("builtin export -n -- IFS 2>/dev/null || builtin true")
+ifs_reset_idx = txt.find("IFS=$' \\t\\n'")
+if ifs_unexport_idx < 0 or ifs_reset_idx < 0 or not (compgen_idx < ifs_unexport_idx < ifs_reset_idx < env_idx):
+    sys.stderr.write("9.0 require builtin export -n -- IFS strictly before IFS reset\n")
+    sys.exit(1)
+
 post_env_head = txt[env_idx : env_idx + 180]
 if 'builtin wait "$!"' not in post_env_head:
     sys.stderr.write("9.0 missing builtin wait after env -0\n")
@@ -1986,6 +2216,21 @@ if 'builtin wait "$!"' not in post_env_head:
 if "if (( _fleet_ci_fd2_closed == 1 )); then\n  exec 2>&-\nfi" not in post_env_head:
     sys.stderr.write("9.0 missing exec 2>&- procsub teardown guard immediately after env -0\n")
     sys.exit(1)
+
+# Post-startup static builtin unset -v -- CDPATH ... block must include all 7 _fleet_ci_* and _mk_*/_py_rc
+m_static_unset = re.search(r"^builtin unset -v -- CDPATH(?:[^\n]*\\\n)*[^\n]+$", txt, re.M)
+if not m_static_unset:
+    sys.stderr.write("9.0 missing post-startup static builtin unset -v -- CDPATH block\n")
+    sys.exit(1)
+static_unset_tokens = set(m_static_unset.group(0).replace("\\\n", " ").split())
+for sv in (
+    "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+    "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+    "_mk_dir", "_mk_rc", "_mk_canon", "_py_rc",
+):
+    if sv not in static_unset_tokens:
+        sys.stderr.write(f"9.0 post-startup static builtin unset -v missing {sv}\n")
+        sys.exit(1)
 
 # Zero post-startup process substitutions (< <( or > >() anywhere after env -0
 post_startup = txt[env_idx + len('done < <("$_fleet_ci_env_bin" -0)'):]
@@ -2008,12 +2253,62 @@ for ln_no, line in enumerate(txt.splitlines(), start=1):
         sys.stderr.write(f"9.0 unguarded >&2 diagnostic on line {ln_no}: {s!r}\n")
         sys.exit(1)
 
-# Zero raw sys.stderr.write and zero subprocess.run in scripts/ci-local.sh
-if "sys.stderr.write" in txt:
-    sys.stderr.write("9.0 forbidden raw sys.stderr.write found (must use os.write(2, ...))\n")
+# All 4 inline Python blocks: zero sys.stderr references + 3fed0a7 warnings.showwarning direct-FD-2 hook
+py_blocks = re.findall(r"<<'PY'\n(.*?)\nPY(?:\n|\Z)", txt, re.S)
+if len(py_blocks) != 4:
+    sys.stderr.write(f"9.0 expected exactly 4 inline <<'PY' blocks, got {len(py_blocks)}\n")
     sys.exit(1)
+for idx, block in enumerate(py_blocks, start=1):
+    if "sys.stderr" in block:
+        sys.stderr.write(f"9.0 inline Python block #{idx} references sys.stderr\n")
+        sys.exit(1)
+    if block.count("warnings.showwarning = _showwarning") != 1:
+        sys.stderr.write(f"9.0 inline Python block #{idx} missing warnings.showwarning = _showwarning hook\n")
+        sys.exit(1)
+    for needle in ("err_write(warnings.formatwarning(", "_orig_showwarning(", "os.write(2,"):
+        if needle not in block:
+            sys.stderr.write(f"9.0 inline Python block #{idx} missing {needle!r}\n")
+            sys.exit(1)
+
+# Scoped '..' closure in validate_file_py (block 1) and validate_dir_py (block 2)
+if "seen_non_dotdot = False\n    for part in check_dot:" not in py_blocks[0]:
+    sys.stderr.write("9.0 validate_file_py must iterate check_dot (not parts) in '..' check\n")
+    sys.exit(1)
+if "seen_non_dotdot = False\n            for part in check_parts:" not in py_blocks[1]:
+    sys.stderr.write("9.0 validate_dir_py mode=dir must iterate check_parts (not parts) in '..' check\n")
+    sys.exit(1)
+
+# BaseException-safe raw-FD closure in copy_for_scan_batch (block 3)
+for needle in ("def _safe_close(fd):", "prev_fd = cur_fd", "prev_dst_fd = dst_cur_fd"):
+    if needle not in py_blocks[2]:
+        sys.stderr.write(f"9.0 copy_for_scan_batch missing BaseException FD-safety guard {needle!r}\n")
+        sys.exit(1)
+
 if "subprocess.run" in txt:
     sys.stderr.write("9.0 forbidden subprocess.run found (check_no_gitleaks_overrides must use pure Bash git ls-files -z)\n")
+    sys.exit(1)
+
+# Bidirectional _mk_dir repo-overlap check and _py_rc cleanup at both CI_TMPDIR & CI_WORK sites
+bidir_pat = 'if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then'
+if txt.count(bidir_pat) < 2:
+    sys.stderr.write(f"9.0 expected bidirectional _mk_dir repo-overlap check at both CI_TMPDIR & CI_WORK (found {txt.count(bidir_pat)})\n")
+    sys.exit(1)
+if txt.count("builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc") < 2:
+    sys.stderr.write("9.0 expected builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc at both mktemp sites\n")
+    sys.exit(1)
+
+# GIT_BIN /*/* guard in BOTH detect_git_repo() and run_gitleaks_git(), plus fail-closed git_top
+m_dgr = re.search(r"^detect_git_repo\(\) \{.*?^\}", txt, re.M | re.S)
+m_rgg = re.search(r"^run_gitleaks_git\(\) \{.*?^\}", txt, re.M | re.S)
+if not m_dgr or not m_rgg:
+    sys.stderr.write("9.0 missing detect_git_repo() or run_gitleaks_git()\n")
+    sys.exit(1)
+for fn_name, m_fn in (("detect_git_repo", m_dgr), ("run_gitleaks_git", m_rgg)):
+    if '[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]]' not in m_fn.group(0):
+        sys.stderr.write(f"9.0 {fn_name}() missing GIT_BIN /*/* guard\n")
+        sys.exit(1)
+if 'rev-parse --show-toplevel 2>/dev/null || true' in m_dgr.group(0):
+    sys.stderr.write("9.0 detect_git_repo() must not swallow git rev-parse --show-toplevel exit status\n")
     sys.exit(1)
 
 # Pure-Bash resolve_nonshim, $0 INVOKED_SCRIPT/INVOKED_CANON guard, and ${GIT_BIN%/*} PATH prepend
@@ -2026,7 +2321,7 @@ for needle in (
     '"$GIT_BIN" ls-files -z > "$tracked_list"',
 ):
     if needle not in txt:
-        sys.stderr.write(f"9.0 missing required ae172bd1 invariant: {needle!r}\n")
+        sys.stderr.write(f"9.0 missing required 3fed0a7 invariant: {needle!r}\n")
         sys.exit(1)
 
 m_res_exec = re.search(r"^resolve_exec\(\) \{.*?^\}", txt, re.M | re.S)
@@ -2052,6 +2347,44 @@ os_body = txt[os_idx : os_idx + 200]
 if "trap '' INT TERM HUP" not in os_body or "trap - INT TERM HUP" in os_body:
     sys.stderr.write("9.0 on_signal() must use trap '' INT TERM HUP (never trap -)\n")
     sys.exit(1)
+
+# Self-hardening invariant check on omarchy/core/tests/test_ci_local.sh (mirroring fleet-ci 3fed0a7 Section 9e)
+test_txt = open(test_path, encoding="utf-8").read()
+test_head = "\n".join(test_txt.splitlines()[:220])
+for needle in (
+    "POSIXLY_CORRECT=1",
+    "unset -f -- unset builtin command compgen read set true : shopt export exec break",
+    "/proc/self/fdinfo/2",
+    "builtin break",
+    "builtin export -n -- IFS 2>/dev/null || builtin true",
+    'done < <("$_fleet_ci_env_bin" -0)',
+    "if (( _fleet_ci_fd2_closed == 1 )); then\n  exec 2>&-\nfi",
+    "export PYTHONDONTWRITEBYTECODE=1",
+    "_YAB_CI_TEST_ACTIVE",
+    "printf 'FAIL: %s\\n' \"$1\" >&2 || true",
+):
+    if needle not in test_head:
+        sys.stderr.write(f"9.0 test_ci_local.sh missing self-hardening guard: {needle!r}\n")
+        sys.exit(1)
+for diag in (
+    "FAIL [test_ci_local]: required env binary not found for residual BASH_FUNC_* check",
+    "FAIL [test_ci_local]: refusing residual BASH_FUNC_* environment variable:",
+):
+    m_diag = re.search(re.escape(diag) + r"[^\n]*", test_head)
+    if not m_diag or ">&2 || builtin true" not in m_diag.group(0):
+        sys.stderr.write(f"9.0 test_ci_local.sh unguarded startup diagnostic: {diag}\n")
+        sys.exit(1)
+if 'if [[ "$_mk_dir" == "$ROOT" || "$_mk_dir" == "$ROOT/"* || "$ROOT" == "$_mk_dir/"* ]]; then' not in test_txt:
+    sys.stderr.write("9.0 test_ci_local.sh missing bidirectional TEST_ROOT overlap guard\n")
+    sys.exit(1)
+for guarded_sink in (
+    'printf \'FAIL: %s\\n\' "$1" >&2 || true',
+    'printf -- \'--- output (%s) ---\\n%s\\n---\\n\' "$label" "$LAST_OUT" >&2 || true',
+    'printf \'%s\\n\' "$INST_OUT" >&2 || true',
+):
+    if guarded_sink not in test_txt:
+        sys.stderr.write(f"9.0 test_ci_local.sh missing guarded >&2 sink: {guarded_sink}\n")
+        sys.exit(1)
 PY
 
 # Child probe confirming varredir_close & bash_source_fullpath are OFF and zero extra FDs leak
@@ -4093,7 +4426,8 @@ set -euo pipefail
 import os, sys
 banned = {
     "CI_TMPDIR", "CI_WORK", "BASE_TMPDIR", "BASE_TMP", "EMPTY_IGNORE",
-    "CLEANUP_DONE", "FIND_BIN", "_fleet_ci_fd2_closed", "_yab_ci_fd2_closed",
+    "CLEANUP_DONE", "FIND_BIN", "_fleet_ci_fd2_closed", "_fleet_ci_fn",
+    "_fleet_ci_env", "_fleet_ci_env_bin", "_yab_ci_fd2_closed",
     "_yab_ci_fn", "UPSTREAM_BASE", "UI_EXPECTED_FILES", "RAW_CMAKE_JOBS",
     "STRICT", "IN_GIT_REPO", "INVOKED_SCRIPT", "INVOKED_DIR", "XDG_SESSION_TYPE",
 }
@@ -4117,6 +4451,9 @@ local -a g15_poison=(
   "CLEANUP_DONE=1"
   "FIND_BIN=/nonexistent/evil-find"
   "_fleet_ci_fd2_closed=1"
+  "_fleet_ci_fn=poison"
+  "_fleet_ci_env=poison"
+  "_fleet_ci_env_bin=/nonexistent/env"
   "_yab_ci_fd2_closed=1"
   "_yab_ci_fn=poison"
   "UPSTREAM_BASE=evil"
@@ -4411,5 +4748,768 @@ pass "deterministic two-way handshake SIGTERM + SIGINT storm cleanup (unset TMPD
 }
 group_16
 
-(( PASS_COUNT == 16 )) || fail "expected 16 passing regression groups, got $PASS_COUNT"
+# 17. fleet-ci 3fed0a7 parity: builtin export -n -- IFS + POSIXLY_CORRECT smuggling,
+#     CPython 120 warnings.showwarning direct-FD-2 (open/EPIPE/2>&-/Bash 5.3 O_RDONLY FD-2)
+#     across all 4 inline Python blocks, full 4x2 2>&-/EPIPE error-path matrix,
+#     and 3-point BaseException (KeyboardInterrupt) raw-FD closure on copy_for_scan_batch
+group_17() {
+make_fixture_case "sec17-ifs-warn-fd" "upstream" 1
+
+local out_f="$FX_DIR/g17.out"
+local err_f="$FX_DIR/g17.err"
+local active_repo="${_YAB_CI_ACTIVE_REPO:-$ROOT}"
+local test_script="$ROOT/omarchy/core/tests/test_ci_local.sh"
+
+# 17.1 Positive control: without `export -n -- IFS`, resetting IFS leaves IFS exported in child os.environ
+run_adv none 10 "$FX_DIR" "$out_f" "$err_f" \
+  "PATH=/usr/bin:/bin" "IFS=a:e:" \
+  -- "$REAL_BASH" -c "IFS=\$' \\t\\n'; \"${REAL_PYTHON3}\" -I -B -c 'import os, sys; print(\"EXPORTED:\" + repr(os.environ.get(\"IFS\"))); sys.exit(0 if \"IFS\" in os.environ else 1)'"
+(( LAST_RC == 0 )) || fail "17.1 IFS export positive control failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+grep -Fq "EXPORTED:" "$out_f" || fail "17.1 IFS positive control missing EXPORTED marker"
+
+# Hardened ci-local.sh: caller-exported IFS="a:e:" + _fleet_ci_{fn,env,env_bin} are unexported/scrubbed
+# in child processes while shell IFS is default $' \t\n'
+local ifs_probe_ran="$FX_DIR/g17-ifs.ran"
+cat > "$FX_REPO/omarchy/core/tests/test_ci_local.sh" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+[[ "\$IFS" == \$' \t\n' ]] || { echo "G17_BAD_SHELL_IFS" >&2; exit 91; }
+"${REAL_PYTHON3}" -I -B -c '
+import os, sys
+leaked = [k for k in ("IFS", "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin") if k in os.environ]
+if leaked:
+    sys.stderr.write("G17_ENV_LEAK:" + ",".join(leaked) + "\n")
+    sys.exit(92)
+'
+: > "${ifs_probe_ran}"
+echo "YAB_G17_IFS_PROBE_OK"
+EOF
+chmod 0755 -- "$FX_REPO/omarchy/core/tests/test_ci_local.sh"
+git_clean "$FX_REPO" add -- omarchy/core/tests/test_ci_local.sh
+git_clean "$FX_REPO" commit -q -m "Add Group 17 IFS child probe"
+rm -f -- "$ifs_probe_ran"
+
+run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+  "IFS=a:e:" \
+  "_fleet_ci_fn=poison" "_fleet_ci_env=poison" "_fleet_ci_env_bin=/nonexistent/env" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "17.1 export -n -- IFS full run failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+[[ -f "$ifs_probe_ran" ]] || fail "17.1 IFS child probe did not run"
+grep -Fq "YAB_G17_IFS_PROBE_OK" "$out_f" || fail "17.1 missing YAB_G17_IFS_PROBE_OK"
+grep -Fq "ALL STAGES PASSED (9 stages)" "$out_f" || fail "17.1 missing ALL STAGES PASSED"
+assert_yab_scratch_clean "17.1 export -n -- IFS" "$FX_TMP" "$FX_HOME"
+
+# Combined IFS="a:e:" + POSIXLY_CORRECT (1 & "") + BASH_FUNC_my-cmd%% fails closed on BOTH scripts
+local pc_val=""
+for pc_val in "1" ""; do
+  run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+    "IFS=a:e:" "POSIXLY_CORRECT=$pc_val" "BASH_FUNC_my-cmd%%=() { return 0; }" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "17.1 ci-local.sh POSIXLY_CORRECT='$pc_val'+IFS smuggle expected rc=1, got $LAST_RC"
+  grep -Fq "ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: BASH_FUNC_my-cmd%%" "$err_f" \
+    || fail "17.1 ci-local.sh smuggle unexpected stderr: $(cat -- "$err_f")"
+  assert_yab_scratch_clean "17.1 ci-local.sh POSIXLY_CORRECT='$pc_val'+IFS" "$FX_TMP" "$FX_HOME"
+
+  # Clean env without _YAB_CI_TEST_ACTIVE proves test_ci_local.sh's own startup scrub fires first
+  run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "IFS=a:e:" "POSIXLY_CORRECT=$pc_val" "BASH_FUNC_my-cmd%%=() { return 0; }" \
+    -- "$REAL_BASH" -- "$test_script"
+  (( LAST_RC == 1 )) || fail "17.1 test_ci_local.sh POSIXLY_CORRECT='$pc_val'+IFS smuggle expected rc=1, got $LAST_RC"
+  grep -Fq "FAIL [test_ci_local]: refusing residual BASH_FUNC_* environment variable: BASH_FUNC_my-cmd%%" "$err_f" \
+    || fail "17.1 test_ci_local.sh smuggle unexpected stderr: $(cat -- "$err_f")"
+  assert_yab_scratch_clean "17.1 test_ci_local.sh POSIXLY_CORRECT='$pc_val'+IFS" "$FX_TMP" "$FX_HOME"
+done
+
+# 17.2 CPython 120 warnings.warn positive controls (broken-pipe EPIPE + Bash >= 5.3 2>&- O_RDONLY FD-2)
+run_adv_epipe 10 "$FX_DIR" "$out_f" "PATH=/usr/bin:/bin" \
+  -- "$REAL_PYTHON3" -I -B -c "import warnings; warnings.warn('yab-pc-epipe-warn', UserWarning)"
+(( LAST_RC == 120 )) || fail "17.2 expected unhardened warnings.warn under EPIPE to exit 120, got $LAST_RC"
+
+local ordonly_wrapper="$FX_DIR/g17-ordonly-fd2.sh"
+cat > "$ordonly_wrapper" <<EOF
+#!${REAL_BASH}
+while IFS= read -r _x; do :; done < <(echo hi)
+wait "\$!"
+exec "${REAL_PYTHON3}" -I -B "\$@"
+EOF
+chmod 0755 -- "$ordonly_wrapper"
+
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+  run_adv 2 10 "$FX_DIR" "$out_f" "$err_f" "PATH=/usr/bin:/bin" \
+    -- "$REAL_BASH" -- "$ordonly_wrapper" -c "import warnings; warnings.warn('yab-pc-ordonly-warn', UserWarning)"
+  (( LAST_RC == 120 )) \
+    || fail "17.2 expected unhardened warnings.warn under Bash 5.3 2>&- O_RDONLY FD-2 to exit 120, got $LAST_RC"
+fi
+
+# 17.3 4-block extracted warnings.showwarning direct-FD-2 verification
+#      (open, epipe, bare 2>&-, and Bash >= 5.3 O_RDONLY FD-2 + explicit file=StringIO)
+local wb_dir="$FX_DIR/wb-warn"
+local wb_repo="$wb_dir/repo"
+local wb_scan="$wb_dir/scan"
+local wb_list="$wb_dir/tracked.nul"
+local wb_empty="$wb_dir/empty.nul"
+mkdir -p -m 700 -- "$wb_dir" "$wb_scan"
+init_upstream_fixture "$wb_repo" "$FX_CEF"
+printf 'omarchy/CMakeLists.txt\0' > "$wb_list"
+: > "$wb_empty"
+
+"$REAL_PYTHON3" -I -B - "$CI_LOCAL" "$wb_dir" <<'PY' || fail "17.3 failed to extract 4 inline <<'PY' blocks"
+import os, re, sys
+
+ci_path, out_dir = sys.argv[1], sys.argv[2]
+text = open(ci_path, encoding="utf-8").read()
+blocks = re.findall(r"<<'PY'\n(.*?)\nPY(?:\n|\Z)", text, re.S)
+assert len(blocks) == 4, f"expected 4 <<'PY' blocks, got {len(blocks)}"
+hook = "warnings.showwarning = _showwarning"
+probe = (
+    hook + "\n"
+    "import io as _yab_io\n"
+    "warnings.warn('yab-probe-default-warn', UserWarning)\n"
+    "_yab_buf = _yab_io.StringIO()\n"
+    "warnings.showwarning('yab-probe-explicit-warn', UserWarning, 'probe.py', 1, file=_yab_buf)\n"
+    "assert 'yab-probe-explicit-warn' in _yab_buf.getvalue(), 'explicit file delegation failed'\n"
+    "sys.stdout.write('YAB_WARN_PROBE_OK\\n')\n"
+)
+for idx, body in enumerate(blocks, start=1):
+    assert body.count(hook) == 1, f"block #{idx} expected exactly 1 '{hook}'"
+    patched = body.replace(hook, probe, 1)
+    with open(os.path.join(out_dir, f"block_{idx}.py"), "w", encoding="utf-8") as f:
+        f.write(patched)
+PY
+
+local b_idx="" b_mode=""
+for b_idx in 1 2 3 4; do
+  local b_script="$wb_dir/block_${b_idx}.py"
+  local -a b_args=()
+  case "$b_idx" in
+    1) b_args=("$wb_repo/omarchy/CMakeLists.txt" "probe-file") ;;
+    2) b_args=("dir" "$wb_repo" "probe-dir") ;;
+    3) b_args=("$wb_repo" "$wb_scan" "$wb_list" "$wb_empty" "$wb_empty") ;;
+    4) b_args=("$wb_repo/omarchy/ui/tests") ;;
+  esac
+  for b_mode in open epipe fd2 ordonly_fd2; do
+    if [[ "$b_mode" == "ordonly_fd2" ]] && ! (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+      continue
+    fi
+    rm -rf -- "$wb_scan" && mkdir -p -m 700 -- "$wb_scan"
+    if [[ "$b_mode" == "open" ]]; then
+      run_adv none 15 "$wb_repo" "$out_f" "$err_f" "PATH=/usr/bin:/bin" \
+        -- "$REAL_PYTHON3" -I -B "$b_script" "${b_args[@]}"
+      (( LAST_RC == 0 )) || fail "17.3 Block #$b_idx (open) failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+      grep -Fq "YAB_WARN_PROBE_OK" "$out_f" || fail "17.3 Block #$b_idx (open) vacuous: missing YAB_WARN_PROBE_OK"
+      grep -Fq "yab-probe-default-warn" "$err_f" || fail "17.3 Block #$b_idx (open) missing default warning on stderr: $(cat -- "$err_f")"
+      if grep -Fq "yab-probe-explicit-warn" "$err_f"; then
+        fail "17.3 Block #$b_idx (open) leaked explicit-file warning onto FD 2: $(cat -- "$err_f")"
+      fi
+    elif [[ "$b_mode" == "epipe" ]]; then
+      run_adv_epipe 15 "$wb_repo" "$out_f" "PATH=/usr/bin:/bin" \
+        -- "$REAL_PYTHON3" -I -B "$b_script" "${b_args[@]}"
+      (( LAST_RC == 0 )) || fail "17.3 Block #$b_idx (epipe) expected rc=0 (not 120), got $LAST_RC"
+      grep -Fq "YAB_WARN_PROBE_OK" "$out_f" || fail "17.3 Block #$b_idx (epipe) vacuous: missing YAB_WARN_PROBE_OK"
+    elif [[ "$b_mode" == "fd2" ]]; then
+      run_adv 2 15 "$wb_repo" "$out_f" "$err_f" "PATH=/usr/bin:/bin" \
+        -- "$REAL_PYTHON3" -I -B "$b_script" "${b_args[@]}"
+      (( LAST_RC == 0 )) || fail "17.3 Block #$b_idx (fd2) expected rc=0 (not 120), got $LAST_RC"
+      grep -Fq "YAB_WARN_PROBE_OK" "$out_f" || fail "17.3 Block #$b_idx (fd2) vacuous: missing YAB_WARN_PROBE_OK"
+    else
+      run_adv 2 15 "$wb_repo" "$out_f" "$err_f" "PATH=/usr/bin:/bin" \
+        -- "$REAL_BASH" -- "$ordonly_wrapper" "$b_script" "${b_args[@]}"
+      (( LAST_RC == 0 )) || fail "17.3 Block #$b_idx (ordonly_fd2) expected rc=0 (not 120), got $LAST_RC"
+      grep -Fq "YAB_WARN_PROBE_OK" "$out_f" || fail "17.3 Block #$b_idx (ordonly_fd2) vacuous: missing YAB_WARN_PROBE_OK"
+    fi
+  done
+done
+
+# 17.4 Complete 4x2 error-path matrix: validate_file_py & test_webui under 2>&- (complementing Group 13.3a/13.3b)
+# (a) validate_file_py under 2>&- with open-FD-2 non-vacuity control
+mv -- "$FX_REPO/omarchy/CMakeLists.txt" "$FX_DIR/g17-CMakeLists.bak"
+ln -s "$FX_DIR/g17-CMakeLists.bak" "$FX_REPO/omarchy/CMakeLists.txt"
+run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "17.4 validate_file_py open-FD-2 control expected rc=1, got $LAST_RC"
+grep -Fq "refusing symlinked omarchy/CMakeLists.txt" "$err_f" \
+  || fail "17.4 validate_file_py open-FD-2 control unexpected stderr: $(cat -- "$err_f")"
+
+run_adv 2 15 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+rm -f -- "$FX_REPO/omarchy/CMakeLists.txt"
+mv -- "$FX_DIR/g17-CMakeLists.bak" "$FX_REPO/omarchy/CMakeLists.txt"
+(( LAST_RC == 1 )) || fail "17.4 validate_file_py under 2>&- expected rc=1 (not 120), got $LAST_RC"
+if grep -Fq "=== [ci-local] gitleaks override preflight ===" "$out_f"; then
+  fail "17.4 validate_file_py under 2>&- unexpectedly proceeded to Stage 0"
+fi
+assert_yab_scratch_clean "17.4 validate_file_py 2>&-" "$FX_TMP" "$FX_HOME"
+
+# (b) test_webui under 2>&- (assert reached WebUI offline tests stage and halted before cmake)
+rm -rf -- "$FX_REPO/omarchy/build"
+printf 'export {};\n' > "$FX_DIR/g17-ext.test.ts"
+ln -s "$FX_DIR/g17-ext.test.ts" "$FX_REPO/omarchy/ui/tests/g17-evil.test.ts"
+run_adv 2 20 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+rm -f -- "$FX_REPO/omarchy/ui/tests/g17-evil.test.ts" "$FX_DIR/g17-ext.test.ts"
+(( LAST_RC == 1 )) || fail "17.4 test_webui under 2>&- expected rc=1 (not 120), got $LAST_RC"
+grep -Fq "=== [ci-local] WebUI offline tests" "$out_f" \
+  || fail "17.4 test_webui under 2>&- did not reach WebUI offline tests stage: $(cat -- "$out_f")"
+[[ ! -e "$FX_REPO/omarchy/build/CMakeCache.txt" ]] \
+  || fail "17.4 test_webui under 2>&- unexpectedly reached cmake"
+assert_yab_scratch_clean "17.4 test_webui 2>&-" "$FX_TMP" "$FX_HOME"
+
+# 17.5 3-point BaseException (KeyboardInterrupt) raw-FD closure unit check on extracted copy_for_scan_batch
+local fd_dir="$FX_DIR/g17-baseexc"
+local fd_repo="$fd_dir/repo"
+local fd_scan="$fd_dir/scan"
+local fd_list="$fd_dir/tracked.nul"
+local fd_empty="$fd_dir/empty.nul"
+mkdir -p -m 700 -- "$fd_repo/omarchy/core" "$fd_scan"
+printf 'nested-file-content\n' > "$fd_repo/omarchy/core/ok.cc"
+printf 'omarchy/core/ok.cc\0' > "$fd_list"
+: > "$fd_empty"
+
+"$REAL_PYTHON3" -I -B - "$CI_LOCAL" "$fd_repo" "$fd_scan" "$fd_list" "$fd_empty" <<'PY' \
+  || fail "17.5 BaseException (KeyboardInterrupt) raw-FD closure test failed"
+import fcntl
+import os
+import re
+import shutil
+import sys
+
+ci_path, repo_dir, scan_dir, tracked_list, empty_list = sys.argv[1:6]
+text = open(ci_path, encoding="utf-8").read()
+blocks = re.findall(r"<<'PY'\n(.*?)\nPY(?:\n|\Z)", text, re.S)
+assert len(blocks) == 4, f"expected 4 <<'PY' blocks, got {len(blocks)}"
+batch_code = blocks[2]
+assert "stage_one" in batch_code and "def _safe_close(fd):" in batch_code
+
+def open_fds():
+    out = set()
+    for fd in range(3, 1024):
+        try:
+            fcntl.fcntl(fd, fcntl.F_GETFD)
+            out.add(fd)
+        except OSError:
+            pass
+    return out
+
+for mode in ("fdopen_1", "fdopen_2", "copyfileobj"):
+    shutil.rmtree(scan_dir, ignore_errors=True)
+    os.makedirs(scan_dir, mode=0o700, exist_ok=True)
+    before = open_fds()
+    orig_fdopen = os.fdopen
+    orig_copy = shutil.copyfileobj
+    orig_argv = list(sys.argv)
+    fdopen_calls = [0]
+    caught = False
+    try:
+        if mode in ("fdopen_1", "fdopen_2"):
+            target_n = 1 if mode == "fdopen_1" else 2
+            def _boom_fdopen(*a, **kw):
+                fdopen_calls[0] += 1
+                if fdopen_calls[0] == target_n:
+                    raise KeyboardInterrupt(f"injected-{mode}")
+                return orig_fdopen(*a, **kw)
+            os.fdopen = _boom_fdopen
+        else:
+            def _boom_copy(*a, **kw):
+                raise KeyboardInterrupt("injected-copyfileobj")
+            shutil.copyfileobj = _boom_copy
+        sys.argv = ["copy_for_scan_batch", repo_dir, scan_dir, tracked_list, empty_list, empty_list]
+        ns = {"__name__": "__main__"}
+        try:
+            exec(compile(batch_code, "<copy_for_scan_batch>", "exec"), ns, ns)
+        except KeyboardInterrupt:
+            caught = True
+    finally:
+        os.fdopen = orig_fdopen
+        shutil.copyfileobj = orig_copy
+        sys.argv = orig_argv
+    after = open_fds()
+    assert caught, f"17.5 mode={mode} vacuous: KeyboardInterrupt was not triggered"
+    leaked = sorted(after - before)
+    assert not leaked, f"17.5 mode={mode} leaked raw FDs on KeyboardInterrupt: {leaked}"
+PY
+
+assert_yab_scratch_clean "Group 17" "$FX_TMP" "$FX_HOME"
+pass "3fed0a7 export -n -- IFS + POSIXLY_CORRECT, CPython 120 warnings.showwarning (4 blocks x 4 FD-2 modes), 4x2 error matrix, and 3-point BaseException FD closure"
+}
+group_17
+
+# 18. fleet-ci 3fed0a7 parity: 2-site (3-invocation) hostile mktemp _mk_dir/_mk_rc/_mk_canon
+#     + bidirectional repo-overlap containment (protecting repo, omarchy/build & qi-cef),
+#     and full '..' symlink-traversal negative & positive matrix across all validators
+group_18() {
+make_fixture_case "sec18-mktemp-dotdot" "upstream" 1
+
+local out_f="$FX_DIR/g18.out"
+local err_f="$FX_DIR/g18.err"
+local active_repo="${_YAB_CI_ACTIVE_REPO:-$ROOT}"
+local test_script="$ROOT/omarchy/core/tests/test_ci_local.sh"
+
+# 18.1 Counter-targeted hostile mktemp across Site 1 (CI_TMPDIR, unset call #1),
+#      Site 2a (CI_WORK, adopted call #1), and Site 2b (CI_WORK, unset call #2),
+#      plus bidirectional repo-overlap on Site 1 and Site 2a.
+local mk_home="$FX_DIR/mk18-home"
+local mk_cache="$mk_home/.cache"
+local mk_adopted="$mk_home/adopted-tmp"
+local mk_sent_outside="$FX_DIR/mk18-outside"
+local mk_bin="$FX_DIR/mk18-bin"
+local mk_counter="$FX_DIR/mk18.counter"
+local mk_dyn_record="$FX_DIR/mk18.dyn-path"
+mkdir -p -m 700 -- "$mk_cache/qi-cef" "$mk_adopted" "$mk_sent_outside"
+printf 'keep-qi-cef-18\n' > "$mk_cache/qi-cef/sentinel"
+printf 'KEEP_OUTSIDE_18\n' > "$mk_sent_outside/keep.txt"
+
+cp -a -- "$FX_BIN" "$mk_bin"
+rm -f -- "$mk_bin/mktemp"
+cat > "$mk_bin/mktemp" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+n=0
+if [[ -f "${mk_counter}" ]]; then
+  n="\$(cat -- "${mk_counter}")"
+fi
+n=\$((n + 1))
+printf '%d\n' "\$n" > "${mk_counter}"
+if [[ "\$n" == "\${SEC18_MK_TARGET_CALL:-0}" ]]; then
+  mode="\${SEC18_MK_MODE:-normal}"
+  case "\$mode" in
+    normal)
+      printf '%s\n' "\${SEC18_MK_OUT}"
+      exit 0
+      ;;
+    fail_after_create)
+      mkdir -p -m 700 -- "\${SEC18_MK_OUT}"
+      printf 'KEEP_FAIL_AFTER_CREATE\n' > "\${SEC18_MK_OUT}/keep.txt"
+      printf '%s\n' "\${SEC18_MK_OUT}"
+      exit 1
+      ;;
+    dyn_*)
+      tpl="\${3:-}"
+      parent="\${tpl%/*}"
+      prefix="yab-work."
+      case "\$mode" in
+        dyn_outside)
+          printf '%s\n' "${mk_sent_outside}"
+          exit 0
+          ;;
+        dyn_traversal)
+          mkdir -p -m 700 -- "\$parent/\${prefix}x" "\$parent/keep-local"
+          printf 'KEEP_LOCAL\n' > "\$parent/keep-local/keep.txt"
+          printf '%s\n' "\$parent/\${prefix}x/../keep-local"
+          exit 0
+          ;;
+        dyn_sym)
+          ln -sfn "${mk_sent_outside}" "\$parent/\${prefix}sym"
+          printf '%s\n' "\$parent/\${prefix}sym/"
+          exit 0
+          ;;
+        dyn_nl)
+          target="\$parent/\${prefix}nl"\$'\n'"b"
+          mkdir -p -m 700 -- "\$target"
+          printf '%s\n' "\$target"
+          exit 0
+          ;;
+        dyn_empty)
+          mkdir -p -m 700 -- "\$parent/\${prefix}"
+          printf '%s\n' "\$parent/\${prefix}"
+          exit 0
+          ;;
+        dyn_ro0500)
+          mkdir -p -m 700 -- "\$parent/\${prefix}ro0500"
+          printf 'KEEP_RO0500\n' > "\$parent/\${prefix}ro0500/keep.txt"
+          chmod 0500 -- "\$parent/\${prefix}ro0500"
+          printf '%s\n' "\$parent/\${prefix}ro0500"
+          exit 0
+          ;;
+        dyn_fail_after_create)
+          mkdir -p -m 700 -- "\$parent/\${prefix}failrc"
+          printf 'KEEP_DYN_FAIL\n' > "\$parent/\${prefix}failrc/keep.txt"
+          printf '%s\n' "\$parent/\${prefix}failrc" > "${mk_dyn_record}"
+          printf '%s\n' "\$parent/\${prefix}failrc"
+          exit 1
+          ;;
+      esac
+      ;;
+  esac
+fi
+exec "${REAL_MKTEMP}" "\$@"
+EOF
+chmod 0755 -- "$mk_bin/mktemp"
+
+run_mk_site_18() {
+  local site_lbl="$1" parent="$2" prefix="$3" tmp_env="$4" fail_msg="$5" ov_msg="$6"
+  local p_x="$parent/${prefix}x"
+  local p_local="$parent/keep-local"
+  local p_sym="$parent/${prefix}sym"
+  local p_nl="$parent/${prefix}nl"$'\n'"b"
+  local p_empty="$parent/${prefix}"
+  local p_ro="$parent/${prefix}ro0500"
+  local p_fail="$parent/${prefix}failrc"
+  local p_wrap="$parent/${prefix}wrap"
+  local p_wrap_repo="$p_wrap/repo"
+
+  mkdir -p -m 700 -- "$p_x" "$p_local" "$p_nl" "$p_empty" "$p_ro" "$p_wrap"
+  printf 'KEEP_LOCAL\n' > "$p_local/keep.txt"
+  printf 'KEEP_NL\n' > "$p_nl/keep.txt"
+  printf 'KEEP_EMPTY\n' > "$p_empty/keep.txt"
+  printf 'KEEP_RO0500\n' > "$p_ro/keep.txt"
+  chmod 0500 -- "$p_ro"
+  ln -sfn "$mk_sent_outside" "$p_sym"
+
+  local -a base_env=("HOME=$mk_home" "PATH=$mk_bin" "LANG=C.UTF-8" "_YAB_CI_ACTIVE_REPO=$active_repo")
+  if [[ -n "$tmp_env" ]]; then
+    base_env+=("TMPDIR=$tmp_env")
+  fi
+
+  local c_spec="" c_name="" c_rest="" c_mode="" c_out="" c_expect=""
+  for c_spec in \
+    "outside|normal|${mk_sent_outside}|${fail_msg}" \
+    "traversal|normal|${p_x}/../keep-local|${fail_msg}" \
+    "trailing_slash_sym|normal|${p_sym}/|${fail_msg}" \
+    "embedded_nl|normal|${p_nl}|${fail_msg}" \
+    "empty_suffix|normal|${p_empty}|${fail_msg}" \
+    "ro0500|normal|${p_ro}|is not readable/writable/searchable" \
+    "fail_after_create|fail_after_create|${p_fail}|${fail_msg}"; do
+    c_name="${c_spec%%|*}"; c_rest="${c_spec#*|}"
+    c_mode="${c_rest%%|*}"; c_rest="${c_rest#*|}"
+    c_out="${c_rest%%|*}"
+    c_expect="${c_rest#*|}"
+    rm -f -- "$mk_counter"
+    rm -rf -- "$p_fail"
+    run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+      "${base_env[@]}" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" \
+      "SEC18_MK_TARGET_CALL=1" \
+      "SEC18_MK_MODE=$c_mode" \
+      "SEC18_MK_OUT=$c_out" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+    (( LAST_RC == 1 )) || fail "18.1 $site_lbl ($c_name) expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+    [[ "$(cat -- "$mk_counter" 2>/dev/null || true)" == "1" ]] \
+      || fail "18.1 $site_lbl ($c_name) vacuous: mktemp count=$(cat -- "$mk_counter" 2>/dev/null || echo 0)"
+    grep -Fq "$c_expect" "$err_f" \
+      || fail "18.1 $site_lbl ($c_name) expected '$c_expect', got: $(cat -- "$err_f")"
+    if [[ "$c_name" == "fail_after_create" ]]; then
+      [[ -f "$p_fail/keep.txt" ]] || fail "18.1 $site_lbl (fail_after_create) improperly deleted $p_fail!"
+      rm -rf -- "$p_fail"
+    fi
+    [[ -f "$mk_cache/qi-cef/sentinel" ]] || fail "18.1 $site_lbl ($c_name) deleted qi-cef/sentinel!"
+  done
+
+  # Bidirectional repo-overlap: hostile mktemp returns $p_wrap enclosing $p_wrap_repo (with omarchy/build sentinel!)
+  init_upstream_fixture "$p_wrap_repo" "$FX_CEF"
+  mkdir -p -m 700 -- "$p_wrap_repo/omarchy/build"
+  printf 'KEEP_WRAP_REPO_18\n' > "$p_wrap_repo/keep-repo.txt"
+  printf 'KEEP_WRAP_BUILD_18\n' > "$p_wrap_repo/omarchy/build/keep-build.txt"
+  rm -f -- "$mk_counter"
+  run_adv none 15 "$p_wrap_repo" "$out_f" "$err_f" \
+    "${base_env[@]}" \
+    "FLEET_CI_REPO_DIR=$p_wrap_repo" \
+    "SEC18_MK_TARGET_CALL=1" \
+    "SEC18_MK_MODE=normal" \
+    "SEC18_MK_OUT=$p_wrap" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "18.1 $site_lbl (bidirectional_overlap) expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+  [[ "$(cat -- "$mk_counter" 2>/dev/null || true)" == "1" ]] \
+    || fail "18.1 $site_lbl (bidirectional_overlap) vacuous: mktemp count=$(cat -- "$mk_counter" 2>/dev/null || echo 0)"
+  grep -Fq "$ov_msg" "$err_f" \
+    || fail "18.1 $site_lbl (bidirectional_overlap) expected '$ov_msg', got: $(cat -- "$err_f")"
+  [[ -f "$p_wrap_repo/keep-repo.txt" ]] \
+    || fail "18.1 $site_lbl (bidirectional_overlap) DELETED nested repo sentinel!"
+  [[ -f "$p_wrap_repo/omarchy/build/keep-build.txt" ]] \
+    || fail "18.1 $site_lbl (bidirectional_overlap) DELETED nested omarchy/build sentinel!"
+  [[ -f "$mk_cache/qi-cef/sentinel" ]] \
+    || fail "18.1 $site_lbl (bidirectional_overlap) DELETED qi-cef/sentinel!"
+
+  # Verify all sentinels survived untouched, then remove harness fixtures
+  chmod 0700 -- "$p_ro"
+  [[ -f "$mk_sent_outside/keep.txt" ]] || fail "18.1 $site_lbl deleted outside sentinel!"
+  [[ -f "$p_local/keep.txt" ]] || fail "18.1 $site_lbl deleted keep-local sentinel!"
+  [[ -f "$p_nl/keep.txt" ]] || fail "18.1 $site_lbl deleted embedded-nl sentinel!"
+  [[ -f "$p_empty/keep.txt" ]] || fail "18.1 $site_lbl deleted empty-suffix sentinel!"
+  [[ -f "$p_ro/keep.txt" ]] || fail "18.1 $site_lbl deleted ro0500 sentinel!"
+  rm -rf -- "$p_x" "$p_local" "$p_sym" "$p_nl" "$p_empty" "$p_ro" "$p_fail" "$p_wrap"
+  assert_yab_scratch_clean "18.1 $site_lbl" "$tmp_env" "$mk_home"
+}
+
+# Site 1: CI_TMPDIR (TMPDIR unset -> call #1)
+run_mk_site_18 "Site1:CI_TMPDIR" "$mk_cache" "yab-ci." "" \
+  "Failed to create private temporary directory" \
+  "Refusing TMPDIR overlapping repository directory:"
+
+# Site 2a: CI_WORK (adopted in-HOME TMPDIR -> call #1)
+run_mk_site_18 "Site2a:CI_WORK(adopted)" "$mk_adopted" "yab-work." "$mk_adopted" \
+  "Failed to create private CI work directory" \
+  "Refusing CI work directory overlapping repository directory:"
+
+# Site 2b: CI_WORK (TMPDIR unset -> call #2; dynamically targets real CI_TMPDIR created on call #1
+#          and verifies cleanup() still deletes the real CI_TMPDIR including 0500 contents!)
+local d_spec="" d_mode="" d_expect=""
+for d_spec in \
+  "dyn_outside|Failed to create private CI work directory" \
+  "dyn_traversal|Failed to create private CI work directory" \
+  "dyn_sym|Failed to create private CI work directory" \
+  "dyn_nl|Failed to create private CI work directory" \
+  "dyn_empty|Failed to create private CI work directory" \
+  "dyn_ro0500|is not readable/writable/searchable" \
+  "dyn_fail_after_create|Failed to create private CI work directory"; do
+  d_mode="${d_spec%%|*}"
+  d_expect="${d_spec#*|}"
+  rm -f -- "$mk_counter" "$mk_dyn_record"
+  run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$mk_home" "PATH=$mk_bin" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+    "SEC18_MK_TARGET_CALL=2" \
+    "SEC18_MK_MODE=$d_mode" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "18.1 Site2b:CI_WORK(unset,$d_mode) expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+  [[ "$(cat -- "$mk_counter" 2>/dev/null || true)" == "2" ]] \
+    || fail "18.1 Site2b:CI_WORK(unset,$d_mode) vacuous: mktemp count=$(cat -- "$mk_counter" 2>/dev/null || echo 0)"
+  grep -Fq "$d_expect" "$err_f" \
+    || fail "18.1 Site2b:CI_WORK(unset,$d_mode) expected '$d_expect', got: $(cat -- "$err_f")"
+  [[ -f "$mk_sent_outside/keep.txt" ]] || fail "18.1 Site2b ($d_mode) deleted outside sentinel!"
+  [[ -f "$mk_cache/qi-cef/sentinel" ]] || fail "18.1 Site2b ($d_mode) deleted qi-cef/sentinel!"
+  # Real CI_TMPDIR from call #1 MUST have been cleaned up completely by cleanup() (0 leaks)
+  assert_yab_scratch_clean "18.1 Site2b ($d_mode)" "" "$mk_home"
+done
+
+# 18.2 Full '..' symlink-traversal closure matrix (negative AND positive) across
+#      FLEET_CI_REPO_DIR, git_top, CMakeCache.txt CMAKE_HOME_DIRECTORY, ci-local.sh $0, and test_ci_local.sh $0
+local dd_root="$FX_DIR/dotdot"
+local dd_real_sub="$dd_root/real_sub"
+local dd_other_sub="$dd_root/other_sub"
+local dd_sym_sub="$dd_root/sym_sub"
+local dd_repo="$dd_root/repo"
+local dd_test_repo="$dd_root/test-repo"
+mkdir -p -m 700 -- "$dd_real_sub" "$dd_other_sub" "$dd_test_repo/omarchy/core/tests"
+ln -s "$dd_real_sub" "$dd_sym_sub"
+
+init_upstream_fixture "$dd_repo" "$FX_CEF"
+cp -- "$CI_LOCAL" "$dd_repo/scripts/ci-local.sh"
+chmod 0755 -- "$dd_repo/scripts/ci-local.sh"
+cat > "$dd_repo/omarchy/core/tests/test_ci_local.sh" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+echo "YAB_G18_STUB_TEST_OK"
+exit 0
+EOF
+chmod 0755 -- "$dd_repo/omarchy/core/tests/test_ci_local.sh"
+git_clean "$dd_repo" add -- scripts/ci-local.sh omarchy/core/tests/test_ci_local.sh
+git_clean "$dd_repo" commit -q -m "Stage real ci-local.sh and stub test_ci_local.sh for Group 18"
+
+cp -- "$test_script" "$dd_test_repo/omarchy/core/tests/test_ci_local.sh"
+chmod 0755 -- "$dd_test_repo/omarchy/core/tests/test_ci_local.sh"
+
+# (a) FLEET_CI_REPO_DIR negatives & positives
+local bad_repo=""
+for bad_repo in "$dd_root/sym_sub/../repo" "sym_sub/../repo" "./sym_sub/../repo"; do
+  run_adv none 15 "$dd_root" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$bad_repo" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "18.2 FLEET_CI_REPO_DIR='$bad_repo' expected rc=1, got $LAST_RC"
+  grep -Fq "refusing '..' component in FLEET_CI_REPO_DIR" "$err_f" \
+    || fail "18.2 FLEET_CI_REPO_DIR='$bad_repo' unexpected stderr: $(cat -- "$err_f")"
+done
+
+run_adv none 15 "$dd_other_sub" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+  "FLEET_CI_REPO_DIR=../sym_sub/../repo" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "18.2 FLEET_CI_REPO_DIR='../sym_sub/../repo' expected rc=1, got $LAST_RC"
+grep -Fq "refusing '..' component in FLEET_CI_REPO_DIR" "$err_f" \
+  || fail "18.2 FLEET_CI_REPO_DIR='../sym_sub/../repo' unexpected stderr: $(cat -- "$err_f")"
+
+local good_dd=""
+for good_dd in "../repo" "./../repo"; do
+  run_adv none 30 "$dd_other_sub" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$good_dd" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 0 )) || fail "18.2 clean FLEET_CI_REPO_DIR='$good_dd' failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+  grep -Fq "YAB_G18_STUB_TEST_OK" "$out_f" || fail "18.2 clean FLEET_CI_REPO_DIR='$good_dd' missing stub marker"
+  grep -Fq "ALL STAGES PASSED (9 stages)" "$out_f" || fail "18.2 clean FLEET_CI_REPO_DIR='$good_dd' missing ALL STAGES PASSED"
+  assert_yab_scratch_clean "18.2 FLEET_CI_REPO_DIR=$good_dd" "$FX_TMP" "$FX_HOME"
+done
+
+# (b) git_top negatives (incl. non-zero git exit with stdout) & positives
+local g18_git_bin="$FX_DIR/g18-git-bin"
+cp -a -- "$FX_BIN" "$g18_git_bin"
+rm -f -- "$g18_git_bin/git"
+cat > "$g18_git_bin/git" <<EOF
+#!${REAL_BASH}
+if [[ "\${1:-}" == "rev-parse" && "\${2:-}" == "--show-toplevel" ]]; then
+  printf '%s\n' "\${G18_STUB_GTOP}"
+  exit "\${G18_STUB_GRC:-0}"
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod 0755 -- "$g18_git_bin/git"
+
+local bad_top=""
+for bad_top in "$dd_root/sym_sub/../repo" "omarchy/.." "./omarchy/.." "../sym_sub/../repo"; do
+  run_adv none 15 "$dd_repo" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$g18_git_bin" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$dd_repo" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+    "G18_STUB_GTOP=$bad_top" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "18.2 git_top='$bad_top' expected rc=1, got $LAST_RC"
+  grep -Fq "refusing '..' component in git toplevel" "$err_f" \
+    || fail "18.2 git_top='$bad_top' unexpected stderr: $(cat -- "$err_f")"
+done
+
+# Failing git rev-parse --show-toplevel that still prints valid stdout MUST fail closed
+run_adv none 15 "$dd_repo" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$g18_git_bin" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+  "FLEET_CI_REPO_DIR=$dd_repo" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+  "G18_STUB_GTOP=$dd_repo" "G18_STUB_GRC=128" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "18.2 git_top non-zero rc expected rc=1, got $LAST_RC"
+grep -Fq "is not a valid git repository" "$err_f" \
+  || fail "18.2 git_top non-zero rc unexpected stderr: $(cat -- "$err_f")"
+
+for good_dd in "../repo" "./../repo"; do
+  run_adv none 30 "$dd_repo" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$g18_git_bin" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$dd_repo" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+    "G18_STUB_GTOP=$good_dd" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 0 )) || fail "18.2 clean git_top='$good_dd' failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+  grep -Fq "ALL STAGES PASSED (9 stages)" "$out_f" || fail "18.2 clean git_top='$good_dd' missing ALL STAGES PASSED"
+  assert_yab_scratch_clean "18.2 git_top=$good_dd" "$FX_TMP" "$FX_HOME"
+done
+
+# (c) CMakeCache.txt CMAKE_HOME_DIRECTORY negatives (all existing dirs from PWD=$dd_repo!) & positives
+mkdir -p -m 700 -- "$dd_repo/omarchy/build"
+printf 'all:\n\t@true\n' > "$dd_repo/omarchy/build/Makefile"
+ln -s "$dd_repo/omarchy/core" "$dd_repo/omarchy/sym_inner"
+local bad_cmake=""
+for bad_cmake in \
+  "$dd_root/sym_sub/../repo/omarchy" \
+  "../sym_sub/../repo/omarchy" \
+  "omarchy/sym_inner/.." \
+  "./omarchy/sym_inner/.."; do
+  cat > "$dd_repo/omarchy/build/CMakeCache.txt" <<EOF
+CMAKE_HOME_DIRECTORY:INTERNAL=${bad_cmake}
+CMAKE_BUILD_TYPE:STRING=Release
+CMAKE_GENERATOR:INTERNAL=Unix Makefiles
+EOF
+  run_adv none 20 "$dd_repo" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$dd_repo" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "18.2 CMAKE_HOME_DIRECTORY='$bad_cmake' expected rc=1, got $LAST_RC"
+  grep -Fq "refusing '..' component in CMake cached source directory" "$err_f" \
+    || fail "18.2 CMAKE_HOME_DIRECTORY='$bad_cmake' unexpected stderr: $(cat -- "$err_f")"
+done
+rm -f -- "$dd_repo/omarchy/sym_inner"
+
+for good_dd in "../repo/omarchy" "./../repo/omarchy"; do
+  cat > "$dd_repo/omarchy/build/CMakeCache.txt" <<EOF
+CMAKE_HOME_DIRECTORY:INTERNAL=${good_dd}
+CMAKE_BUILD_TYPE:STRING=Release
+CMAKE_GENERATOR:INTERNAL=Unix Makefiles
+EOF
+  run_adv none 30 "$dd_repo" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$dd_repo" "_YAB_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 0 )) || fail "18.2 clean CMAKE_HOME_DIRECTORY='$good_dd' failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+  grep -Fq "Reusing warm CMake build" "$out_f" || fail "18.2 clean CMAKE_HOME_DIRECTORY='$good_dd' did not reuse warm cache"
+  grep -Fq "ALL STAGES PASSED (9 stages)" "$out_f" || fail "18.2 clean CMAKE_HOME_DIRECTORY='$good_dd' missing ALL STAGES PASSED"
+  assert_yab_scratch_clean "18.2 CMAKE_HOME_DIRECTORY=$good_dd" "$FX_TMP" "$FX_HOME"
+done
+rm -rf -- "$dd_repo/omarchy/build"
+
+# (d) ci-local.sh $0 negatives & positives (omitting FLEET_CI_REPO_DIR so SCRIPT_REPO_DIR is exercised!)
+local bad_inv=""
+for bad_inv in \
+  "$dd_root/sym_sub/../repo/scripts/ci-local.sh" \
+  "sym_sub/../repo/scripts/ci-local.sh" \
+  "./sym_sub/../repo/scripts/ci-local.sh"; do
+  run_adv none 15 "$dd_root" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+    "_YAB_CI_ACTIVE_REPO=$active_repo" "BASHOPTS=bash_source_fullpath" \
+    -- "$REAL_BASH" -- "$bad_inv"
+  (( LAST_RC == 1 )) || fail "18.2 ci-local.sh \$0='$bad_inv' expected rc=1, got $LAST_RC"
+  grep -Eq "refusing '\.\.' component in (script|invoked script) (path|directory)" "$err_f" \
+    || fail "18.2 ci-local.sh \$0='$bad_inv' unexpected stderr: $(cat -- "$err_f")"
+done
+
+run_adv none 15 "$dd_other_sub" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+  "_YAB_CI_ACTIVE_REPO=$active_repo" "BASHOPTS=bash_source_fullpath" \
+  -- "$REAL_BASH" -- "../sym_sub/../repo/scripts/ci-local.sh"
+(( LAST_RC == 1 )) || fail "18.2 ci-local.sh \$0='../sym_sub/../...' expected rc=1, got $LAST_RC"
+grep -Eq "refusing '\.\.' component in (script|invoked script) (path|directory)" "$err_f" \
+  || fail "18.2 ci-local.sh \$0='../sym_sub/../...' unexpected stderr: $(cat -- "$err_f")"
+
+local bsf_mode=""
+for good_dd in "../repo/scripts/ci-local.sh" "./../repo/scripts/ci-local.sh"; do
+  for bsf_mode in "" "bash_source_fullpath"; do
+    local -a bsf_env=()
+    if [[ -n "$bsf_mode" ]]; then
+      bsf_env+=("BASHOPTS=$bsf_mode")
+    fi
+    run_adv none 30 "$dd_other_sub" "$out_f" "$err_f" \
+      "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" "LANG=C.UTF-8" \
+      "_YAB_CI_ACTIVE_REPO=$active_repo" "${bsf_env[@]+"${bsf_env[@]}"}" \
+      -- "$REAL_BASH" -- "$good_dd"
+    (( LAST_RC == 0 )) || fail "18.2 clean ci-local.sh \$0='$good_dd' (bsf='$bsf_mode') failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+    grep -Fq "YAB_G18_STUB_TEST_OK" "$out_f" || fail "18.2 clean ci-local.sh \$0='$good_dd' missing stub marker"
+    grep -Fq "ALL STAGES PASSED (9 stages)" "$out_f" || fail "18.2 clean ci-local.sh \$0='$good_dd' missing ALL STAGES PASSED"
+    assert_yab_scratch_clean "18.2 ci-local \$0=$good_dd" "$FX_TMP" "$FX_HOME"
+  done
+done
+
+# (e) test_ci_local.sh $0 negatives & positives under BASHOPTS=bash_source_fullpath (double-fused!)
+local missing_home="$FX_DIR/nonexistent-home"
+for bad_inv in \
+  "$dd_root/sym_sub/../test-repo/omarchy/core/tests/test_ci_local.sh" \
+  "sym_sub/../test-repo/omarchy/core/tests/test_ci_local.sh" \
+  "./sym_sub/../test-repo/omarchy/core/tests/test_ci_local.sh"; do
+  run_adv none 15 "$dd_root" "$out_f" "$err_f" \
+    "HOME=$missing_home" "PATH=$FX_BIN" "LANG=C.UTF-8" \
+    "_YAB_CI_TEST_ACTIVE=1" "BASHOPTS=bash_source_fullpath" \
+    -- "$REAL_BASH" -- "$bad_inv"
+  (( LAST_RC == 1 )) || fail "18.2 test_ci_local.sh \$0='$bad_inv' expected rc=1, got $LAST_RC"
+  grep -Eq "refusing '\.\.' component in (test script|invoked test script) directory" "$err_f" \
+    || fail "18.2 test_ci_local.sh \$0='$bad_inv' unexpected stderr: $(cat -- "$err_f")"
+done
+
+run_adv none 15 "$dd_other_sub" "$out_f" "$err_f" \
+  "HOME=$missing_home" "PATH=$FX_BIN" "LANG=C.UTF-8" \
+  "_YAB_CI_TEST_ACTIVE=1" "BASHOPTS=bash_source_fullpath" \
+  -- "$REAL_BASH" -- "../sym_sub/../test-repo/omarchy/core/tests/test_ci_local.sh"
+(( LAST_RC == 1 )) || fail "18.2 test_ci_local.sh \$0='../sym_sub/../...' expected rc=1, got $LAST_RC"
+grep -Eq "refusing '\.\.' component in (test script|invoked test script) directory" "$err_f" \
+  || fail "18.2 test_ci_local.sh \$0='../sym_sub/../...' unexpected stderr: $(cat -- "$err_f")"
+
+for good_dd in \
+  "../test-repo/omarchy/core/tests/test_ci_local.sh" \
+  "./../test-repo/omarchy/core/tests/test_ci_local.sh"; do
+  run_adv none 15 "$dd_other_sub" "$out_f" "$err_f" \
+    "HOME=$missing_home" "PATH=$FX_BIN" "LANG=C.UTF-8" \
+    "_YAB_CI_TEST_ACTIVE=1" "BASHOPTS=bash_source_fullpath" \
+    -- "$REAL_BASH" -- "$good_dd"
+  (( LAST_RC == 1 )) || fail "18.2 clean test_ci_local.sh \$0='$good_dd' expected recursion-guard rc=1, got $LAST_RC"
+  grep -Fq "Refusing nested recursive invocation of omarchy/core/tests/test_ci_local.sh" "$err_f" \
+    || fail "18.2 clean test_ci_local.sh \$0='$good_dd' unexpected stderr: $(cat -- "$err_f")"
+done
+
+assert_yab_scratch_clean "Group 18" "$FX_TMP" "$FX_HOME"
+pass "3fed0a7 2-site (3-invocation) hostile mktemp _mk_dir/_mk_rc/_mk_canon + bidirectional repo-overlap and full '..' symlink-traversal matrix"
+}
+group_18
+
+(( PASS_COUNT == 18 )) || fail "expected 18 passing regression groups, got $PASS_COUNT"
 printf '\nALL %d YAB CI-LOCAL REGRESSION GROUPS PASSED\n' "$PASS_COUNT"
